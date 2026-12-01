@@ -1,0 +1,88 @@
+RBCSP.exe instance stop [options]
+
+Ask the instance to exit in order, and wait until it has.
+
+Refuses with INSTANCE_IN_USE while a page is open on the instance, unless
+--force is given; with --force the page loses its connection. Otherwise sends
+the exit request a page's exit control sends, and waits until the instance has
+removed its record. stopped true says the instance found at the start has gone;
+the exit request is never sent on to another instance that took the package
+meanwhile.
+
+An instance that is still starting, with an empty record, is waited for until
+--wait passes and then stopped the same way. An instance that is not running is
+not an error: data says stopped false with reason NOT_RUNNING.
+
+Options:
+  --force          Stop the instance even while a page is open on it.
+  --wait DURATION  How long to wait for the instance to finish exiting,
+                   including the wait for one still starting to write its
+                   address. --timeout still bounds the whole command. Default
+                   20s. From 1s to 24h.
+
+Global options:
+  --timeout DURATION  The longest the whole command may take, including
+                      starting an instance and waiting for it. Default 100s.
+                      From 1s to 24h.
+  --max-bytes N       The largest JSON document the command writes. A longer
+                      list loses whole items from its end and says so in
+                      truncated; any other longer result fails with
+                      OUTPUT_TOO_LARGE. Default 65536. From 1024 to 67108864.
+  --pretty            Indent the JSON document.
+  --utf8              Write characters outside ASCII as UTF-8 instead of \uXXXX
+                      escapes.
+  --verbose           Write progress notes to stderr. Their text is not part of
+                      the interface.
+
+Output:
+  Stopped: data {stopped: true, waitedMilliseconds}. Not running: data
+  {stopped: false, reason: NOT_RUNNING, lockRecord}, exit 0. A page open
+  without --force: INSTANCE_IN_USE, exit 4, with data {pages}. Still exiting,
+  or still starting, when --wait passes: INSTANCE_STOP_TIMEOUT, exit 3.
+
+Maps to:
+  - GET /api/v1/local/instance for the pages and the session
+  - POST /api/v1/local/exit, answered 204
+  - data\rbcsp.instance.lock until it is removed
+
+Examples:
+  RBCSP.exe instance stop
+  RBCSP.exe instance stop --force --wait 30s
+
+Error codes:
+  USAGE_ERROR                 Exit 2. Correct the argument named in details and
+                              repeat the command; RBCSP.exe help <command>
+                              lists every option.
+  INSTANCE_IN_USE             Exit 4. A page is open on this instance; close
+                              the page, or repeat RBCSP.exe instance stop with
+                              --force to disconnect it as well.
+  INSTANCE_STOP_TIMEOUT       Exit 3. The instance had not finished exiting, or
+                              had not finished starting, when --wait passed;
+                              run RBCSP.exe instance status, and repeat
+                              RBCSP.exe instance stop with a longer --wait
+                              unless it reports lockRecord ABSENT.
+  INSTANCE_UNREACHABLE        Exit 3. The instance stopped answering; run
+                              RBCSP.exe instance status, then repeat the
+                              command.
+  MALFORMED_REQUEST (shared)  Exit 4. The instance refused the request itself;
+                              with httpStatus 403 or 421 the instance changed
+                              while the command ran and repeating it can
+                              succeed; otherwise compare RBCSP.exe version with
+                              RBCSP.exe instance status and run RBCSP.exe
+                              instance stop when the releases differ.
+  STORAGE_BUSY (local)        Exit 6. The data folder is busy with another
+                              write; wait retryAfterSeconds and repeat the
+                              command.
+  RESPONSE_MALFORMED          Exit 1. The instance answered in a form this
+                              RBCSP.exe cannot decode, which happens when
+                              RBCSP.exe was replaced while an older instance
+                              kept running; run RBCSP.exe instance stop, or end
+                              the RBCSP process if that fails too, then repeat
+                              the command.
+  OUTPUT_TOO_LARGE            Exit 4. The result is larger than --max-bytes;
+                              repeat the command with a larger --max-bytes, or
+                              ask for less: a smaller --page-size or --limit,
+                              or the summary view.
+  INTERNAL                    Exit 1. The command line failed unexpectedly;
+                              report message together with the output of
+                              RBCSP.exe version.

@@ -1,0 +1,40 @@
+RBCSP.exe serve --headless [options]
+
+Run a headless instance in this process until it exits.
+
+This is the instance that instance start launches, and one a caller can keep
+running from a background job of its own. No browser is opened. The instance
+exits after its idle period with no page, no watch connection and no API
+request, on RBCSP.exe instance stop, or on Ctrl+C.
+
+When another instance of this package is already running, serve waits up to 5
+seconds for it to answer and exits 0 without starting a second one. If that
+instance lets the package go within those 5 seconds, as one at the end of its
+shutdown does, serve takes the package and runs instead; if it does neither,
+serve exits 1. Its console text is meant for people and is not part of the
+interface.
+
+Options:
+  --headless            Run without a browser; serve has no other mode.
+                        Required.
+  --idle-exit DURATION  How long the instance may go without a page, a watch
+                        connection or an API request before it exits. Default
+                        10m. From 5s to 24h.
+
+Output:
+  Console text while it runs, which is not part of the interface; exit 0 when
+  it exits normally or defers to a running instance, 1 when it cannot start,
+  with the reason on stderr. A command line serve does not accept is answered
+  with one JSON document instead: USAGE_ERROR, exit 2.
+
+Maps to:
+  - The local runtime in headless mode: no browser, and the idle exit instead
+    of the page countdown
+
+Examples:
+  RBCSP.exe serve --headless
+  RBCSP.exe serve --headless --idle-exit 2h
+
+Error codes:
+  USAGE_ERROR  Exit 2. Correct the argument named in details and repeat the
+               command; RBCSP.exe help <command> lists every option.

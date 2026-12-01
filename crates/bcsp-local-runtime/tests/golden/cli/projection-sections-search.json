@@ -1,0 +1,128 @@
+{
+  "page": {
+    "page": 1,
+    "pageSize": 20,
+    "total": 3,
+    "totalPages": 1
+  },
+  "items": [
+    {
+      "section": "92026/NB/09223",
+      "course": "92026/NB/01:198:111",
+      "title": "Intro to Computer Science",
+      "sectionNumber": "01",
+      "credits": "4",
+      "instructors": [
+        "Zoë Ñúñez",
+        "Pat Smith"
+      ],
+      "modality": "ON_CAMPUS_OR_IN_PERSON",
+      "synchronicity": "SYNC",
+      "meetings": [
+        {
+          "days": [
+            "MON",
+            "THU"
+          ],
+          "start": "10:00",
+          "end": "11:20",
+          "kind": "SCHEDULED",
+          "modality": "ON_CAMPUS_OR_IN_PERSON",
+          "campus": "CAC",
+          "building": "HH",
+          "room": "A1",
+          "unknownFields": []
+        }
+      ],
+      "open": {
+        "state": "OPEN",
+        "observedAt": "2026-11-20T14:59:30Z",
+        "freshUntil": "2026-11-20T15:00:30Z",
+        "uncertainty": null,
+        "freshAtEvaluation": true,
+        "source": "QUERY"
+      },
+      "match": {
+        "outcome": "MATCH",
+        "uncertainFilters": []
+      },
+      "unknownFields": []
+    },
+    {
+      "section": "92026/NB/09224",
+      "course": "92026/NB/01:198:111",
+      "title": "Intro to Computer Science",
+      "sectionNumber": null,
+      "credits": "4",
+      "instructors": [
+        "Zoë Ñúñez",
+        "Pat Smith"
+      ],
+      "modality": "ON_CAMPUS_OR_IN_PERSON",
+      "synchronicity": "SYNC",
+      "meetings": [
+        {
+          "days": null,
+          "start": null,
+          "end": null,
+          "kind": "SCHEDULED",
+          "modality": "ON_CAMPUS_OR_IN_PERSON",
+          "campus": "CAC",
+          "building": null,
+          "room": null,
+          "unknownFields": [
+            "days",
+            "start",
+            "end"
+          ]
+        }
+      ],
+      "open": {
+        "state": "CLOSED",
+        "observedAt": "2026-11-20T14:50:00Z",
+        "freshUntil": "2026-11-20T14:51:00Z",
+        "uncertainty": "SOURCE_UNAVAILABLE",
+        "freshAtEvaluation": false,
+        "source": "QUERY"
+      },
+      "match": {
+        "outcome": "UNCERTAIN",
+        "uncertainFilters": [
+          "FLT-S06"
+        ]
+      },
+      "unknownFields": [
+        "sectionNumber"
+      ]
+    },
+    {
+      "section": "92026/NB/09225",
+      "course": "92026/NB/01:198:111",
+      "title": "Intro to Computer Science",
+      "sectionNumber": "01",
+      "credits": "4",
+      "instructors": null,
+      "modality": "ON_CAMPUS_OR_IN_PERSON",
+      "synchronicity": "SYNC",
+      "meetings": null,
+      "open": {
+        "state": "UNKNOWN",
+        "observedAt": null,
+        "freshUntil": null,
+        "uncertainty": "MISSING_RELIABLE_DATA",
+        "freshAtEvaluation": false,
+        "source": "QUERY"
+      },
+      "match": {
+        "outcome": "MATCH",
+        "uncertainFilters": []
+      },
+      "unknownFields": [
+        "instructors",
+        "meetings",
+        "open.observedAt",
+        "open.freshUntil"
+      ]
+    }
+  ]
+}

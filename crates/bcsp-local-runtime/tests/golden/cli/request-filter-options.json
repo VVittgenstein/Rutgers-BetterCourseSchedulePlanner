@@ -1,0 +1,11 @@
+{
+  "contractVersion": 3,
+  "term": "92026",
+  "campuses": [
+    "NB",
+    "NK"
+  ],
+  "field": "INSTRUCTOR",
+  "query": "smith",
+  "limit": 50
+}

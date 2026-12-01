@@ -1,7 +1,8 @@
 use bcsp_catalog::{
-    normalize_target, to_catalog_discovery_response_v1, to_catalog_refresh_checkpoint_v1,
-    to_catalog_refresh_command, to_catalog_refresh_observation_v1, to_catalog_refresh_status_v1,
-    to_discovery_refresh_command, to_normalized_catalog_v1,
+    ProjectionError, normalize_target, to_catalog_discovery_response_v1,
+    to_catalog_refresh_checkpoint_v1, to_catalog_refresh_command,
+    to_catalog_refresh_observation_v1, to_catalog_refresh_status_v1, to_discovery_refresh_command,
+    to_normalized_catalog_v1,
 };
 use bcsp_contracts::{
     CatalogCommentV1, CatalogDiscoveryAvailability, CatalogDiscoverySourceKind,
@@ -1311,6 +1312,87 @@ fn discovery_restart_uses_stable_source_ids_and_fail_closed_selectability() {
     let encoded = serde_json::to_string(&projected).expect("public discovery JSON");
     let decoded = serde_json::from_str(&encoded).expect("public discovery round trip");
     assert_eq!(projected, decoded);
+}
+
+// ST-22
+#[test]
+fn selector_and_full_discovery_projections_share_targets_but_only_full_checks_catalogs() {
+    let discovery = discovery_bundle(STARTED);
+    let target = TermCampusKey::try_new("T2030", "SYN_SELECTOR").expect("selectable target");
+    let body = catalog_body("SYN_SELECTOR", "SYN:SELECTOR:001", "74001", false);
+    let normalized = normalized_catalog(target.clone(), &body, "SYNTHETIC_SELECTOR", STARTED);
+    let mut storage = OperationalStorage::open_in_memory().expect("storage");
+    storage
+        .apply_discovery_refresh(
+            to_discovery_refresh_command(&discovery, trace_id(50), STARTED, COMPLETED)
+                .expect("discovery command"),
+        )
+        .expect("discovery publication");
+    storage
+        .apply_catalog_refresh(
+            to_catalog_refresh_command(&normalized, trace_id(51), STARTED, COMPLETED)
+                .expect("Catalog command"),
+            EmptySnapshotDecision::AcceptNonEmptyOrUnchangedEmpty,
+            bcsp_catalog::CATALOG_DERIVATION_VERSION,
+        )
+        .expect("Catalog publication");
+    let published = storage
+        .published_discovery_snapshot()
+        .expect("discovery read");
+    let catalog = storage
+        .published_catalog_snapshot(&target)
+        .expect("Catalog read")
+        .expect("Catalog publication");
+    let projected_at = timestamp("2030-01-01T00:00:02Z");
+
+    let selector = to_catalog_discovery_response_v1(&published, &[], projected_at)
+        .expect("selector projection");
+    let full =
+        to_catalog_discovery_response_v1(&published, std::slice::from_ref(&catalog), projected_at)
+            .expect("full projection");
+    assert_eq!(selector.contract_version, full.contract_version);
+    assert_eq!(selector.observed_at, full.observed_at);
+    assert_eq!(selector.status, full.status);
+    assert_eq!(selector.sources, full.sources);
+    assert_eq!(selector.targets, full.targets);
+    let mut selectable = selector
+        .targets
+        .iter()
+        .map(|target| target.key.clone())
+        .collect::<Vec<_>>();
+    selectable.sort();
+    assert_eq!(
+        selectable,
+        vec![
+            TermCampusKey::try_new("T2029", "SYN_BOOTSTRAP").expect("bootstrap target"),
+            target.clone(),
+        ],
+        "T2030/SYN_OFF, whose target is disabled, is not selectable"
+    );
+    assert!(selector.core_code_dictionaries.is_empty());
+    assert_eq!(full.core_code_dictionaries.len(), 1);
+    assert_eq!(full.core_code_dictionaries[0].target, target);
+
+    // A stored subject code that disagrees with the canonical facts fails the
+    // full projection. The selector projection takes no Catalog, so the
+    // corrupted copy can only reach the full projection.
+    assert_eq!(
+        catalog.snapshot.course_variants[0].subject_code.as_deref(),
+        Some("SYN_SUBJECT")
+    );
+    let mut corrupted = catalog.clone();
+    corrupted.snapshot.course_variants[0].subject_code = Some("SYN_OTHER".to_owned());
+    assert!(matches!(
+        to_catalog_discovery_response_v1(
+            &published,
+            std::slice::from_ref(&corrupted),
+            projected_at
+        ),
+        Err(ProjectionError::InvalidStoredProjection {
+            context: "discovery.catalogSubjects.code",
+            ..
+        })
+    ));
 }
 
 #[test]

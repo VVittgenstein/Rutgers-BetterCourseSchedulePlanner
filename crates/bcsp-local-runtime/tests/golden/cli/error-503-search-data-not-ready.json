@@ -1,0 +1,31 @@
+{
+  "cliContract": 1,
+  "ok": false,
+  "command": "courses search",
+  "error": {
+    "code": "SEARCH_DATA_NOT_READY",
+    "source": "SERVER",
+    "codeSet": "SHARED",
+    "httpStatus": 503,
+    "retryable": true,
+    "retryAfterSeconds": 2,
+    "message": "the instance answered HTTP 503 SEARCH_DATA_NOT_READY",
+    "hint": "Search data for the targets in details is still being prepared; RBCSP.exe service status shows its progress. Wait retryAfterSeconds, repeat the command with a longer --wait-ready, or name with --campus only campuses whose targets service status reports usable.",
+    "traceId": "00000000-0000-4000-8000-0000000000e1",
+    "details": [
+      {
+        "kind": "TARGET_NOT_READY",
+        "target": {
+          "campus": "NB",
+          "term": "02027"
+        }
+      }
+    ]
+  },
+  "meta": {
+    "release": "<release>",
+    "evaluatedAt": "2026-11-20T15:00:00Z",
+    "view": "summary",
+    "warnings": []
+  }
+}

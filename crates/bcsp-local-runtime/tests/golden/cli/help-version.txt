@@ -1,0 +1,31 @@
+RBCSP.exe version [options]
+
+Print the release and the version of every contract the output depends on.
+
+A changed contract version tells a caller that the structure of some output may
+have changed. version reads no instance and starts nothing.
+
+RBCSP.exe --version is the same command.
+
+Global options:
+  --pretty   Indent the JSON document.
+  --utf8     Write characters outside ASCII as UTF-8 instead of \uXXXX escapes.
+  --verbose  Write progress notes to stderr. Their text is not part of the
+             interface.
+
+Output:
+  data: {release, cliContract, contracts: {apiProtocol, query, open, catalog,
+  serviceStatus, watch, desiredWatch, localInstance}}.
+
+Maps to:
+  - No request.
+
+Examples:
+  RBCSP.exe version
+  RBCSP.exe --version
+
+Error codes:
+  USAGE_ERROR  Exit 2. Correct the argument named in details and repeat the
+               command; RBCSP.exe help <command> lists every option.
+  INTERNAL     Exit 1. The command line failed unexpectedly; report message
+               together with the output of RBCSP.exe version.

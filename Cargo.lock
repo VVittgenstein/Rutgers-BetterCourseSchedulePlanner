@@ -189,6 +189,7 @@ name = "bcsp-local"
 version = "0.1.5"
 dependencies = [
  "bcsp-local-runtime",
+ "serde_json",
 ]
 
 [[package]]

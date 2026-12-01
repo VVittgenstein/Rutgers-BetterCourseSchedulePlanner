@@ -1,0 +1,39 @@
+{
+  "filters": {
+    "contractVersion": 3,
+    "values": {
+      "term": "92026",
+      "campuses": [
+        "NB",
+        "NK"
+      ],
+      "subjects": [],
+      "keywords": [],
+      "courseNumberBands": [],
+      "levels": [],
+      "credits": null,
+      "core": {
+        "codes": [],
+        "mode": "ANY"
+      },
+      "prerequisite": "ANY",
+      "sectionIndexes": [],
+      "openStatuses": [],
+      "modalities": [],
+      "synchronicities": [],
+      "instructors": [],
+      "availability": [],
+      "meetingLocations": {
+        "locations": [],
+        "mode": "ANY_MEETING"
+      },
+      "examCodes": [],
+      "permission": "ANY",
+      "includeIncomplete": {
+        "prerequisite": false,
+        "modality": false,
+        "synchronicity": false
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+RBCSP.exe courses <search|show> [options]
+
+Commands:
+  courses search  Search courses by filters, each with its section counts and a
+                  sample of sections with their open status.
+  courses show    Show one course: each variant with its title, credits,
+                  prerequisite and core codes, and each section with its
+                  meetings and open status.
+
+RBCSP.exe help courses <command> prints the options of one command.

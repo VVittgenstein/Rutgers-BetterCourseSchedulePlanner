@@ -149,7 +149,10 @@ impl LoopbackBrowserUrl {
         self.port
     }
 
-    fn is_healthy(&self) -> bool {
+    /// Whether something at this URL answers `GET /` with a 200, within half a
+    /// second. A runtime that answers is serving; this does not say which
+    /// runtime it is.
+    pub(crate) fn is_healthy(&self) -> bool {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
         let Ok(mut stream) = TcpStream::connect_timeout(&address.into(), HEALTH_CONNECT_TIMEOUT)
         else {
@@ -257,13 +260,92 @@ fn try_acquire_primary(lock_path: &Path) -> Result<Option<File>, LocalInstanceEr
     }
 }
 
-fn read_browser_url(lock_path: &Path) -> Result<LoopbackBrowserUrl, LocalInstanceError> {
-    let mut file = open_lock_record_for_read(lock_path)?;
+/// What a package's instance record says, read without claiming anything.
+///
+/// A client asks this before it talks to a runtime, and asking must not change
+/// what it asks about: no data directory is created, no lock is taken, no
+/// database is opened. A record a starting runtime is still writing is
+/// reported as it stands, not waited for, so `Empty` and `Invalid` can each be
+/// a moment in a healthy start-up as well as a lasting fault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LocalInstanceRecord {
+    /// No data directory, or no record in it: no process owns this package.
+    Absent,
+    /// The record exists and holds nothing. A runtime truncates it when it
+    /// takes the package and writes its URL once it is serving.
+    Empty,
+    /// The record is not one canonical loopback URL and a line feed, could not
+    /// be read, or is not a regular file in a real data directory.
+    Invalid,
+    /// The record names this URL. Whether anything answers there is a
+    /// separate question; see [`LoopbackBrowserUrl::is_healthy`].
+    Published(LoopbackBrowserUrl),
+}
+
+/// Reads the instance record of the package `paths` names.
+///
+/// Read-only by construction: it never calls [`LocalInstanceClaim::acquire`]
+/// or the directory preparation that goes with it. On Windows the record is
+/// opened for reading while sharing read, write and delete access: the
+/// runtime that owns the package keeps it open for writing, and removes it
+/// as it exits -- a client polling for that removal must not be what makes
+/// it fail.
+pub(crate) fn read_local_instance_record(paths: &LocalRuntimePaths) -> LocalInstanceRecord {
+    // `symlink_metadata`, as the claim does: a data directory or record that
+    // is a link would lead outside the package, and a runtime refuses to
+    // start on one, so it is never a record a runtime wrote.
+    match fs::symlink_metadata(paths.data_directory()) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return LocalInstanceRecord::Invalid,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return LocalInstanceRecord::Absent;
+        }
+        Err(_) => return LocalInstanceRecord::Invalid,
+    }
+    let lock_path = paths.data_directory().join(LOCAL_INSTANCE_LOCK_FILE_NAME);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return LocalInstanceRecord::Invalid,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return LocalInstanceRecord::Absent;
+        }
+        Err(_) => return LocalInstanceRecord::Invalid,
+    }
+    let bytes = match open_lock_record_for_discovery(&lock_path).and_then(read_lock_record) {
+        Ok(bytes) => bytes,
+        // Removed between the check and the open: the runtime exited.
+        Err(LocalInstanceError::ReadLockRecord(source))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return LocalInstanceRecord::Absent;
+        }
+        Err(_) => return LocalInstanceRecord::Invalid,
+    };
+    if bytes.is_empty() {
+        return LocalInstanceRecord::Empty;
+    }
+    match parse_lock_record(bytes) {
+        Ok(browser_url) => LocalInstanceRecord::Published(browser_url),
+        Err(_) => LocalInstanceRecord::Invalid,
+    }
+}
+
+pub(crate) fn read_browser_url(lock_path: &Path) -> Result<LoopbackBrowserUrl, LocalInstanceError> {
+    parse_lock_record(read_lock_record(open_lock_record_for_read(lock_path)?)?)
+}
+
+/// At most one byte more than a valid record, so an oversized one is seen
+/// without reading all of it.
+fn read_lock_record(mut file: File) -> Result<Vec<u8>, LocalInstanceError> {
     let mut bytes = Vec::new();
     std::io::Read::by_ref(&mut file)
         .take(MAX_LOCK_CONTENT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(LocalInstanceError::ReadLockRecord)?;
+    Ok(bytes)
+}
+
+fn parse_lock_record(mut bytes: Vec<u8>) -> Result<LoopbackBrowserUrl, LocalInstanceError> {
     if bytes.len() as u64 > MAX_LOCK_CONTENT_BYTES
         || bytes.last() != Some(&b'\n')
         || bytes[..bytes.len().saturating_sub(1)].contains(&b'\n')
@@ -295,6 +377,35 @@ fn open_lock_record_for_read(lock_path: &Path) -> Result<File, LocalInstanceErro
     File::open(lock_path).map_err(LocalInstanceError::ReadLockRecord)
 }
 
+/// Opens the record for [`read_local_instance_record`].
+///
+/// Unlike [`open_lock_record_for_read`], this also shares DELETE access. The
+/// runtime removes its record as it exits, once, ignoring a failure, and
+/// Windows refuses that removal while any handle that withholds delete
+/// sharing is open. A client polling for the removal can hold its handle at
+/// that moment, which would leave a stale record behind.
+#[cfg(windows)]
+fn open_lock_record_for_discovery(lock_path: &Path) -> Result<File, LocalInstanceError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(lock_path)
+        .map_err(LocalInstanceError::ReadLockRecord)
+}
+
+/// Opens the record for [`read_local_instance_record`]. An open file never
+/// keeps a removal from succeeding here.
+#[cfg(not(windows))]
+fn open_lock_record_for_discovery(lock_path: &Path) -> Result<File, LocalInstanceError> {
+    File::open(lock_path).map_err(LocalInstanceError::ReadLockRecord)
+}
+
 #[derive(Debug, Error)]
 pub enum LocalInstanceError {
     #[error("failed to create the package-local data directory for the instance lock")]
@@ -321,4 +432,201 @@ pub enum LocalInstanceError {
     InvalidBrowserUrl,
     #[error("the existing local instance did not publish a healthy browser URL")]
     ExistingInstanceUnavailable,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unpacked package: the executable and nothing else. The directory
+    /// is returned so it outlives the test's reads.
+    fn package() -> (tempfile::TempDir, LocalRuntimePaths) {
+        let temp = tempfile::tempdir().expect("temporary package directory");
+        let executable = temp.path().join("RBCSP.exe");
+        fs::write(&executable, b"test executable").expect("test executable");
+        let paths = LocalRuntimePaths::from_executable(executable).expect("package paths");
+        (temp, paths)
+    }
+
+    fn lock_path(paths: &LocalRuntimePaths) -> PathBuf {
+        paths.data_directory().join(LOCAL_INSTANCE_LOCK_FILE_NAME)
+    }
+
+    fn write_record(paths: &LocalRuntimePaths, bytes: &[u8]) {
+        fs::create_dir_all(paths.data_directory()).expect("data directory");
+        fs::write(lock_path(paths), bytes).expect("instance record");
+    }
+
+    #[cfg(windows)]
+    fn create_file_symlink(source: &Path, target: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(source, target)
+    }
+
+    #[cfg(not(windows))]
+    fn create_file_symlink(source: &Path, target: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(source, target)
+    }
+
+    #[test]
+    fn a_package_that_never_ran_has_no_instance_and_gains_no_data_directory() {
+        let (_temp, paths) = package();
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Absent
+        );
+        // Asking is not starting: a client that only looked must leave the
+        // package exactly as it found it.
+        assert!(!paths.data_directory().exists());
+    }
+
+    #[test]
+    fn a_data_directory_without_a_record_has_no_instance() {
+        let (_temp, paths) = package();
+        fs::create_dir_all(paths.data_directory()).unwrap();
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Absent
+        );
+        assert!(!lock_path(&paths).exists());
+    }
+
+    #[test]
+    fn an_empty_record_is_told_apart_from_a_malformed_one() {
+        let (_temp, paths) = package();
+        write_record(&paths, b"");
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Empty
+        );
+    }
+
+    #[test]
+    fn a_record_that_is_not_one_canonical_url_line_is_invalid() {
+        let (_temp, paths) = package();
+        let oversized = format!("http://127.0.0.1:49152/{}\n", "a".repeat(200));
+        let contents: [&[u8]; 9] = [
+            // Written but not yet terminated: a runtime between its two writes.
+            b"http://127.0.0.1:49152/",
+            b"\n",
+            b"http://127.0.0.1:49152/\r\n",
+            b"http://127.0.0.1:49152/\n\n",
+            b"http://localhost:49152/\n",
+            b"http://127.0.0.1:0/\n",
+            b"http://127.0.0.1:49152/?session=x\n",
+            b"\xff\xfe\n",
+            oversized.as_bytes(),
+        ];
+        for content in contents {
+            write_record(&paths, content);
+            assert_eq!(
+                read_local_instance_record(&paths),
+                LocalInstanceRecord::Invalid,
+                "{:?}",
+                String::from_utf8_lossy(content)
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_or_data_directory_that_is_not_what_a_runtime_writes_is_invalid() {
+        let (_temp, paths) = package();
+        fs::create_dir_all(lock_path(&paths)).unwrap();
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Invalid
+        );
+
+        let (_temp, paths) = package();
+        fs::write(paths.data_directory(), b"not a directory").unwrap();
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Invalid
+        );
+
+        // A record that is a link to a well-formed URL elsewhere is still
+        // not one a runtime wrote. Creating links can need privileges the
+        // test account lacks; the check then has nothing to look at.
+        let (temp, paths) = package();
+        fs::create_dir_all(paths.data_directory()).unwrap();
+        let outside = temp.path().join("outside.lock");
+        fs::write(&outside, b"http://127.0.0.1:49152/\n").unwrap();
+        if create_file_symlink(&outside, &lock_path(&paths)).is_ok() {
+            assert_eq!(
+                read_local_instance_record(&paths),
+                LocalInstanceRecord::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn a_published_record_names_its_url() {
+        let (_temp, paths) = package();
+        write_record(&paths, b"http://127.0.0.1:49152/\n");
+        let LocalInstanceRecord::Published(browser_url) = read_local_instance_record(&paths) else {
+            panic!("a canonical record must be reported as published");
+        };
+        assert_eq!(browser_url.as_str(), "http://127.0.0.1:49152/");
+        assert_eq!(browser_url.port(), 49152);
+    }
+
+    #[test]
+    fn the_record_of_a_running_primary_is_read_without_disturbing_it() {
+        let (_temp, paths) = package();
+        let LocalInstanceClaim::Primary(mut lease) = LocalInstanceClaim::acquire(&paths).unwrap()
+        else {
+            panic!("the first claim must own the package");
+        };
+        // Taken and not yet serving. On Windows the primary also holds the
+        // record open for writing; reading it must still succeed.
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Empty
+        );
+        lease
+            .publish_browser_url("http://127.0.0.1:49153/")
+            .unwrap();
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Published(
+                LoopbackBrowserUrl::parse("http://127.0.0.1:49153/").unwrap()
+            )
+        );
+        // Reading took nothing: the primary still owns the package.
+        assert!(matches!(
+            LocalInstanceClaim::acquire(&paths).unwrap(),
+            LocalInstanceClaim::Secondary(_)
+        ));
+
+        drop(lease);
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Absent
+        );
+    }
+
+    #[test]
+    fn a_record_being_read_is_still_removed_when_its_runtime_exits() {
+        let (_temp, paths) = package();
+        let LocalInstanceClaim::Primary(mut lease) = LocalInstanceClaim::acquire(&paths).unwrap()
+        else {
+            panic!("the first claim must own the package");
+        };
+        lease
+            .publish_browser_url("http://127.0.0.1:49154/")
+            .unwrap();
+
+        // A client polling for the record to disappear has it open at the
+        // moment the runtime exits and removes it.
+        let reading = open_lock_record_for_discovery(&lock_path(&paths)).unwrap();
+        drop(lease);
+        drop(reading);
+        assert!(
+            !lock_path(&paths).exists(),
+            "the runtime's one removal must not fail because a client was reading"
+        );
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Absent
+        );
+    }
 }

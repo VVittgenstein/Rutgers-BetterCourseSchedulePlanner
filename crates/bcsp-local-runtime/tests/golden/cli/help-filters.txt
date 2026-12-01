@@ -1,0 +1,7 @@
+RBCSP.exe filters <options> [options]
+
+Commands:
+  filters options  List the values a filter offers in a term: keywords, number
+                   bands, levels, instructors, locations or exam codes.
+
+RBCSP.exe help filters <command> prints the options of one command.

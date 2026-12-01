@@ -91,6 +91,62 @@ The Settings page exposes three deliberately different reset scopes:
 To remove everything, first exit RBCSP and then delete the complete extracted
 folder. Back up `data` before doing so if you may want the local state later.
 
+## Command line
+
+Running `RBCSP.exe` with no arguments starts the RBCSP service, opens your
+default browser and keeps running. Running it with arguments runs one command
+instead, so that a script or an AI agent can read the same local course data
+the page uses. The commands in this release report whether course data is
+ready; list subject codes, core codes and filter values; search courses and
+Sections; show one course or Section; report open-Section status; and start,
+inspect or stop the local instance. None of them changes settings, filters,
+selected Sections, Saved views or desired-watch choices.
+
+`RBCSP.exe help` lists every command, the global options, the exit codes and
+typical calls, and `RBCSP.exe help <command>` lists everything one command
+accepts. `RBCSP.exe describe` prints all of this, with every error code and
+the next step it suggests, as one JSON document. In PowerShell, write
+`.\RBCSP.exe` instead of `RBCSP.exe`. Typical calls:
+
+```text
+RBCSP.exe service status
+RBCSP.exe catalog subjects --term current --campus NB --query computer
+RBCSP.exe sections search --term current --campus NB --subject <CODE> --course-number-band 300 --open-status open --available TUE@12:00-18:00
+RBCSP.exe sections show <TERM>/NB/<INDEX>
+RBCSP.exe open status <TERM>/NB/<INDEX> <TERM>/NB/<INDEX>
+RBCSP.exe instance status
+RBCSP.exe instance start
+RBCSP.exe instance stop
+```
+
+Every command except `help` and `serve` writes one JSON document to standard
+output, also when it fails. `ok` is `true` exactly when the exit code is 0;
+otherwise `error.code` names the error and `error.hint` names the next step.
+Times are in UTC. The commands in this release end with one of these exit
+codes:
+
+| Exit code | Name | Next step |
+|---|---|---|
+| 0 | `SUCCESS` | Use `data`. |
+| 1 | `INTERNAL` | Report the error: the command line or the local instance failed, or an answer could not be decoded. |
+| 2 | `USAGE` | Correct the command line; nothing was sent to the local instance. `RBCSP.exe help <command>` lists the options. |
+| 3 | `INSTANCE_UNAVAILABLE` | Check the local instance with `RBCSP.exe instance status` or start it with `RBCSP.exe instance start`, then repeat the command. |
+| 4 | `REJECTED` | Change the request: it was refused as given. |
+| 5 | `NOT_FOUND` | Change the key: the course or Section it names does not exist. |
+| 6 | `TEMPORARILY_UNAVAILABLE` | Wait `error.retryAfterSeconds`, then repeat the same command. |
+
+A command that needs course data uses the local instance of its own folder,
+over the loopback interface, and does not print the local session value. When
+no instance is running, the command starts one without a browser window, a
+headless instance. A headless instance exits by itself when, for 10 minutes,
+no page has been open, no watch connection has been open and no request has
+arrived; every command that reaches it starts the 10 minutes again.
+`RBCSP.exe instance stop` does not stop an instance while an RBCSP page is
+open on it unless `--force` is given. Only the current and the next term are
+prepared automatically; another term becomes usable after it is pulled in the
+RBCSP page. `QUICKSTART.md` describes first use, the local instance and
+open-Section status in more detail.
+
 ## Package integrity and licensing
 
 `SHA256SUMS` records SHA-256 hashes for the other package files.

@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
 import type {
+  ApiErrorCode,
+  ApiErrorDetail,
   CatalogDiscoveryResponseV1,
   CourseQueryRequestV1,
   CourseQueryResponseV1,
@@ -24,7 +26,7 @@ import {
   SearchWorkspace,
   useSearchSession,
 } from '../src/ui/shared/search';
-import { AppRouterProvider } from '../src/ui/shared/routing';
+import { AppRouterProvider, useAppRouter } from '../src/ui/shared/routing';
 import type { ShellDataState } from '../src/ui/shared/shell';
 
 const SCHEMA = JSON.parse(readFileSync(
@@ -639,6 +641,53 @@ describe('RC3 unified Course workspace controller', () => {
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(invalidDetail).not.toHaveBeenCalled();
   });
+
+  it('keeps the Course workspace mounted under a Section route inside an unclassed hidden ancestor', async () => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockImplementation(() => new Promise(() => undefined));
+    const routed = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/12345`);
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(1));
+    const courses = routed.container.querySelector<HTMLElement>("[data-search-mode='courses']");
+    if (courses === null) throw new Error('Expected the mounted Course workspace.');
+    // .bcsp-search-workspace sets display: grid, so `hidden` on that element itself
+    // would not hide it; it must sit on an ancestor no class rule can override.
+    expect(courses.hasAttribute('hidden')).toBe(false);
+    const hiddenAncestor = courses.parentElement?.closest<HTMLElement>('[hidden]') ?? null;
+    expect(hiddenAncestor).not.toBeNull();
+    expect(hiddenAncestor?.classList.length).toBe(0);
+    expect(courses.querySelector('.bcsp-search-workspace__filters')?.closest('[hidden]')).toBe(hiddenAncestor);
+    routed.unmount();
+
+    const home = renderWorkspace(productRuntime({ sectionDetail }), '/');
+    const visibleCourses = home.container.querySelector<HTMLElement>("[data-search-mode='courses']");
+    expect(visibleCourses).not.toBeNull();
+    expect(visibleCourses?.closest('[hidden]')).toBeNull();
+  });
+
+  it('names the routed Section by term, campus, and index instead of the route template', async () => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockImplementation(() => new Promise(() => undefined));
+    const english = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${NEXT_TERM}/NK/10052`);
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(1));
+    expect(english.container.textContent).not.toContain('/sections/term/campus/index');
+    expect(english.container.querySelector('.bcsp-search-workspace__route-meta')?.textContent)
+      .toBe('Fall 2026 · NK · 10052');
+    english.unmount();
+
+    const chinese = render(
+      <BcspI18nProvider initialLocale="zh-CN">
+        <AppRouterProvider initialPath={`/sections/${TERM}/NB/12345`}>
+          <SearchWorkspace
+            runtime={productRuntime({ sectionDetail })}
+            serviceStatus={serviceStatus(true)}
+            shellState={shellState}
+          />
+        </AppRouterProvider>
+      </BcspI18nProvider>,
+    );
+    expect(chinese.container.querySelector('.bcsp-search-workspace__route-meta')?.textContent)
+      .toBe('2026年夏季 · NB · 12345');
+  });
 });
 
 describe('stored scope restore on load', () => {
@@ -1217,5 +1266,323 @@ describe('empty-result diagnosis', () => {
     const row = within(diagnosis).getByRole('button', { name: 'Remove Instructor 1,234 courses' });
     expect(row.tagName).toBe('BUTTON');
     expect(row.getAttribute('data-relaxation')).toBe('CLEAR_FIELD:FLT-S05');
+  });
+});
+
+describe('failure recovery', () => {
+  function apiError(
+    status: number,
+    code: ApiErrorCode,
+    messageKey: string,
+    details: readonly ApiErrorDetail[] = [],
+  ): ProductClientError {
+    return new ProductClientError(status, {
+      protocolVersion: 1,
+      error: { code, messageKey, traceId: `trace-${code.toLowerCase()}`, details },
+    });
+  }
+
+  /** The Course results column; the rail can raise its own dictionary alerts. */
+  function resultsColumn(container: HTMLElement): HTMLElement {
+    const column = container.querySelector<HTMLElement>(
+      "[data-search-mode='courses'] .bcsp-search-workspace__results",
+    );
+    if (column === null) throw new Error('Expected the Course results column.');
+    return column;
+  }
+
+  function sectionRoute(container: HTMLElement): HTMLElement {
+    const route = container.querySelector<HTMLElement>("[data-detail-route='true']");
+    if (route === null) throw new Error('Expected the Section route.');
+    return route;
+  }
+
+  it('offers Retry inside the search failure alert and resubmits the same request once', async () => {
+    const searchCourses = vi.fn<ProductApiPort['searchCourses']>()
+      .mockRejectedValueOnce(apiError(500, 'INTERNAL_ERROR', 'error.internal'))
+      .mockResolvedValue(emptyCourses);
+    const view = renderWorkspace(productRuntime({ searchCourses }));
+    const output = resultsColumn(view.container);
+    applyNewBrunswick();
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+    const alert = await within(output).findByRole('alert');
+    expect(within(alert).getByRole('heading', { name: 'Search could not be completed' })).toBeTruthy();
+    // The response's catalog message key replaces the generic failure text.
+    expect(within(alert).getByText('Something went wrong. Please try again.')).toBeTruthy();
+    expect(within(alert).queryByText(/Adjust the filters or retry/u)).toBeNull();
+    expect(searchCourses).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(searchCourses).toHaveBeenCalledTimes(2));
+    expect(searchCourses.mock.calls[1]?.[0]).toEqual(searchCourses.mock.calls[0]?.[0]);
+    expect(await screen.findByRole('heading', { name: 'No matching records' })).toBeTruthy();
+    expect(within(output).queryByRole('alert')).toBeNull();
+    expect(searchCourses).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the generic failure text when the message key is not in the catalog', async () => {
+    const searchCourses = vi.fn<ProductApiPort['searchCourses']>()
+      .mockRejectedValueOnce(apiError(500, 'INTERNAL_ERROR', 'error.not_in_this_catalog'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const view = renderWorkspace(productRuntime({ searchCourses }));
+    const output = resultsColumn(view.container);
+    applyNewBrunswick();
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+    const alert = await within(output).findByRole('alert');
+    expect(within(alert).getByText(
+      'The query failed without replacing the last published course data. Adjust the filters or retry.',
+    )).toBeTruthy();
+    expect(alert.textContent).not.toContain('error.not_in_this_catalog');
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(searchCourses).toHaveBeenCalledTimes(2));
+    const second = await within(output).findByRole('alert');
+    expect(within(second).getByText(/Adjust the filters or retry/u)).toBeTruthy();
+    expect(within(second).getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  it('keeps Retry disabled for the RETRY_AFTER_SECONDS a RATE_LIMITED search failure names', async () => {
+    // Only the countdown's interval and clocks are faked (it counts on performance.now());
+    // React and Testing Library keep real timers.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] });
+    try {
+      const searchCourses = vi.fn<ProductApiPort['searchCourses']>()
+        .mockRejectedValueOnce(apiError(429, 'RATE_LIMITED', 'error.rate_limited', [
+          { kind: 'RETRY_AFTER_SECONDS', seconds: 5 },
+        ]))
+        .mockResolvedValue(emptyCourses);
+      const view = renderWorkspace(productRuntime({ searchCourses }));
+      applyNewBrunswick();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+      });
+
+      const alert = within(resultsColumn(view.container)).getByRole('alert');
+      expect(within(alert).getByText('Too many requests from this network; please wait a moment.')).toBeTruthy();
+      const retry = within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      expect(retry.disabled).toBe(true);
+      expect(retry.textContent).toBe('Retry(5 s)');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+      expect(retry.disabled).toBe(true);
+      expect(retry.textContent).toBe('Retry(1 s)');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(retry.disabled).toBe(false);
+      expect(retry.textContent).toBe('Retry');
+
+      await act(async () => {
+        fireEvent.click(retry);
+      });
+      expect(searchCourses).toHaveBeenCalledTimes(2);
+      expect(searchCourses.mock.calls[1]?.[0]).toEqual(searchCourses.mock.calls[0]?.[0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends the RATE_LIMITED wait on time when the system clock is set back during it', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] });
+    try {
+      const searchCourses = vi.fn<ProductApiPort['searchCourses']>()
+        .mockRejectedValueOnce(apiError(429, 'RATE_LIMITED', 'error.rate_limited', [
+          { kind: 'RETRY_AFTER_SECONDS', seconds: 5 },
+        ]))
+        .mockResolvedValue(emptyCourses);
+      const view = renderWorkspace(productRuntime({ searchCourses }));
+      applyNewBrunswick();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+      });
+
+      const alert = within(resultsColumn(view.container)).getByRole('alert');
+      const retry = within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      expect(retry.disabled).toBe(true);
+      // An hour back on the wall clock, e.g. a time sync after a virtual machine resumes.
+      vi.setSystemTime(Date.now() - 3_600_000);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+      expect(retry.disabled).toBe(true);
+      expect(retry.textContent).toBe('Retry(1 s)');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(retry.disabled).toBe(false);
+      expect(retry.textContent).toBe('Retry');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['SECTION_NOT_FOUND', 404, 'error.section_not_found', 'The requested Section was not found.'],
+    ['INVALID_SECTION_KEY', 400, 'error.invalid_section_key', 'The Section identity is invalid.'],
+  ] as const)('explains a %s Section route failure and retries the same Section', async (
+    code,
+    status,
+    messageKey,
+    text,
+  ) => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockRejectedValueOnce(apiError(status, code, messageKey))
+      .mockImplementation(() => new Promise(() => undefined));
+    const view = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/12345`);
+    const route = sectionRoute(view.container);
+
+    const alert = await within(route).findByRole('alert');
+    expect(within(alert).getByText(text)).toBeTruthy();
+    expect(within(alert).queryByText('This Section address is invalid or no longer available.')).toBeNull();
+    expect(within(alert).getByRole('button', { name: 'Back' })).toBeTruthy();
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(2));
+    expect(sectionDetail.mock.calls[1]?.[0]).toEqual({
+      contractVersion: 3,
+      key: { campus: 'NB', index: '12345', term: TERM },
+    });
+    expect(within(route).queryByRole('alert')).toBeNull();
+    expect(within(route).getByRole('status')).toBeTruthy();
+  });
+
+  it.each([
+    ['a network failure', () => new TypeError('Failed to fetch')],
+    ['a response without an error envelope', () => new ProductClientError(502, null)],
+    ['an error envelope whose message key is not in the catalog', () => (
+      apiError(503, 'UPSTREAM_UNAVAILABLE', 'error.not_in_this_catalog')
+    )],
+  ] as const)('explains %s on a Section route with the generic failure text', async (_label, failure) => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockRejectedValueOnce(failure())
+      .mockImplementation(() => new Promise(() => undefined));
+    const view = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/12345`);
+    const route = sectionRoute(view.container);
+
+    const alert = await within(route).findByRole('alert');
+    // The address was well formed and requested, so the failure is not blamed on it.
+    expect(within(alert).getByText('Something went wrong. Please try again.')).toBeTruthy();
+    expect(within(alert).queryByText('This Section address is invalid or no longer available.')).toBeNull();
+    expect(alert.textContent).not.toContain('error.not_in_this_catalog');
+    expect(within(alert).getByRole('button', { name: 'Back' })).toBeTruthy();
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  it('moves focus to the Section route heading once a retried request settles', async () => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockRejectedValueOnce(apiError(500, 'INTERNAL_ERROR', 'error.internal'))
+      .mockRejectedValueOnce(apiError(404, 'SECTION_NOT_FOUND', 'error.section_not_found'));
+    const view = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/12345`);
+    const route = sectionRoute(view.container);
+    const heading = within(route).getByRole('heading', { level: 3, name: 'Section detail' });
+    expect(heading.getAttribute('tabindex')).toBe('-1');
+
+    const first = await within(route).findByRole('alert');
+    // The first failure of an opened route does not move focus.
+    expect(document.activeElement).not.toBe(heading);
+    const retry = within(first).getByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+
+    expect(await within(route).findByText('The requested Section was not found.')).toBeTruthy();
+    // Retry left with its panel; focus lands on the route heading instead of <body>.
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(sectionDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves focus on a control the user moved to while a retried Section request ran', async () => {
+    let settleRetry: (error: unknown) => void = () => undefined;
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockRejectedValueOnce(apiError(500, 'INTERNAL_ERROR', 'error.internal'))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        settleRetry = reject;
+      }));
+    const view = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/12345`);
+    const route = sectionRoute(view.container);
+    const heading = within(route).getByRole('heading', { level: 3, name: 'Section detail' });
+    const retry = within(await within(route).findByRole('alert')).getByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(2));
+
+    // While the retried request runs, the user moves on to the Back link.
+    const backLink = within(route).getByRole('link', { name: /Back to course results/u });
+    backLink.focus();
+    await act(async () => {
+      settleRetry(apiError(404, 'SECTION_NOT_FOUND', 'error.section_not_found'));
+    });
+    expect(await within(route).findByText('The requested Section was not found.')).toBeTruthy();
+    expect(document.activeElement).toBe(backLink);
+    expect(document.activeElement).not.toBe(heading);
+  });
+
+  it('moves no focus for another Section opened while a retried request ran', async () => {
+    let settleRetry: (error: unknown) => void = () => undefined;
+    let settleOther: (error: unknown) => void = () => undefined;
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>()
+      .mockRejectedValueOnce(apiError(500, 'INTERNAL_ERROR', 'error.internal'))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        settleRetry = reject;
+      }))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        settleOther = reject;
+      }));
+
+    function OpenAnotherSection() {
+      const { navigate } = useAppRouter();
+      return (
+        <button onClick={() => navigate(`/sections/${TERM}/NB/54321`)} type="button">
+          Open another Section
+        </button>
+      );
+    }
+
+    const view = render(
+      <BcspI18nProvider initialLocale="en-US">
+        <AppRouterProvider initialPath={`/sections/${TERM}/NB/12345`}>
+          <SearchWorkspace
+            runtime={productRuntime({ sectionDetail })}
+            serviceStatus={serviceStatus(true)}
+            shellState={shellState}
+          />
+          <OpenAnotherSection />
+        </AppRouterProvider>
+      </BcspI18nProvider>,
+    );
+    const route = sectionRoute(view.container);
+    const heading = within(route).getByRole('heading', { level: 3, name: 'Section detail' });
+    const retry = within(await within(route).findByRole('alert')).getByRole('button', { name: 'Retry' });
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(2));
+    // Retry left with its panel, so focus is lost: the state in which a settled retry moves it.
+    expect(document.activeElement).toBe(document.body);
+
+    // A pointer opens another Section (focus stays lost) before the retried request settles.
+    fireEvent.click(screen.getByRole('button', { name: 'Open another Section' }));
+    await waitFor(() => expect(sectionDetail).toHaveBeenCalledTimes(3));
+    expect(sectionDetail.mock.calls[2]?.[0].key.index).toBe('54321');
+    await act(async () => {
+      settleRetry(apiError(500, 'INTERNAL_ERROR', 'error.internal'));
+      settleOther(apiError(404, 'SECTION_NOT_FOUND', 'error.section_not_found'));
+    });
+    expect(await within(sectionRoute(view.container)).findByText('The requested Section was not found.'))
+      .toBeTruthy();
+    // That request was not the retried one, so focus is left where it is.
+    expect(document.activeElement).not.toBe(heading);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('shows a malformed Section address with Back only, no Retry, and no route template', async () => {
+    const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>();
+    const view = renderWorkspace(productRuntime({ sectionDetail }), `/sections/${TERM}/NB/not-an-index`);
+    const route = sectionRoute(view.container);
+    const alert = await within(route).findByRole('alert');
+    // No request was made, so there is nothing to retry and no Section identity to show.
+    expect(within(alert).getByText('This Section address is invalid or no longer available.')).toBeTruthy();
+    expect(within(alert).getByRole('button', { name: 'Back' })).toBeTruthy();
+    expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(route.querySelector('.bcsp-search-workspace__route-meta')).toBeNull();
+    expect(route.textContent).not.toContain('/sections/term/campus/index');
+    expect(sectionDetail).not.toHaveBeenCalled();
   });
 });

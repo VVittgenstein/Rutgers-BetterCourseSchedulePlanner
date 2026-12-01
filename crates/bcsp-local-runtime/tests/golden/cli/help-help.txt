@@ -1,0 +1,32 @@
+RBCSP.exe help [COMMAND...]
+
+Print text help for every command, or for the command named.
+
+Prints English text: the commands, the global options, the exit codes and
+typical calls; with a command named, every option of that command with its
+values and examples.
+
+-h or --help after any command prints the help of that command, and RBCSP.exe
+-h or RBCSP.exe --help is RBCSP.exe help. help reads no instance and starts
+nothing.
+
+Arguments:
+  COMMAND...  The command to describe, such as instance start. Optional.
+
+Output:
+  Plain text on stdout, exit 0. A COMMAND that names no command is answered
+  with one JSON document instead: UNKNOWN_COMMAND, exit 2.
+
+Maps to:
+  - No request: the text is generated from the command table.
+
+Examples:
+  RBCSP.exe help
+  RBCSP.exe help instance start
+  RBCSP.exe instance stop --help
+
+Error codes:
+  USAGE_ERROR      Exit 2. Correct the argument named in details and repeat the
+                   command; RBCSP.exe help <command> lists every option.
+  UNKNOWN_COMMAND  Exit 2. Use one of the candidates in details, or run
+                   RBCSP.exe help for the list of commands.

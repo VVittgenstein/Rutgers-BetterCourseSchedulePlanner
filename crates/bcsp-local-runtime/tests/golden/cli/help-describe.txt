@@ -1,0 +1,34 @@
+RBCSP.exe describe [options]
+
+Print every command, option, exit code and error code as one JSON document.
+
+The machine-readable form of help: every command with its arguments, their
+kinds, defaults, values and ranges, the global options it accepts, its output
+and the error codes it can end with; every exit code with the next action it
+calls for; and every error code with its exit code, whether repeating the
+command can succeed, and a fixed hint.
+
+describe reads no instance and starts nothing.
+
+Global options:
+  --pretty   Indent the JSON document.
+  --utf8     Write characters outside ASCII as UTF-8 instead of \uXXXX escapes.
+  --verbose  Write progress notes to stderr. Their text is not part of the
+             interface.
+
+Output:
+  data: {cliContract, release, invocation, globalOptions, commands, exitCodes,
+  errorCodes}.
+
+Maps to:
+  - No request: generated from the command table and the error code sets.
+
+Examples:
+  RBCSP.exe describe
+  RBCSP.exe describe --pretty
+
+Error codes:
+  USAGE_ERROR  Exit 2. Correct the argument named in details and repeat the
+               command; RBCSP.exe help <command> lists every option.
+  INTERNAL     Exit 1. The command line failed unexpectedly; report message
+               together with the output of RBCSP.exe version.

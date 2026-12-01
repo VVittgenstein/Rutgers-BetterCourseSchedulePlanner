@@ -1,0 +1,7 @@
+RBCSP.exe service <status> [options]
+
+Commands:
+  service status  Report whether the instance's course data is ready, by term
+                  and campus.
+
+RBCSP.exe help service <command> prints the options of one command.

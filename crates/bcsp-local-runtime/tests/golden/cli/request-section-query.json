@@ -1,0 +1,67 @@
+{
+  "filters": {
+    "contractVersion": 3,
+    "values": {
+      "term": "92026",
+      "campuses": [
+        "NB"
+      ],
+      "subjects": [
+        "198"
+      ],
+      "keywords": [],
+      "courseNumberBands": [
+        300
+      ],
+      "levels": [],
+      "credits": null,
+      "core": {
+        "codes": [],
+        "mode": "ANY"
+      },
+      "prerequisite": "ANY",
+      "sectionIndexes": [],
+      "openStatuses": [
+        "OPEN",
+        "UNKNOWN"
+      ],
+      "modalities": [
+        "ON_CAMPUS_OR_IN_PERSON",
+        "HYBRID"
+      ],
+      "synchronicities": [],
+      "instructors": [],
+      "availability": [
+        {
+          "weekday": "TUESDAY",
+          "startMinute": 720,
+          "endMinute": 1080
+        },
+        {
+          "weekday": "THURSDAY",
+          "startMinute": 720,
+          "endMinute": 1080
+        }
+      ],
+      "meetingLocations": {
+        "locations": [],
+        "mode": "ANY_MEETING"
+      },
+      "examCodes": [],
+      "permission": "ANY",
+      "includeIncomplete": {
+        "prerequisite": false,
+        "modality": true,
+        "synchronicity": true
+      }
+    }
+  },
+  "page": {
+    "page": 1,
+    "pageSize": 40
+  },
+  "sort": {
+    "field": "OPEN_STATUS",
+    "direction": "DESCENDING"
+  }
+}

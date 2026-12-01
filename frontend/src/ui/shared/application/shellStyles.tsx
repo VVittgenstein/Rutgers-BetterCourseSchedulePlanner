@@ -691,6 +691,13 @@ export const BCSP_SHELL_CSS = String.raw`
   transform: translateY(1px);
 }
 
+/* Interrupted: Retry ends the first row of the card, beside the headline. */
+.bcsp-service-status__lead .bcsp-service-status__retry {
+  flex: none;
+  margin-top: 0;
+  margin-left: auto;
+}
+
 /* ---- Footer ---- */
 .bcsp-footer {
   display: flex;

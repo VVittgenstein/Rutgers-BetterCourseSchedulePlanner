@@ -15,14 +15,23 @@
 //! statement about the program. The two are counted separately because they
 //! answer different questions, and one of them tears down physical watches
 //! while the other does not.
+//!
+//! All of the above is the BROWSER runtime, the one the user starts with no
+//! arguments. A HEADLESS runtime is started for a client that has no page,
+//! so "the last page left" cannot be what ends it. It runs no countdown at
+//! all; it exits once nothing has used it for its idle period -- no page, no
+//! watch connection and no API request, all three at once, where a request
+//! still being answered counts until it is answered.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bcsp_application::{OutboundSender, WebSocketExtension};
 use bcsp_contracts::{TraceId, WsClientEnvelope, WsServerEnvelope, decode_versioned_envelope_json};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// How long the program stays alive after the last page leaves.
 ///
@@ -30,6 +39,198 @@ use serde::{Deserialize, Serialize};
 /// refresh, a browser restart, and a user closing one window to open another,
 /// and short enough that a program nobody is using does not sit there.
 pub const LOCAL_IDLE_EXIT_COUNTDOWN: Duration = Duration::from_secs(60);
+
+/// How long a headless runtime stays alive with nothing using it, unless its
+/// caller chose otherwise.
+///
+/// A product number, approved with the command line: a client issuing one
+/// query after another does not pay a cold start for each, and a runtime
+/// nobody is using any more stops by itself.
+pub const LOCAL_HEADLESS_IDLE_EXIT_DEFAULT: Duration = Duration::from_secs(10 * 60);
+
+/// The shortest idle period a headless runtime accepts.
+pub const LOCAL_HEADLESS_IDLE_EXIT_MIN: Duration = Duration::from_secs(5);
+
+/// The longest idle period a headless runtime accepts.
+pub const LOCAL_HEADLESS_IDLE_EXIT_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The idle period of a headless runtime: whole seconds, inside the accepted
+/// range.
+///
+/// The range is checked here rather than by whoever parses the option, so a
+/// runtime can never be started with a period that ends it before a client's
+/// first request or keeps it alive for days. Whole seconds because the
+/// instance route reports the period as `afterSeconds`: a fraction would be
+/// dropped from that report while the runtime still waited it out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalHeadlessIdleExit(Duration);
+
+impl LocalHeadlessIdleExit {
+    pub fn new(after: Duration) -> Result<Self, LocalHeadlessIdleExitError> {
+        if after.subsec_nanos() == 0
+            && (LOCAL_HEADLESS_IDLE_EXIT_MIN..=LOCAL_HEADLESS_IDLE_EXIT_MAX).contains(&after)
+        {
+            Ok(Self(after))
+        } else {
+            Err(LocalHeadlessIdleExitError { requested: after })
+        }
+    }
+
+    pub const fn after(self) -> Duration {
+        self.0
+    }
+}
+
+impl Default for LocalHeadlessIdleExit {
+    fn default() -> Self {
+        Self(LOCAL_HEADLESS_IDLE_EXIT_DEFAULT)
+    }
+}
+
+/// A headless idle period outside the accepted range, or not whole seconds.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error(
+    "a headless idle period must be whole seconds from 5 seconds to 24 hours, not {requested:?}"
+)]
+pub struct LocalHeadlessIdleExitError {
+    requested: Duration,
+}
+
+impl LocalHeadlessIdleExitError {
+    pub const fn requested(self) -> Duration {
+        self.requested
+    }
+}
+
+/// How clients use the runtime through `/api/`: when they last did, and
+/// whether a request is being answered right now.
+///
+/// Every HTTP request under `/api/` is recorded when it arrives and when it
+/// is answered, and counts as in progress in between. A watch connection is
+/// recorded when it opens and when it closes: its upgrade is a request to
+/// `/api/v1/watch` that never reaches the route extension, and the idle rule
+/// otherwise sees the connection only on the ticks it spans.
+///
+/// Written on whichever thread serves the request or the connection, and
+/// read by the idle rule on the maintenance tick, so it is atomics rather
+/// than a lock. The latest use is milliseconds after `origin`, only ever
+/// moved forward, because two threads can finish recording in the opposite
+/// order to the one their requests arrived in.
+pub(crate) struct LocalApiActivity {
+    origin: Instant,
+    latest_millis: AtomicU64,
+    /// Requests that have arrived and have not been answered yet.
+    in_progress: AtomicUsize,
+}
+
+impl Default for LocalApiActivity {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            latest_millis: AtomicU64::new(0),
+            in_progress: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl LocalApiActivity {
+    /// Records one moment of use: a watch connection opening or closing.
+    pub(crate) fn record(&self) {
+        self.record_at(Instant::now());
+    }
+
+    fn record_at(&self, at: Instant) {
+        let millis = u64::try_from(at.saturating_duration_since(self.origin).as_millis())
+            .unwrap_or(u64::MAX);
+        self.latest_millis.fetch_max(millis, Ordering::Relaxed);
+    }
+
+    /// Records a request arriving, and counts it as in progress until the
+    /// returned guard is dropped, which records when it was answered.
+    ///
+    /// A request can wait for the prepared snapshot and then for the
+    /// operational storage lock for longer than the shortest idle period.
+    /// Measured from its arrival alone, the runtime could decide it was idle
+    /// while it was still answering.
+    pub(crate) fn begin_request(&self) -> LocalApiRequest<'_> {
+        self.in_progress.fetch_add(1, Ordering::SeqCst);
+        self.record();
+        LocalApiRequest { activity: self }
+    }
+
+    /// Whether a request is being answered right now.
+    ///
+    /// Read before [`Self::latest`]: a request that is no longer counted here
+    /// has already recorded when it was answered.
+    pub(crate) fn request_in_progress(&self) -> bool {
+        self.in_progress.load(Ordering::SeqCst) > 0
+    }
+
+    /// The latest use, or when this record was created if there has been
+    /// none yet.
+    pub(crate) fn latest(&self) -> Instant {
+        let millis = self.latest_millis.load(Ordering::Relaxed);
+        self.origin
+            .checked_add(Duration::from_millis(millis))
+            .unwrap_or(self.origin)
+    }
+}
+
+/// A request being answered; see [`LocalApiActivity::begin_request`].
+pub(crate) struct LocalApiRequest<'a> {
+    activity: &'a LocalApiActivity,
+}
+
+impl Drop for LocalApiRequest<'_> {
+    fn drop(&mut self) {
+        // The answer is recorded BEFORE the request stops counting, and the
+        // count is sequentially consistent: a tick that no longer sees the
+        // request in progress also sees when it was answered, rather than
+        // measuring the idle period from its arrival.
+        self.activity.record();
+        self.activity.in_progress.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The rule that ends a headless runtime: no page, no watch connection and
+/// no API request, all at once, for `after`. A request still being answered
+/// is an API request for as long as it takes.
+struct IdleExitRule {
+    after: Duration,
+    /// The watch socket's audience, read on each tick. Injected rather than
+    /// counted here: those connections belong to the watch route, and a
+    /// second count kept beside it would be how the two disagree.
+    watch_connections: Box<dyn Fn() -> usize + Send + Sync>,
+    api_activity: Arc<LocalApiActivity>,
+}
+
+impl IdleExitRule {
+    /// When the runtime is due to exit if it is still empty, counting from the
+    /// last moment something was attached or the latest use `api_activity`
+    /// recorded, whichever is later.
+    fn due_at(&self, occupied_at: Instant) -> Option<Instant> {
+        occupied_at
+            .max(self.api_activity.latest())
+            .checked_add(self.after)
+    }
+}
+
+/// What the idle rule would do right now, for the instance route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LocalIdleExitSchedule {
+    pub(crate) after: Duration,
+    /// `None` while a page or a watch connection is attached, or once the
+    /// exit has been asked for: there is no idle exit to schedule then.
+    pub(crate) due_at: Option<Instant>,
+}
+
+/// What the instance route reports about presence, all from one moment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LocalPresenceReading {
+    pub(crate) state: LocalPresenceStateV1,
+    /// `None` on a browser runtime, which has no idle exit.
+    pub(crate) idle_exit: Option<LocalIdleExitSchedule>,
+}
 
 /// How long a connection has to say which tab it is before it is dropped.
 ///
@@ -110,11 +311,27 @@ struct Registry {
     /// countdown rather than a four-times-a-second stutter.
     announced_second: Option<u64>,
     sealed: bool,
+    /// Headless only: the last moment a page or a watch connection was
+    /// attached, or the first idle check if nothing ever was.
+    ///
+    /// The idle rule measures how long the runtime has been EMPTY, so what
+    /// counts is the last moment something was here -- including the moment
+    /// a page left, which is why `pages_before` is kept as well.
+    occupied_at: Option<Instant>,
+    /// Headless only: the page count the previous reconcile saw.
+    pages_before: u64,
 }
 
 impl Registry {
     fn pages(&self) -> u64 {
         u64::try_from(self.tabs.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Only ever moves forward. Page changes are stamped with the time they
+    /// happen and the idle check with the time it runs, and an earlier stamp
+    /// arriving later must not shorten the occupied time already seen.
+    fn mark_occupied(&mut self, now: Instant) {
+        self.occupied_at = Some(self.occupied_at.map_or(now, |at| at.max(now)));
     }
 }
 
@@ -132,6 +349,8 @@ pub struct LocalPresenceRoute {
     /// events are entirely about the person at the keyboard -- a page opened,
     /// a page closed, the program is about to exit -- so it reports them.
     console: Option<std::sync::Arc<crate::LocalConsole>>,
+    /// Present on a headless runtime, where it replaces the countdown.
+    idle: Option<IdleExitRule>,
 }
 
 impl LocalPresenceRoute {
@@ -145,12 +364,38 @@ impl LocalPresenceRoute {
                 generation: 0,
                 announced_second: None,
                 sealed: false,
+                occupied_at: None,
+                pages_before: 0,
             }),
             countdown: LOCAL_IDLE_EXIT_COUNTDOWN,
             hello_deadline: LOCAL_PRESENCE_HELLO_DEADLINE,
             request_exit: Box::new(request_exit),
             console: None,
+            idle: None,
         }
+    }
+
+    /// Makes this the presence route of a headless runtime.
+    ///
+    /// The last page leaving no longer starts a countdown. Instead every tick
+    /// asks whether the runtime has had no page, no watch connection and no
+    /// API request for `after`, and when it has, asks for the exit exactly
+    /// once through the same callback the countdown would have used. The
+    /// period is not range-checked here, so a test can use a short one; the
+    /// product range is enforced by [`LocalHeadlessIdleExit`].
+    #[must_use]
+    pub(crate) fn with_headless_idle_exit(
+        mut self,
+        after: Duration,
+        watch_connections: impl Fn() -> usize + Send + Sync + 'static,
+        api_activity: Arc<LocalApiActivity>,
+    ) -> Self {
+        self.idle = Some(IdleExitRule {
+            after,
+            watch_connections: Box::new(watch_connections),
+            api_activity,
+        });
+        self
     }
 
     #[must_use]
@@ -189,6 +434,43 @@ impl LocalPresenceRoute {
         }
     }
 
+    /// The page count, the phase and the idle exit, read under one lock.
+    ///
+    /// One lock, so a report never pairs a page with a due time, or an exit
+    /// the idle rule has already decided with a phase that is still running.
+    /// `watch_connections` is passed in by the caller that reports it, so the
+    /// count shown beside the due time is the one it was computed from.
+    ///
+    /// The due time is the earliest the runtime can exit: the idle period
+    /// after the later of the last attachment and the latest request.
+    /// Anything attaching, a request arriving, and a request still being
+    /// answered each move it later; the exit itself starts on the first tick
+    /// at or after it.
+    pub(crate) fn reading(&self, watch_connections: usize) -> LocalPresenceReading {
+        let now = Instant::now();
+        let registry = self.lock();
+        let state = LocalPresenceStateV1 {
+            pages: registry.pages(),
+            phase: registry.phase,
+        };
+        let idle_exit = self.idle.as_ref().map(|idle| LocalIdleExitSchedule {
+            after: idle.after,
+            due_at: if registry.sealed
+                || registry.phase == LocalPresencePhase::Exiting
+                || state.pages > 0
+                || watch_connections > 0
+            {
+                None
+            } else {
+                // Before the first tick nothing has been measured yet, and
+                // the idle period cannot have started earlier than this
+                // question.
+                idle.due_at(registry.occupied_at.unwrap_or(now))
+            },
+        });
+        LocalPresenceReading { state, idle_exit }
+    }
+
     /// Stops the countdown for good, for an exit that is already happening.
     ///
     /// Called from the ordered shutdown so a countdown cannot fire a second
@@ -217,6 +499,19 @@ impl LocalPresenceRoute {
     /// program exits with a page open.
     fn reconcile(&self, registry: &mut Registry, now: Instant) -> bool {
         if registry.sealed {
+            return false;
+        }
+        if self.idle.is_some() {
+            // A headless runtime has no countdown. A page change only moves
+            // the start of the idle period: a page that just registered and
+            // a page that just left were both here a moment ago. Whether the
+            // period has run out is decided on the tick, where the watch
+            // connections and the last request are read as well.
+            let pages = registry.pages();
+            if pages > 0 || registry.pages_before > 0 {
+                registry.mark_occupied(now);
+            }
+            registry.pages_before = pages;
             return false;
         }
         let pages = registry.pages();
@@ -454,10 +749,63 @@ impl WebSocketExtension for LocalPresenceRoute {
             self.close_unidentified(connection_id);
         }
         self.after_change(now);
+        if self.idle.is_some() {
+            self.expire_idle(Instant::now());
+        }
     }
 }
 
 impl LocalPresenceRoute {
+    /// The headless idle rule, evaluated as of `now`.
+    ///
+    /// Runs on the maintenance tick only. Asking for the exit is final: the
+    /// phase becomes `Exiting` under the same lock that decided it, so a
+    /// request, a page or a watch connection arriving afterwards cannot undo
+    /// it, and a later tick cannot ask a second time.
+    fn expire_idle(&self, now: Instant) {
+        let Some(idle) = self.idle.as_ref() else {
+            return;
+        };
+        // Read before taking the presence lock: the watch socket has a lock of
+        // its own, and nothing here needs both at once.
+        let watch_connections = (idle.watch_connections)();
+        let exit = {
+            let mut registry = self.lock();
+            if registry.sealed || registry.phase == LocalPresencePhase::Exiting {
+                false
+            } else if registry.pages() > 0 || watch_connections > 0 {
+                registry.mark_occupied(now);
+                false
+            } else {
+                // The first check is where the idle period of a runtime that
+                // never had anything attached starts: the tick begins when
+                // the runtime starts serving, not when it was opened.
+                let occupied_at = *registry.occupied_at.get_or_insert(now);
+                // A request still being answered is use however long it
+                // waits; when it is answered its end is recorded, and the
+                // idle period runs from there. Checked before the due time
+                // is read, which is the order the request's end is published
+                // in.
+                if !idle.api_activity.request_in_progress()
+                    && idle.due_at(occupied_at).is_some_and(|due_at| now >= due_at)
+                {
+                    registry.phase = LocalPresencePhase::Exiting;
+                    tracing::info!(
+                        seconds = idle.after.as_secs(),
+                        "no page, watch connection or API request for the idle period; \
+                         shutting the headless runtime down"
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if exit {
+            (self.request_exit)();
+        }
+    }
+
     /// Ends a connection by dropping the only thing that keeps its pump alive.
     ///
     /// The shared transport has no close-with-reason primitive: a connection
@@ -936,5 +1284,327 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         harness.route.tick();
         assert_eq!(*harness.exits.lock().expect("exit counter"), 0);
+    }
+
+    struct IdleHarness {
+        route: LocalPresenceRoute,
+        exits: Arc<Mutex<u32>>,
+        watch_connections: Arc<std::sync::atomic::AtomicUsize>,
+        activity: Arc<LocalApiActivity>,
+    }
+
+    impl IdleHarness {
+        fn exits(&self) -> u32 {
+            *self.exits.lock().expect("exit counter")
+        }
+    }
+
+    /// A headless route. Its countdown is short on purpose: if the last page
+    /// leaving started one, a test would see the exit it asks for.
+    fn idle_harness(after: Duration) -> IdleHarness {
+        let exits = Arc::new(Mutex::new(0));
+        let counter = exits.clone();
+        let watch_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watchers = watch_connections.clone();
+        let activity = Arc::new(LocalApiActivity::default());
+        let route = LocalPresenceRoute::new(move || {
+            *counter.lock().expect("exit counter") += 1;
+        })
+        .with_countdown(Duration::from_millis(40))
+        .with_hello_deadline(Duration::from_secs(30))
+        .with_headless_idle_exit(
+            after,
+            move || watchers.load(Ordering::SeqCst),
+            activity.clone(),
+        );
+        IdleHarness {
+            route,
+            exits,
+            watch_connections,
+            activity,
+        }
+    }
+
+    #[test]
+    fn the_headless_idle_period_is_ten_minutes_by_default_and_kept_in_range() {
+        assert_eq!(LOCAL_HEADLESS_IDLE_EXIT_DEFAULT, Duration::from_secs(600));
+        assert_eq!(
+            LocalHeadlessIdleExit::default().after(),
+            LOCAL_HEADLESS_IDLE_EXIT_DEFAULT
+        );
+        for accepted in [
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+            Duration::from_secs(24 * 60 * 60),
+        ] {
+            assert_eq!(
+                LocalHeadlessIdleExit::new(accepted).map(LocalHeadlessIdleExit::after),
+                Ok(accepted)
+            );
+        }
+        for refused in [
+            Duration::ZERO,
+            Duration::from_millis(4_999),
+            Duration::from_secs(24 * 60 * 60) + Duration::from_millis(1),
+            // In range, but not whole seconds: the instance route could not
+            // report it as `afterSeconds`.
+            Duration::from_millis(5_500),
+            Duration::from_secs(600) + Duration::from_nanos(1),
+        ] {
+            assert_eq!(
+                LocalHeadlessIdleExit::new(refused).map_err(LocalHeadlessIdleExitError::requested),
+                Err(refused)
+            );
+        }
+    }
+
+    #[test]
+    fn the_latest_api_request_only_moves_forward() {
+        let activity = LocalApiActivity::default();
+        let start = Instant::now();
+        activity.record_at(start + Duration::from_secs(2));
+        // A request that arrived earlier, recorded by a thread that got there
+        // later, must not pull the latest request back.
+        activity.record_at(start + Duration::from_secs(1));
+        let latest = activity.latest();
+        assert!(latest > start + Duration::from_millis(1_998), "{latest:?}");
+        assert!(latest <= start + Duration::from_secs(2), "{latest:?}");
+    }
+
+    #[test]
+    fn a_headless_runtime_that_never_had_a_page_still_reaches_its_idle_exit() {
+        // The opposite of the browser rule pinned above: nobody is coming to
+        // open a page, so waiting for one to leave would mean never exiting.
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        harness
+            .route
+            .expire_idle(start + Duration::from_millis(999));
+        assert_eq!(harness.exits(), 0);
+        assert_eq!(harness.route.state().phase, LocalPresencePhase::Running);
+
+        harness.route.expire_idle(start + Duration::from_secs(1));
+        assert_eq!(harness.exits(), 1);
+        assert_eq!(harness.route.state().phase, LocalPresencePhase::Exiting);
+    }
+
+    #[test]
+    fn the_maintenance_tick_applies_the_idle_rule() {
+        let harness = idle_harness(Duration::from_millis(50));
+        harness.route.tick();
+        std::thread::sleep(Duration::from_millis(150));
+        harness.route.tick();
+        harness.route.tick();
+        assert_eq!(harness.exits(), 1);
+    }
+
+    #[test]
+    fn a_page_holds_a_headless_runtime_open() {
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        let _page = attach(&harness.route, 1);
+        hello(&harness.route, 1, 100);
+        harness.route.expire_idle(start + Duration::from_secs(10));
+        assert_eq!(harness.exits(), 0, "a page is open");
+        assert_eq!(harness.route.state().phase, LocalPresencePhase::Running);
+    }
+
+    #[test]
+    fn the_idle_period_starts_when_the_last_page_leaves() {
+        let harness = idle_harness(Duration::from_millis(300));
+        let _page = attach(&harness.route, 1);
+        harness.route.tick();
+        hello(&harness.route, 1, 100);
+
+        // Longer than the idle period, and no tick in between to see the
+        // page: only its departure can say it was here until now.
+        std::thread::sleep(Duration::from_millis(400));
+        harness.route.disconnect(trace(1));
+        harness.route.tick();
+        assert_eq!(
+            harness.exits(),
+            0,
+            "the idle period starts when the page left, not when it arrived"
+        );
+        assert_eq!(
+            harness.route.state().phase,
+            LocalPresencePhase::Running,
+            "a headless runtime never counts down"
+        );
+
+        std::thread::sleep(Duration::from_millis(400));
+        harness.route.tick();
+        assert_eq!(harness.exits(), 1);
+    }
+
+    #[test]
+    fn a_page_that_registers_and_leaves_between_ticks_still_restarts_the_idle_period() {
+        let harness = idle_harness(Duration::from_millis(300));
+        harness.route.tick();
+        std::thread::sleep(Duration::from_millis(400));
+        // Here and gone between two ticks: the idle rule never sees it
+        // attached, and must still count from its departure.
+        let _page = attach(&harness.route, 1);
+        hello(&harness.route, 1, 100);
+        harness.route.disconnect(trace(1));
+        harness.route.tick();
+        assert_eq!(harness.exits(), 0);
+    }
+
+    #[test]
+    fn a_watch_connection_holds_a_headless_runtime_open() {
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        harness.watch_connections.store(1, Ordering::SeqCst);
+        harness.route.expire_idle(start + Duration::from_secs(10));
+        assert_eq!(harness.exits(), 0, "a watch connection is attached");
+
+        // The idle period runs from the last check that saw it.
+        harness.watch_connections.store(0, Ordering::SeqCst);
+        harness
+            .route
+            .expire_idle(start + Duration::from_millis(10_999));
+        assert_eq!(harness.exits(), 0);
+        harness.route.expire_idle(start + Duration::from_secs(11));
+        assert_eq!(harness.exits(), 1);
+    }
+
+    #[test]
+    fn an_api_request_postpones_the_idle_exit() {
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        harness
+            .activity
+            .record_at(start + Duration::from_millis(800));
+
+        // Past the period counted from the start, inside it counted from the
+        // request.
+        harness
+            .route
+            .expire_idle(start + Duration::from_millis(1_500));
+        assert_eq!(harness.exits(), 0);
+
+        harness
+            .route
+            .expire_idle(start + Duration::from_millis(1_800));
+        assert_eq!(harness.exits(), 1);
+    }
+
+    #[test]
+    fn nothing_after_the_idle_exit_withdraws_it_or_asks_again() {
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        harness.route.expire_idle(start + Duration::from_secs(1));
+        assert_eq!(harness.exits(), 1);
+
+        // A request and a watch connection arriving after the decision.
+        harness.activity.record_at(start + Duration::from_secs(2));
+        harness.watch_connections.store(1, Ordering::SeqCst);
+        harness.route.expire_idle(start + Duration::from_secs(2));
+        harness.watch_connections.store(0, Ordering::SeqCst);
+        harness.route.expire_idle(start + Duration::from_secs(10));
+        assert_eq!(harness.exits(), 1);
+        assert_eq!(harness.route.state().phase, LocalPresencePhase::Exiting);
+
+        // A page arriving now is refused, as it is on a browser runtime.
+        let (outbound, _rejected) = OutboundSender::unbounded_pair();
+        assert!(!harness.route.connect(trace(2), outbound));
+        let reading = harness.route.reading(0);
+        assert_eq!(reading.state.phase, LocalPresencePhase::Exiting);
+        assert_eq!(
+            reading.idle_exit.map(|schedule| schedule.due_at),
+            Some(None),
+            "an exit already decided has no due time"
+        );
+    }
+
+    #[test]
+    fn the_idle_schedule_says_when_the_idle_period_runs_out() {
+        let harness = idle_harness(Duration::from_secs(600));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        harness.activity.record_at(start + Duration::from_secs(5));
+
+        let reading = harness.route.reading(0);
+        assert_eq!(
+            reading.state,
+            LocalPresenceStateV1 {
+                pages: 0,
+                phase: LocalPresencePhase::Running,
+            }
+        );
+        let schedule = reading
+            .idle_exit
+            .expect("a headless route has an idle exit");
+        assert_eq!(schedule.after, Duration::from_secs(600));
+        let due_at = schedule.due_at.expect("nothing is attached");
+        assert!(
+            due_at > start + Duration::from_millis(604_998),
+            "{due_at:?}"
+        );
+        assert!(due_at <= start + Duration::from_secs(605), "{due_at:?}");
+
+        // Nothing is due while something is attached.
+        assert_eq!(harness.route.reading(1).idle_exit.unwrap().due_at, None);
+        let _page = attach(&harness.route, 1);
+        hello(&harness.route, 1, 100);
+        let reading = harness.route.reading(0);
+        assert_eq!(reading.state.pages, 1);
+        assert_eq!(reading.idle_exit.unwrap().due_at, None);
+
+        // A browser route has no idle exit at all.
+        assert_eq!(
+            harness_with(Duration::from_secs(60), Duration::from_secs(30))
+                .route
+                .reading(0)
+                .idle_exit,
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_still_being_answered_holds_a_headless_runtime_open() {
+        let harness = idle_harness(Duration::from_secs(1));
+        let start = Instant::now();
+        harness.route.expire_idle(start);
+        let request = harness.activity.begin_request();
+
+        // Far past the idle period counted from its arrival, and still being
+        // answered: a request waiting on a lock is a client using the runtime.
+        harness.route.expire_idle(start + Duration::from_secs(10));
+        assert_eq!(harness.exits(), 0, "a request is still being answered");
+        assert_eq!(harness.route.state().phase, LocalPresencePhase::Running);
+
+        // Once answered, the idle period runs from the answer.
+        let answered = Instant::now();
+        drop(request);
+        harness
+            .route
+            .expire_idle(answered + Duration::from_millis(998));
+        assert_eq!(harness.exits(), 0, "the idle period runs from the answer");
+        harness
+            .route
+            .expire_idle(Instant::now() + Duration::from_secs(1));
+        assert_eq!(harness.exits(), 1);
+    }
+
+    #[test]
+    fn requests_answered_in_any_order_leave_nothing_in_progress() {
+        let activity = LocalApiActivity::default();
+        let first = activity.begin_request();
+        let second = activity.begin_request();
+        assert!(activity.request_in_progress());
+        drop(first);
+        assert!(
+            activity.request_in_progress(),
+            "one is still being answered"
+        );
+        drop(second);
+        assert!(!activity.request_in_progress());
     }
 }

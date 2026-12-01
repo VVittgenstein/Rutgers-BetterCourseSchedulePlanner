@@ -547,6 +547,209 @@ function Start-Candidate {
     }
 }
 
+<#
+.SYNOPSIS
+Runs the candidate's command line once and reads both of its output pipes to
+their end.
+
+.DESCRIPTION
+This script holds the read ends of stdout and stderr. A pipe ends only when
+every process holding its write end has closed it, so an instance the command
+started that kept a write end would hold the output open after the command
+itself exited, which a caller capturing the output sees as a command that
+never returns. The exit and the end of the output are therefore waited for
+separately, the second for at most 10 seconds.
+
+The command runs under the same two variables as the rest of this rehearsal:
+no Rutgers access, and no browser window.
+#>
+function Invoke-CandidateCommandLine {
+    param(
+        [Parameter(Mandatory = $true)][string]$CandidateRoot,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][string]$Arguments
+    )
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = Join-Path $CandidateRoot 'RBCSP.exe'
+    $startInfo.Arguments = $Arguments
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.EnvironmentVariables['BCSP_CI_NO_RUTGERS'] = '1'
+    $startInfo.EnvironmentVariables['RBCSP_SKIP_BROWSER_LAUNCH'] = '1'
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    Assert-Condition ($process.Start()) "Windows could not start RBCSP.exe $Arguments."
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) {
+            Stop-TestProcessTree $process
+            throw "RBCSP.exe $Arguments did not exit within 120 seconds."
+        }
+        $process.WaitForExit()
+        $outputEnded = [System.Threading.Tasks.Task]::WaitAll(
+            [System.Threading.Tasks.Task[]]@($stdout, $stderr),
+            10000
+        )
+        Assert-Condition $outputEnded (
+            "The output of RBCSP.exe $Arguments was still open 10 seconds after it exited; " +
+            'a process it started holds the output pipe.'
+        )
+        return [pscustomobject]@{
+            Arguments = $Arguments
+            ExitCode = $process.ExitCode
+            Stdout = $stdout.Result
+            Stderr = $stderr.Result
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
+Reads a command-line result that must be a success of this command.
+
+.DESCRIPTION
+Exit code 0, nothing on stderr, and one JSON document on one line of stdout
+that reports success for exactly this command: the contract an agent reads.
+#>
+function Read-CommandLineSuccess {
+    param(
+        [Parameter(Mandatory = $true)]$Call,
+        [Parameter(Mandatory = $true)][string]$Command
+    )
+
+    Assert-Condition ($Call.ExitCode -eq 0) "RBCSP.exe $($Call.Arguments) exited with code $($Call.ExitCode): $($Call.Stdout)"
+    Assert-Condition ($Call.Stderr.Length -eq 0) "RBCSP.exe $($Call.Arguments) wrote to stderr: $($Call.Stderr)"
+    Assert-Condition (
+        $Call.Stdout.EndsWith("`n") -and -not $Call.Stdout.TrimEnd("`n").Contains("`n")
+    ) "RBCSP.exe $($Call.Arguments) did not write exactly one line to stdout."
+    $document = $Call.Stdout | ConvertFrom-Json
+    Assert-Condition (
+        [int]$document.cliContract -eq 1 -and
+        $document.ok -eq $true -and
+        [string]$document.command -ceq $Command
+    ) "RBCSP.exe $($Call.Arguments) did not report success: $($Call.Stdout)"
+    return $document
+}
+
+<#
+.SYNOPSIS
+version and describe answer from the command table alone.
+
+.DESCRIPTION
+Neither may touch the package: no lock is written, and the data directory is
+neither created nor removed. On a freshly extracted candidate this is the
+check that the command line does not claim the package the way a start does,
+since a claim creates the data directory before anything else.
+#>
+function Assert-CommandLineWithoutInstance {
+    param(
+        [Parameter(Mandatory = $true)][string]$CandidateRoot,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+    )
+
+    Write-Host '==> Running the command line without an instance'
+    $dataPath = Join-Path $CandidateRoot 'data'
+    $lockPath = Join-Path $dataPath 'rbcsp.instance.lock'
+    $dataExisted = Test-Path -LiteralPath $dataPath
+    Assert-Condition (-not (Test-Path -LiteralPath $lockPath)) 'An instance lock existed before version and describe ran.'
+
+    $version = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'version') 'version'
+    Assert-Condition (
+        [string]$version.data.release -ceq $releaseInputs.releaseVersion
+    ) "RBCSP.exe version reports release $($version.data.release), not $($releaseInputs.releaseVersion)."
+    $describe = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'describe') 'describe'
+    $paths = @($describe.data.commands | ForEach-Object { [string]$_.path })
+    foreach ($path in @('instance start', 'service status', 'instance stop')) {
+        Assert-Condition ($paths -ccontains $path) "RBCSP.exe describe does not list $path."
+    }
+
+    Assert-Condition (-not (Test-Path -LiteralPath $lockPath)) 'RBCSP.exe version or describe wrote an instance lock.'
+    Assert-Condition (
+        (Test-Path -LiteralPath $dataPath) -eq $dataExisted
+    ) 'RBCSP.exe version or describe changed whether the data directory exists.'
+}
+
+<#
+.SYNOPSIS
+Starts a headless instance through the command line, queries it, and stops it
+again, as an agent uses the candidate.
+
+.DESCRIPTION
+instance start is read through pipes, so it also proves that the instance it
+starts does not hold them (Invoke-CandidateCommandLine). service status has to
+be answered by THAT instance, and instance stop has to end it in order: the
+process exits with code 0, the lock is removed and no SQLite sidecar remains,
+as after the graceful exit of a candidate started without arguments. Whatever
+fails, no instance this step started is left running.
+#>
+function Assert-CommandLineInstanceCycle {
+    param(
+        [Parameter(Mandatory = $true)][string]$CandidateRoot,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][string]$CurrentTerm
+    )
+
+    Write-Host '==> Starting, querying and stopping a headless instance through the command line'
+    $executable = Join-Path $CandidateRoot 'RBCSP.exe'
+    $lockPath = Join-Path $CandidateRoot 'data\rbcsp.instance.lock'
+    Assert-Condition (-not (Test-Path -LiteralPath $lockPath)) 'An instance lock existed before the command line started an instance.'
+    $instance = $null
+    $stopped = $false
+    try {
+        $start = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'instance start') 'instance start'
+        Assert-Condition (
+            $start.data.running -eq $true -and
+            [string]$start.data.mode -ceq 'HEADLESS' -and
+            [string]$start.data.lifecycle -ceq 'RUNNING' -and
+            $start.data.launchedByThisCall -eq $true
+        ) "instance start did not report a headless instance it launched: $($start.data | ConvertTo-Json -Depth 8 -Compress)"
+        $instance = Get-Process -Id ([int]$start.data.pid) -ErrorAction SilentlyContinue
+        Assert-Condition (
+            $null -ne $instance -and $instance.Path -eq $executable
+        ) 'instance start reported a process that is not this candidate.'
+        # Held from here on, so the exit below is read from this process and
+        # not from whatever might later reuse its id.
+        $null = $instance.Handle
+        Assert-Condition (
+            (Read-SharedText $lockPath) -ceq ([string]$start.data.origin + "/`n")
+        ) 'The instance lock does not name the address instance start reported.'
+
+        $status = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'service status') 'service status'
+        Assert-Condition (
+            [int]$status.meta.instance.pid -eq [int]$start.data.pid -and
+            $status.meta.instance.launchedByThisCall -eq $false
+        ) 'service status was not answered by the instance the command line started.'
+        Assert-Condition (
+            [string]$status.data.termWindow.currentTerm -ceq $CurrentTerm
+        ) "service status reports current term $($status.data.termWindow.currentTerm), not $CurrentTerm."
+
+        $stop = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'instance stop') 'instance stop'
+        Assert-Condition ($stop.data.stopped -eq $true) "instance stop did not stop the instance: $($stop.data | ConvertTo-Json -Depth 8 -Compress)"
+        Assert-Condition ($instance.WaitForExit(15000)) 'The headless instance did not exit within 15 seconds after instance stop.'
+        $stopped = $true
+        Assert-Condition ($instance.ExitCode -eq 0) "The headless instance exited with code $($instance.ExitCode)."
+        Assert-Condition (-not (Test-Path -LiteralPath $lockPath)) 'The local instance lock remained after instance stop.'
+        $sidecars = @(Get-ChildItem -LiteralPath (Join-Path $CandidateRoot 'data') -File | Where-Object { $_.Name -match '(?i)(-wal|-shm)$' })
+        Assert-Condition ($sidecars.Count -eq 0) 'SQLite WAL/SHM sidecars remained after instance stop.'
+    }
+    finally {
+        if (-not $stopped) {
+            $leftovers = @(Get-Process -Name RBCSP -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $executable })
+            foreach ($leftover in $leftovers) {
+                Stop-TestProcessTree $leftover
+            }
+        }
+    }
+}
+
 function Stop-CandidateGracefully {
     param(
         [Parameter(Mandatory = $true)]$Run,
@@ -659,12 +862,13 @@ $upgradeRoot = Join-Path $verificationRoot 'upgrade files'
 $outsideOne = Join-Path $verificationRoot 'outside one'
 $outsideTwo = Join-Path $verificationRoot 'outside two'
 $outsideThree = Join-Path $verificationRoot 'outside three'
+$outsideFour = Join-Path $verificationRoot 'outside four'
 $logRoot = Join-Path $verificationRoot 'logs'
 $run = $null
 $attachment = $null
 $verificationSucceeded = $false
 
-New-Item -ItemType Directory -Path $candidateRoot, $upgradeRoot, $outsideOne, $outsideTwo, $outsideThree, $logRoot -Force | Out-Null
+New-Item -ItemType Directory -Path $candidateRoot, $upgradeRoot, $outsideOne, $outsideTwo, $outsideThree, $outsideFour, $logRoot -Force | Out-Null
 
 try {
     # Before anything is measured with it.
@@ -794,6 +998,10 @@ try {
         $_ -match '(?i)^api-ms-win-crt-.*\.dll$'
     })
     Assert-Condition ($forbiddenImports.Count -eq 0) "RBCSP.exe dynamically imports a C/C++ runtime: $($forbiddenImports -join ', ')"
+
+    # Before the first start, so the first run below still creates the data
+    # directory itself.
+    Assert-CommandLineWithoutInstance $candidateRoot $outsideOne
 
     $run = Start-Candidate $candidateRoot $outsideOne 'first' $logRoot
     $first = Read-Bootstrap $run.Origin
@@ -1042,6 +1250,11 @@ try {
     Stop-CandidateGracefully $run $thirdNonce
     $run = $null
 
+    # The command line on the candidate as a user leaves it: stopped, with
+    # its package-local database in place.
+    Assert-CommandLineWithoutInstance $candidateRoot $outsideFour
+    Assert-CommandLineInstanceCycle $candidateRoot $outsideFour $currentWatchableTerm
+
     $archiveHash = Get-LowerSha256 $ArchivePath
     $verificationSucceeded = $true
     [ordered]@{
@@ -1052,6 +1265,7 @@ try {
         restarts = 2
         desiredWatchCycle = 'NON_EMPTY_MATERIALIZED'
         materializedSection = "$($marker.term)/$($marker.campus)/$($marker.index)"
+        commandLine = 'HEADLESS_START_STOP'
     } | ConvertTo-Json -Compress
 }
 finally {

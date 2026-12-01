@@ -31,7 +31,7 @@ use time::OffsetDateTime;
 
 use crate::{
     DesiredWatchCoordinator, LocalConsole, LocalConsoleEvent, LocalPrimaryDatabase,
-    LocalRuntimeCore, history::LocalWatchHistorySink,
+    LocalRuntimeCore, history::LocalWatchHistorySink, presence::LocalApiActivity,
 };
 
 /// Frozen path of the local presence route.
@@ -210,6 +210,11 @@ pub struct LocalWatchRoute {
     watch: Arc<SharedWatchSocket>,
     coordinator: Arc<DesiredWatchCoordinator>,
     console: Option<Arc<LocalConsole>>,
+    /// Where a connection opening or closing is recorded for the headless
+    /// idle rule. The upgrade never passes through the route extension, and
+    /// the rule otherwise counts connections only on its tick, so one that
+    /// came and went between two ticks would not have been seen at all.
+    api_activity: Option<Arc<LocalApiActivity>>,
 }
 
 impl LocalWatchRoute {
@@ -221,6 +226,7 @@ impl LocalWatchRoute {
             watch,
             coordinator,
             console: None,
+            api_activity: None,
         }
     }
 
@@ -228,6 +234,18 @@ impl LocalWatchRoute {
     pub fn with_console(mut self, console: Arc<LocalConsole>) -> Self {
         self.console = Some(console);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_api_activity(mut self, api_activity: Arc<LocalApiActivity>) -> Self {
+        self.api_activity = Some(api_activity);
+        self
+    }
+
+    fn record_activity(&self) {
+        if let Some(api_activity) = &self.api_activity {
+            api_activity.record();
+        }
     }
 
     fn report(&self, event: &LocalConsoleEvent) {
@@ -248,6 +266,9 @@ impl LocalWatchRoute {
 
 impl WebSocketExtension for LocalWatchRoute {
     fn connect(&self, connection_id: TraceId, outbound: OutboundSender) -> bool {
+        // Before the connection is attached: an idle check that runs between
+        // the attach and this record would otherwise see neither.
+        self.record_activity();
         if !self.watch.connect(connection_id, outbound) {
             return false;
         }
@@ -299,6 +320,9 @@ impl WebSocketExtension for LocalWatchRoute {
 
     fn disconnect(&self, connection_id: TraceId) {
         self.watch.disconnect(connection_id);
+        // After it is detached: the idle period starts when the connection
+        // left, not at the last tick that happened to see it.
+        self.record_activity();
         // The last page leaving tears the physical watches down and keeps
         // every row: closing a tab is not the user changing their mind.
         self.reconcile_audience();

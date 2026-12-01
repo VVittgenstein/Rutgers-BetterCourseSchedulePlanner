@@ -4,15 +4,87 @@ use bcsp_application::{
     ExtensionRequest, ExtensionResponse, RequestMethod, RouteExtension, SessionNonce,
 };
 use bcsp_contracts::{
-    ApiErrorDetail, StableErrorCode, StableErrorCodeSet, SystemTraceIdSource, TraceIdSource,
-    TypedApiErrorBody, TypedApiErrorEnvelope,
+    ApiErrorDetail, HttpSuccessEnvelope, StableErrorCode, StableErrorCodeSet, SystemTraceIdSource,
+    TraceIdSource, TypedApiErrorBody, TypedApiErrorEnvelope,
 };
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use time::OffsetDateTime;
+
+use crate::LocalLaunchMode;
+use crate::presence::LocalApiActivity;
 
 static WEB_ASSETS: Dir<'_> = include_dir!("$OUT_DIR/web-assets");
 static RUNTIME_TEXT: &[u8] = include_bytes!("../assets/shell/runtime.txt");
+
+/// Frozen path of the instance route.
+pub const LOCAL_INSTANCE_PATH: &str = "/api/v1/local/instance";
+
+/// The instance route's own contract version, inside the HTTP envelope.
+pub const LOCAL_INSTANCE_CONTRACT_VERSION: u16 = 1;
+
+/// What `GET /api/v1/local/instance` answers.
+///
+/// The route a client asks before anything else: which runtime this is, how
+/// it was started, whether it is on its way out, and what is attached to it.
+/// Admission is the same as the bootstrap read -- the exact Host and nothing
+/// more -- and so is what it exposes: the bootstrap read also answers with
+/// the session nonce. Unlike the bootstrap read it binds no prepared snapshot
+/// and reads no database; every field comes from memory.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalInstanceV1 {
+    pub contract_version: u16,
+    pub mode: LocalLaunchMode,
+    pub lifecycle: LocalInstanceLifecycleV1,
+    /// The runtime's package version.
+    pub release: String,
+    pub pid: u32,
+    /// When the runtime was opened, in UTC.
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    pub session_nonce: String,
+    /// Pages registered on the presence route.
+    pub pages: u64,
+    /// Connections on the watch socket, the audience physical watches serve.
+    pub watch_connections: u64,
+    /// `None` on a browser runtime, which has no idle exit.
+    pub idle_exit: Option<LocalInstanceIdleExitV1>,
+}
+
+/// Whether the runtime has decided to exit.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LocalInstanceLifecycleV1 {
+    Running,
+    /// An exit has been asked for, by a client, a signal, the countdown or
+    /// the idle rule. Nothing withdraws it: the runtime is shutting down and
+    /// a client should wait for its record to disappear.
+    Exiting,
+}
+
+/// A headless runtime's idle exit.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalInstanceIdleExitV1 {
+    /// The idle period, in whole seconds; a headless runtime accepts no other.
+    pub after_seconds: u64,
+    /// The earliest time the runtime exits, in UTC: the idle period after
+    /// the later of the last page or watch connection and the latest API
+    /// request. Anything attaching, a request arriving, and a request still
+    /// being answered each move it later. The request that asked counts as a
+    /// request, so on a runtime with nothing attached this is the idle period
+    /// from now. `None` while a page or a watch connection is attached, and
+    /// once the runtime is exiting.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub due_at: Option<OffsetDateTime>,
+}
+
+/// What the instance route reports, supplied by the runtime that owns it.
+pub(crate) trait LocalInstanceSource: Send + Sync + 'static {
+    fn describe(&self, nonce: &SessionNonce) -> LocalInstanceV1;
+}
 
 /// A response whose status the surface chose.
 ///
@@ -267,6 +339,14 @@ pub struct LocalRouteExtension {
     surface: Box<dyn LocalSurfaceState>,
     request_exit: Box<dyn Fn() + Send + Sync>,
     product_routes: Arc<dyn RouteExtension>,
+    /// Optional so an isolated fixture can build the extension without a
+    /// runtime; the production composition always supplies it, and without
+    /// it the instance route reports that rather than inventing an instance.
+    instance: Option<Arc<dyn LocalInstanceSource>>,
+    /// Where every request under `/api/` is recorded for the headless idle
+    /// rule, from its arrival until it is answered. A browser runtime records
+    /// too and nothing reads it.
+    api_activity: Arc<LocalApiActivity>,
 }
 
 impl LocalRouteExtension {
@@ -289,11 +369,40 @@ impl LocalRouteExtension {
             surface,
             request_exit: Box::new(request_exit),
             product_routes,
+            instance: None,
+            api_activity: Arc::default(),
         }
+    }
+
+    /// Serves the instance route from `instance`, and records API requests
+    /// where the runtime's idle rule reads them.
+    #[must_use]
+    pub(crate) fn with_instance(
+        mut self,
+        instance: Arc<dyn LocalInstanceSource>,
+        api_activity: Arc<LocalApiActivity>,
+    ) -> Self {
+        self.instance = Some(instance);
+        self.api_activity = api_activity;
+        self
     }
 
     pub fn checkpoint_wal(&self) -> Result<(), LocalSurfaceFailure> {
         self.surface.checkpoint_wal()
+    }
+
+    fn instance_response(&self) -> ExtensionResponse {
+        let Some(instance) = self.instance.as_ref() else {
+            return failure_response(LocalSurfaceFailure::internal(
+                LocalApiErrorCode::InternalError,
+            ));
+        };
+        match serde_json::to_vec(&HttpSuccessEnvelope::new(instance.describe(&self.nonce))) {
+            Ok(body) => ExtensionResponse::json_bytes(200, body),
+            Err(_) => failure_response(LocalSurfaceFailure::internal(
+                LocalApiErrorCode::InternalError,
+            )),
+        }
     }
 
     fn surface_response(
@@ -309,6 +418,16 @@ impl LocalRouteExtension {
 
 impl RouteExtension for LocalRouteExtension {
     fn handle(&self, request: ExtensionRequest) -> ExtensionResponse {
+        // From arrival, before routing, until the response is built. The
+        // instance route itself counts, so a client asking about a headless
+        // runtime keeps it alive and the due time it is told already
+        // includes the question; and a request still waiting for the
+        // prepared snapshot or the storage lock keeps the runtime alive for
+        // as long as it waits.
+        let _in_progress = request
+            .path()
+            .starts_with("/api/")
+            .then(|| self.api_activity.begin_request());
         match (request.method(), request.path()) {
             (RequestMethod::Get, "/") => web_asset("local.html"),
             (RequestMethod::Get, path) if is_local_spa_shell_path(path) => web_asset("local.html"),
@@ -319,6 +438,7 @@ impl RouteExtension for LocalRouteExtension {
             (RequestMethod::Get, "/api/v1/local/bootstrap") => {
                 self.surface_response(|surface| surface.bootstrap(&self.nonce))
             }
+            (RequestMethod::Get, LOCAL_INSTANCE_PATH) => self.instance_response(),
             (RequestMethod::Get, crate::LOCAL_DESIRED_WATCH_PATH) => {
                 self.surface_response(|surface| surface.desired_watch())
             }
@@ -396,6 +516,7 @@ impl RouteExtension for LocalRouteExtension {
             (_, "/")
             | (_, "/runtime.txt")
             | (_, "/api/v1/local/bootstrap")
+            | (_, LOCAL_INSTANCE_PATH)
             | (_, "/api/v1/local/settings")
             | (_, crate::LOCAL_DESIRED_WATCH_PATH)
             | (_, crate::LOCAL_DESIRED_WATCH_BATCH_PATH)

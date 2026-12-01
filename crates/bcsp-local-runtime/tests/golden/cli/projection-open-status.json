@@ -1,0 +1,75 @@
+{
+  "sections": [
+    {
+      "section": "92026/NB/09223",
+      "open": {
+        "state": "OPEN",
+        "observedAt": "2026-11-20T14:59:30Z",
+        "freshUntil": "2026-11-20T15:00:30Z",
+        "uncertainty": null,
+        "freshAtEvaluation": true,
+        "source": "OPEN_STATUS",
+        "freshness": "FRESH",
+        "lastKnownGoodAgeSeconds": 30,
+        "ageSeconds": 30
+      },
+      "lastObservationId": "00000000-0000-4000-8000-000000000091",
+      "unknownFields": []
+    },
+    {
+      "section": "92026/NB/09224",
+      "open": {
+        "state": "CLOSED",
+        "observedAt": "2026-11-20T14:50:00Z",
+        "freshUntil": "2026-11-20T14:51:00Z",
+        "uncertainty": "STALE_LAST_KNOWN_GOOD",
+        "freshAtEvaluation": false,
+        "source": "OPEN_STATUS",
+        "freshness": "STALE",
+        "lastKnownGoodAgeSeconds": 600,
+        "ageSeconds": 600
+      },
+      "lastObservationId": "00000000-0000-4000-8000-000000000092",
+      "unknownFields": []
+    },
+    {
+      "section": "92026/NB/09225",
+      "open": {
+        "state": "UNKNOWN",
+        "observedAt": null,
+        "freshUntil": null,
+        "uncertainty": "NEVER_OBSERVED",
+        "freshAtEvaluation": false,
+        "source": "OPEN_STATUS",
+        "freshness": "UNKNOWN",
+        "lastKnownGoodAgeSeconds": null,
+        "ageSeconds": null
+      },
+      "lastObservationId": null,
+      "unknownFields": [
+        "open.observedAt",
+        "open.freshUntil",
+        "open.lastKnownGoodAgeSeconds",
+        "open.ageSeconds",
+        "lastObservationId"
+      ]
+    }
+  ],
+  "notFound": [
+    "92026/NB/09999"
+  ],
+  "targets": [
+    {
+      "target": "92026/NB",
+      "freshness": {
+        "state": "STALE",
+        "observedAt": "2026-11-20T14:50:00Z",
+        "freshUntil": "2026-11-20T14:51:00Z",
+        "lastKnownGoodAgeSeconds": 600,
+        "uncertainty": "STALE_LAST_KNOWN_GOOD"
+      },
+      "latestFailureAt": "2026-11-20T14:55:00Z",
+      "unknownFields": []
+    }
+  ]
+}

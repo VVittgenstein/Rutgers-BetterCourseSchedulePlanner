@@ -265,6 +265,14 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   line-height: var(--bcsp-lh-body-lg);
 }
 
+/* Recovery controls under a failure: the same row as .bcsp-state-panel__action. */
+.bcsp-search-state__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--bcsp-space-3);
+}
+
 @keyframes bcsp-search-state-turn {
   to { transform: rotate(360deg); }
 }
@@ -288,6 +296,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 }
 
 .bcsp-search-workspace__route-meta {
+  min-width: 0;
   margin: 0;
   color: var(--bcsp-ink-muted);
   font-family: var(--bcsp-font-mono);
@@ -295,6 +304,9 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
   text-transform: none;
+  /* A Section identity from the address can be one long word (up to 64 characters
+     per segment); it wraps instead of widening the page. */
+  overflow-wrap: anywhere;
 }
 
 .bcsp-search-workspace__back {

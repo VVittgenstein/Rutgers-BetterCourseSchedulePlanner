@@ -15,3 +15,17 @@
 # Preserve archived conversations and reference originals byte-for-byte.
 docs/** -text
 references/items/** -text
+
+# Keep encrypted content byte-for-byte.
+.kit/vault/** -text
+*.encrypted -text
+
+# The shared programs stay identical to the copies shipped with the skill.
+.kit/yzz-words.py text eol=lf
+.kit/encrypt.py text eol=lf
+.kit/encrypt.cmd text eol=crlf
+.kit/codex-bridge.py text eol=lf
+.kit/codex-bridge.md text eol=lf
+.kit/claude-bridge.py text eol=lf
+.kit/claude-bridge.md text eol=lf
+.kit/antigravity-bridge/** text eol=lf

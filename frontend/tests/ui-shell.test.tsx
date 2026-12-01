@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PublicCompositionRoot } from '../src/ui/public/PublicCompositionRoot';
 import { BCSP_SHELL_CSS } from '../src/ui/shared/application';
 import { ActionButton, BCSP_DESIGN_SYSTEM_CSS } from '../src/ui/shared/design-system';
+import { SEARCH_WORKSPACE_CSS } from '../src/ui/shared/search';
 import { FILTER_PANEL_CSS } from '../src/ui/shared/search/filters/FilterPanel';
 import { SEARCH_RESULTS_CSS } from '../src/ui/shared/search/results';
 import { WATCH_WORKSPACE_CSS } from '../src/ui/shared/watch';
@@ -297,7 +298,79 @@ describe('P7.2 responsive product shell', () => {
       { selector: '.bcsp-service-status__diagnostics p' },
     )).toBeTruthy();
     expect(screen.queryByText('All course data is ready')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    // Recovery sits in the card's first row, not inside the collapsed diagnostics.
+    expect(retry.closest('details:not([open])')).toBeNull();
+    expect(retry.closest('.bcsp-service-status__lead')).not.toBeNull();
+    // The headline describes it, which tells it apart from a page panel's Retry.
+    expect(screen.getByRole('button', { name: 'Retry', description: 'Service connection interrupted' }))
+      .toBe(retry);
+
+    const card = document.getElementById('bcsp-system-status');
+    if (card === null) throw new Error('Expected the status card.');
+    const requestsBeforeRetry = statusRequest.mock.calls.length;
+    retry.focus();
+    fireEvent.click(retry);
+    // Retry leaves with the interruption; keyboard focus stays in the card, not on <body>.
+    expect(document.activeElement).toBe(card);
+    // Reconnecting shows the retained snapshot at once; only `connected` proves the
+    // retried request succeeded.
+    await waitFor(() => expect(card.getAttribute('data-connection')).toBe('connected'));
+    expect(await screen.findByText('All course data is ready')).toBeTruthy();
+    expect(statusRequest.mock.calls.length).toBeGreaterThan(requestsBeforeRetry);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(document.activeElement).toBe(card);
+  });
+
+  it('returns the card to interrupted with Retry when the retried status request fails again', async () => {
+    const statusRequest = vi.fn<ProductApiPort['serviceStatus']>()
+      .mockResolvedValueOnce(serviceStatus())
+      .mockRejectedValue(new Error('offline'));
+    renderShell(runtimeWith(async () => discovery(), undefined, statusRequest));
+
+    expect(await screen.findByText('All course data is ready')).toBeTruthy();
+    globalThis.dispatchEvent(new Event('online'));
+    const card = document.getElementById('bcsp-system-status');
+    if (card === null) throw new Error('Expected the status card.');
+    await waitFor(() => expect(card.getAttribute('data-connection')).toBe('interrupted'));
+
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    const requestsBeforeRetry = statusRequest.mock.calls.length;
+    retry.focus();
+    fireEvent.click(retry);
+    expect(card.getAttribute('data-connection')).toBe('connecting');
+    expect(document.activeElement).toBe(card);
+
+    await waitFor(() => expect(card.getAttribute('data-connection')).toBe('interrupted'));
+    expect(statusRequest.mock.calls.length).toBeGreaterThan(requestsBeforeRetry);
+    expect(screen.getByText(
+      'Service connection interrupted',
+      { selector: '.bcsp-service-status__headline' },
+    )).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' }).closest('.bcsp-service-status__lead')).not.toBeNull();
+    expect(document.activeElement).toBe(card);
+  });
+
+  it('offers one Retry when the product runtime cannot start: the page panel, not the status card', async () => {
+    render(
+      <PublicCompositionRoot
+        localeSource={{ languages: ['en-US'] }}
+        product={{
+          bootstrap: BOOTSTRAP,
+          runtimeFactory: () => {
+            throw new Error('runtime unavailable');
+          },
+        }}
+      />,
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Planner could not start' })).toBeTruthy();
+    const card = screen.getByRole('region', { name: 'System status' });
+    expect(card.getAttribute('data-connection')).toBe('interrupted');
+    expect(card.querySelector('.bcsp-service-status__retry')).toBeNull();
+    const retries = screen.getAllByRole('button', { name: 'Retry' });
+    expect(retries).toHaveLength(1);
+    expect(retries[0]?.closest('.bcsp-state-panel')).not.toBeNull();
   });
 
   it('distinguishes stale, valid-empty, and request-error states without fallback data', async () => {
@@ -332,6 +405,24 @@ describe('P7.2 responsive product shell', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.getByRole('radio', { name: /Summer 2026/u })).toBeTruthy());
     expect(catalogDiscovery.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('introduces a Section route with its own text and the Section identity, not the course search intro', async () => {
+    window.history.replaceState(null, '', `/sections/${TERM}/NB/12345`);
+    try {
+      const sectionDetail = vi.fn<ProductApiPort['sectionDetail']>(() => new Promise(() => undefined));
+      renderShell(runtimeWith(async () => discovery(), undefined, async () => serviceStatus(), { sectionDetail }));
+
+      expect(await screen.findByText('Summer 2026 · NB · 12345')).toBeTruthy();
+      expect(document.getElementById('bcsp-workspace-title')?.textContent).toBe('Section detail');
+      expect(document.querySelector('.bcsp-workspace__intro')?.textContent).toBe(
+        'Catalog details, meeting times, and live availability for one Section. Add it to the watch list here, or go back to the course results.',
+      );
+      expect(document.body.textContent).not.toContain('Pick a term and campus');
+      expect(document.body.textContent).not.toContain('/sections/term/campus/index');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 
   it('keeps the submitted Course result state while visiting Watch and returning', async () => {
@@ -395,6 +486,21 @@ describe('P7.2 responsive product shell', () => {
     expect(BCSP_SHELL_CSS).toMatch(/\.bcsp-navigation\s*\{[\s\S]*?position:\s*sticky;/u);
     expect(BCSP_SHELL_CSS).toMatch(/\.bcsp-navigation\s*\{[\s\S]*?top:\s*0;/u);
     expect(BCSP_SHELL_CSS).toContain('scroll-margin-top: var(--bcsp-navigation-height');
+  });
+
+  it('puts a [hidden] { display: none !important } rule in the shared token layer', () => {
+    // Module classes such as .bcsp-search-workspace set display: grid, which beats the
+    // user-agent [hidden] rule; the shared layer restores it with !important. This checks
+    // the rule text only: jsdom does not compute the cascade, so the computed display is a
+    // browser check.
+    expect(BCSP_DESIGN_SYSTEM_CSS).toMatch(/(?:^|\n)\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/u);
+  });
+
+  it('lets the Section identity line wrap instead of widening the detail header', () => {
+    // A term or campus segment of a local address can be one 64-character word.
+    const routeMeta = /\.bcsp-search-workspace__route-meta\s*\{([^}]*)\}/u.exec(SEARCH_WORKSPACE_CSS)?.[1] ?? '';
+    expect(routeMeta).toMatch(/(?:^|;)\s*min-width:\s*0;/u);
+    expect(routeMeta).toMatch(/overflow-wrap:\s*anywhere;/u);
   });
 
   it('renders the destructive ActionButton tones as the design-system danger classes', () => {

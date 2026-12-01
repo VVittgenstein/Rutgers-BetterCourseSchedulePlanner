@@ -1,0 +1,63 @@
+RBCSP.exe instance status [options]
+
+Report whether the instance of this package is running, without starting one.
+
+Reads data\rbcsp.instance.lock next to RBCSP.exe, the record of this package,
+and asks the instance at the address it names about itself. Nothing is started
+and no data folder is created. The instance is not checked further to belong to
+this package: a record left by an instance that was ended abnormally can name a
+port another RBCSP package's instance took later.
+
+A running instance is reported with its mode (BROWSER when a person started it,
+HEADLESS when it was started for a client), whether it is exiting, its process
+ID, start time, open pages and watch connections, and, for a headless instance,
+the earliest time it exits if nothing uses it. Asking is an API request: it
+starts the idle period of a headless instance again, so with nothing attached
+that time is the idle period from now.
+
+When none is running, lockRecord says what the record holds: ABSENT, no record;
+EMPTY, an instance has taken the package and is still starting, or one ended
+before it wrote its address; INVALID, not an address an instance writes;
+UNHEALTHY, an address where no instance answers.
+
+Global options:
+  --timeout DURATION  The longest the whole command may take, including
+                      starting an instance and waiting for it. Default 100s.
+                      From 1s to 24h.
+  --max-bytes N       The largest JSON document the command writes. A longer
+                      list loses whole items from its end and says so in
+                      truncated; any other longer result fails with
+                      OUTPUT_TOO_LARGE. Default 65536. From 1024 to 67108864.
+  --pretty            Indent the JSON document.
+  --utf8              Write characters outside ASCII as UTF-8 instead of \uXXXX
+                      escapes.
+  --verbose           Write progress notes to stderr. Their text is not part of
+                      the interface.
+
+Output:
+  Running: data {running: true, origin, mode, lifecycle, release, pid,
+  startedAt, pages, watchConnections, idleExit, unknownFields}. Not running:
+  data {running: false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY}. Both exit
+  0.
+
+Maps to:
+  - data\rbcsp.instance.lock, read without locking it
+  - GET /api/v1/local/instance
+  - GET / when the instance predates /api/v1/local/instance
+
+Examples:
+  RBCSP.exe instance status
+
+Error codes:
+  USAGE_ERROR         Exit 2. Correct the argument named in details and repeat
+                      the command; RBCSP.exe help <command> lists every option.
+  RESPONSE_MALFORMED  Exit 1. The instance answered in a form this RBCSP.exe
+                      cannot decode, which happens when RBCSP.exe was replaced
+                      while an older instance kept running; run RBCSP.exe
+                      instance stop, or end the RBCSP process if that fails
+                      too, then repeat the command.
+  OUTPUT_TOO_LARGE    Exit 4. The result is larger than --max-bytes; repeat the
+                      command with a larger --max-bytes, or ask for less: a
+                      smaller --page-size or --limit, or the summary view.
+  INTERNAL            Exit 1. The command line failed unexpectedly; report
+                      message together with the output of RBCSP.exe version.

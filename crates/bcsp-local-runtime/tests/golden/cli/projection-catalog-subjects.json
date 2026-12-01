@@ -1,0 +1,75 @@
+{
+  "first": {
+    "term": "92026",
+    "campuses": [
+      "NB",
+      "NK"
+    ],
+    "items": [
+      {
+        "campus": "NB",
+        "code": "198",
+        "label": "Computer Science",
+        "unknownFields": []
+      },
+      {
+        "campus": "NB",
+        "code": "640",
+        "label": "Mathematics",
+        "unknownFields": []
+      },
+      {
+        "campus": "NK",
+        "code": "198",
+        "label": "Computer Science",
+        "unknownFields": []
+      },
+      {
+        "campus": "NB",
+        "code": "999",
+        "label": null,
+        "unknownFields": [
+          "label"
+        ]
+      }
+    ],
+    "moreAvailable": false
+  },
+  "second": {
+    "term": "92026",
+    "campuses": [
+      "NK"
+    ],
+    "items": [
+      {
+        "campus": "NK",
+        "code": "198",
+        "label": "Computer Science",
+        "unknownFields": []
+      }
+    ],
+    "moreAvailable": false
+  },
+  "third": {
+    "term": "92026",
+    "campuses": [
+      "NB",
+      "NK"
+    ],
+    "items": [
+      {
+        "campus": "NB",
+        "code": "198",
+        "label": "Computer Science",
+        "unknownFields": []
+      },
+      {
+        "campus": "NB",
+        "code": "640",
+        "label": "Mathematics",
+        "unknownFields": []
+      }
+    ],
+    "moreAvailable": true
+  }
+}

@@ -1,0 +1,160 @@
+Running RBCSP.exe with no arguments starts the RBCSP service, opens a browser and keeps running.
+
+RBCSP command line, release <release>, CLI contract 1.
+
+Usage:
+  RBCSP.exe <command> [arguments] [options]
+  RBCSP.exe help [COMMAND...]
+
+Commands:
+  help                Print text help for every command, or for the command
+                      named.
+  describe            Print every command, option, exit code and error code as
+                      one JSON document.
+  version             Print the release and the version of every contract the
+                      output depends on.
+  instance status     Report whether the instance of this package is running,
+                      without starting one.
+  instance start      Make sure an instance is running, starting a headless one
+                      if none is.
+  instance stop       Ask the instance to exit in order, and wait until it has.
+  serve               Run a headless instance in this process until it exits.
+  service status      Report whether the instance's course data is ready, by
+                      term and campus.
+  catalog subjects    List the subject codes and names of a term, for
+                      --subject.
+  catalog core-codes  List the core curriculum codes of a term and what they
+                      stand for, for --core.
+  filters options     List the values a filter offers in a term: keywords,
+                      number bands, levels, instructors, locations or exam
+                      codes.
+  courses search      Search courses by filters, each with its section counts
+                      and a sample of sections with their open status.
+  courses show        Show one course: each variant with its title, credits,
+                      prerequisite and core codes, and each section with its
+                      meetings and open status.
+  sections search     Search sections by filters, each with its course,
+                      meetings, instructors and open status.
+  sections show       Show one section: its course, meetings, instructors,
+                      notes, special permission and open status.
+  open status         Report whether sections have open seats, when that was
+                      observed and how fresh it is.
+
+Options follow the command, written --name value or --name=value. A repeatable
+option may be given several times and its values add up. Enumerated values
+ignore case. A duration is a whole number and one unit, s, m or h: 90s, 10m,
+2h.
+
+TERM is a term ID such as 92026, current or next as the instance's term window
+names them, or a season and year such as fall-2026. CAMPUS is read in upper
+case. A section is written TERM/CAMPUS/INDEX, such as 92026/NB/09223, and a
+course TERM/CAMPUS/COURSE, such as 92026/NB/01:198:111.
+
+Global options (the help of each command lists the ones it accepts):
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --no-start                Fail with INSTANCE_NOT_RUNNING instead of starting
+                            an instance when none is running.
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --wait-ready DURATION     How long to keep asking, every 2 seconds, while the
+                            instance is still listing the terms and campuses
+                            Rutgers offers or preparing the course data a
+                            command needs. A term the instance prepares only
+                            once it is pulled in the page is not waited for.
+                            --timeout still bounds the whole command. Default
+                            30s. From 0s to 24h.
+  --view summary|full       summary keeps the fields a caller needs, every
+                            open-status time included; full prints the
+                            instance's data unchanged. One of summary, full.
+                            Default summary.
+  --max-bytes N             The largest JSON document the command writes. A
+                            longer list loses whole items from its end and says
+                            so in truncated; any other longer result fails with
+                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
+                            67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  A command writes one JSON document and a line feed to stdout:
+  {"cliContract":1,"ok":true,"command":...,"data":...,"meta":...} on success,
+  and {"cliContract":1,"ok":false,"command":...,"error":...,"meta":...} on
+  failure, where error has code, retryable, hint and details. help succeeds
+  with text and serve with the console text of the instance it runs; both still
+  answer a usage error with a JSON document. stderr stays empty unless
+  --verbose is given. Characters outside ASCII are written as \uXXXX escapes
+  unless --utf8 is given.
+
+  In data, a field whose value is not known is null and named in the
+  unknownFields of the object that holds it; an object without unknownFields of
+  its own, such as open or permission, has its unknown fields named with their
+  path in the object around it, as open.observedAt. A null field not named
+  there is one the source leaves empty. An enumerated field such as modality,
+  synchronicity or prerequisite may instead hold a value of its own such as
+  UNKNOWN, UNKNOWN_CONFLICT or UNSPECIFIED, which is how the source states that
+  it does not know; such a value is not named in unknownFields. Every open
+  status carries state, observedAt, freshUntil, uncertainty and source, and
+  freshAtEvaluation, which is true only while freshUntil is later than
+  meta.evaluatedAt. A list that --max-bytes shortened loses whole items from
+  its end and says so in truncated.
+
+Exit codes:
+  0  SUCCESS                  Use data.
+  1  INTERNAL                 Report the error: the command line or the
+                              instance failed, or an answer could not be
+                              decoded.
+  2  USAGE                    Correct the command line; nothing was sent to the
+                              instance. RBCSP.exe help <command> lists the
+                              options.
+  3  INSTANCE_UNAVAILABLE     Check the instance with RBCSP.exe instance status
+                              or start it with RBCSP.exe instance start, then
+                              repeat the command.
+  4  REJECTED                 Change the request: it was refused as given.
+  5  NOT_FOUND                Change the key: the object it names does not
+                              exist.
+  6  TEMPORARILY_UNAVAILABLE  Wait retryAfterSeconds, then repeat the same
+                              command.
+  7  WAIT_TIMEOUT             Decide whether to keep waiting. Reserved for the
+                              watch commands of a later phase.
+  8  WAIT_INTERRUPTED         Repeat the wait. Reserved for the watch commands
+                              of a later phase.
+
+Typical tasks:
+  See which terms the instance offers and whether their data is ready:
+    RBCSP.exe service status
+  Find a subject code:
+    RBCSP.exe catalog subjects --term current --campus NB --query computer
+  Find open sections of a subject that fit a free afternoon:
+    RBCSP.exe sections search --term current --campus NB --subject <CODE> --course-number-band 300 --open-status open --available TUE@12:00-18:00
+  Look at one section:
+    RBCSP.exe sections show <TERM>/NB/<INDEX>
+  Ask whether sections have open seats now:
+    RBCSP.exe open status <TERM>/NB/<INDEX> <TERM>/NB/<INDEX>
+  See whether an instance is running:
+    RBCSP.exe instance status
+  Start one before a series of commands:
+    RBCSP.exe instance start
+  Stop it when the work is done:
+    RBCSP.exe instance stop
+  Keep one running from a background job:
+    RBCSP.exe serve --headless --idle-exit 2h
+  Read every command, option and error as JSON:
+    RBCSP.exe describe
+
+The first command that needs the instance starts one when none is running, and
+that start counts toward its --timeout. In a new package the instance first
+lists the terms and campuses Rutgers offers, and a command waits for that
+within --wait-ready. With a term and a subject code already known, one sections
+search is enough. --open-status open also keeps, with match UNCERTAIN, sections
+whose open status is not fresh or not certain: a section has open seats by the
+instance's evidence only when its match.outcome is MATCH, its open.state is
+OPEN and open.freshAtEvaluation is true. Each call above is one line.
+
+RBCSP.exe help <command> prints the options of one command. RBCSP.exe describe
+prints all of this, and every error code, as JSON.

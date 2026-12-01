@@ -133,4 +133,63 @@ describe('workspace navigation focus', () => {
       currentScroll = position;
     }
   });
+
+  function renderLoadingShell() {
+    render(
+      <BcspI18nProvider initialLocale="en-US">
+        <ProductRuntimeProvider state={{ status: 'LOADING' }}>
+          <SharedApplication />
+        </ProductRuntimeProvider>
+      </BcspI18nProvider>,
+    );
+    const workspace = document.getElementById('bcsp-workspace') as HTMLElement;
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(workspace, 'scrollIntoView', { configurable: true, value: scrollIntoView });
+    return {
+      scrollIntoView,
+      skipLink: screen.getByRole('link', { name: 'Skip to course workspace' }),
+      workspace,
+    };
+  }
+
+  it('moves focus to the workspace from the skip link without changing the address or adding an entry', () => {
+    window.history.replaceState(null, '', '/');
+    const { scrollIntoView, skipLink, workspace } = renderLoadingShell();
+    const entries = window.history.length;
+    expect(skipLink.getAttribute('href')).toBe('#bcsp-workspace');
+    skipLink.focus();
+
+    // A primary click: Enter on the focused link dispatches the same event.
+    expect(fireEvent.click(skipLink)).toBe(false);
+    expect(document.activeElement).toBe(workspace);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
+    expect(window.location.pathname).toBe('/');
+    expect(window.location.hash).toBe('');
+    expect(window.history.length).toBe(entries);
+  });
+
+  it('leaves modified, middle-button, and context-menu activations of the skip link to the browser', () => {
+    window.history.replaceState(null, '', '/');
+    const { scrollIntoView, skipLink, workspace } = renderLoadingShell();
+    const cancelledByPage: boolean[] = [];
+    // Runs after the page's own handler: records whether it cancelled the click, then
+    // keeps jsdom from following the link.
+    const observe = (event: Event) => {
+      cancelledByPage.push(event.defaultPrevented);
+      event.preventDefault();
+    };
+    document.addEventListener('click', observe);
+    try {
+      for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+        fireEvent.click(skipLink, init);
+      }
+    } finally {
+      document.removeEventListener('click', observe);
+    }
+    expect(cancelledByPage).toEqual([false, false, false, false, false]);
+    expect(fireEvent.contextMenu(skipLink)).toBe(true);
+    expect(document.activeElement).not.toBe(workspace);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
 });

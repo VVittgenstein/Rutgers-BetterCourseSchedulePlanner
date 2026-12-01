@@ -1,0 +1,121 @@
+{
+  "page": {
+    "page": 1,
+    "pageSize": 10,
+    "total": 2,
+    "totalPages": 1
+  },
+  "items": [
+    {
+      "course": "92026/NB/01:198:111",
+      "code": "01:198:111",
+      "title": "Intro to Computer Science",
+      "credits": "4",
+      "variants": 1,
+      "sections": {
+        "total": 3,
+        "byState": {
+          "OPEN": 1,
+          "CLOSED": 1,
+          "UNKNOWN": 1
+        }
+      },
+      "sample": [
+        {
+          "section": "92026/NB/09223",
+          "sectionNumber": "01",
+          "open": {
+            "state": "OPEN",
+            "observedAt": "2026-11-20T14:59:30Z",
+            "freshUntil": "2026-11-20T15:00:30Z",
+            "uncertainty": null,
+            "freshAtEvaluation": true,
+            "source": "QUERY"
+          },
+          "match": {
+            "outcome": "MATCH",
+            "uncertainFilters": []
+          },
+          "unknownFields": []
+        },
+        {
+          "section": "92026/NB/09224",
+          "sectionNumber": null,
+          "open": {
+            "state": "CLOSED",
+            "observedAt": "2026-11-20T14:50:00Z",
+            "freshUntil": "2026-11-20T14:51:00Z",
+            "uncertainty": "SOURCE_UNAVAILABLE",
+            "freshAtEvaluation": false,
+            "source": "QUERY"
+          },
+          "match": {
+            "outcome": "UNCERTAIN",
+            "uncertainFilters": [
+              "FLT-S06"
+            ]
+          },
+          "unknownFields": [
+            "sectionNumber"
+          ]
+        }
+      ],
+      "match": {
+        "outcome": "MATCH",
+        "uncertainFilters": []
+      },
+      "unknownFields": []
+    },
+    {
+      "course": "92026/NB/01:198:112",
+      "code": "01:198:112",
+      "title": null,
+      "credits": null,
+      "variants": 1,
+      "sections": {
+        "total": 1,
+        "byState": {
+          "OPEN": 0,
+          "CLOSED": 0,
+          "UNKNOWN": 1
+        }
+      },
+      "sample": [
+        {
+          "section": "92026/NB/09330",
+          "sectionNumber": null,
+          "open": {
+            "state": "UNKNOWN",
+            "observedAt": null,
+            "freshUntil": null,
+            "uncertainty": "MISSING_RELIABLE_DATA",
+            "freshAtEvaluation": false,
+            "source": "QUERY"
+          },
+          "match": {
+            "outcome": "UNCERTAIN",
+            "uncertainFilters": [
+              "FLT-S06"
+            ]
+          },
+          "unknownFields": [
+            "sectionNumber",
+            "open.observedAt",
+            "open.freshUntil"
+          ]
+        }
+      ],
+      "match": {
+        "outcome": "UNCERTAIN",
+        "uncertainFilters": [
+          "FLT-C07",
+          "FLT-S06"
+        ]
+      },
+      "unknownFields": [
+        "title",
+        "credits"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+RBCSP.exe open <status> [options]
+
+Commands:
+  open status  Report whether sections have open seats, when that was observed
+               and how fresh it is.
+
+RBCSP.exe help open <command> prints the options of one command.

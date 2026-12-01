@@ -161,10 +161,15 @@ pub enum LocalConsoleEvent {
 pub enum LocalExitReason {
     /// Every page closed and none came back.
     NoPages,
-    /// The page asked the runtime to exit.
+    /// A client asked the runtime to exit over the local API: a page's exit
+    /// control and the command line's `instance stop` send the same request,
+    /// and the runtime cannot tell which one it was.
     Requested,
     /// The console or the operating system asked.
     Signal,
+    /// A headless runtime went its whole idle period with no page, no watch
+    /// connection and no API request.
+    Idle,
 }
 
 /// The console itself.
@@ -235,8 +240,11 @@ impl LocalConsole {
                     "Shutting down: {}",
                     match reason {
                         LocalExitReason::NoPages => "no page returned",
-                        LocalExitReason::Requested => "the page asked RBCSP to exit",
+                        LocalExitReason::Requested => "a client asked RBCSP to exit",
                         LocalExitReason::Signal => "the console asked RBCSP to stop",
+                        LocalExitReason::Idle => {
+                            "no page, watch connection or API request during the idle period"
+                        }
                     }
                 )
             }
@@ -245,8 +253,9 @@ impl LocalConsole {
                     "正在关闭：{}",
                     match reason {
                         LocalExitReason::NoPages => "没有页面回归",
-                        LocalExitReason::Requested => "页面请求退出",
+                        LocalExitReason::Requested => "客户端请求退出",
                         LocalExitReason::Signal => "控制台请求停止",
+                        LocalExitReason::Idle => "空闲期内没有页面、监看连接或 API 请求",
                     }
                 )
             }
@@ -496,6 +505,15 @@ mod tests {
             LocalConsoleEvent::Exiting {
                 reason: LocalExitReason::NoPages,
             },
+            LocalConsoleEvent::Exiting {
+                reason: LocalExitReason::Requested,
+            },
+            LocalConsoleEvent::Exiting {
+                reason: LocalExitReason::Signal,
+            },
+            LocalConsoleEvent::Exiting {
+                reason: LocalExitReason::Idle,
+            },
             LocalConsoleEvent::Stopped,
             LocalConsoleEvent::AlertsAttached,
             LocalConsoleEvent::AlertsDetached,
@@ -576,6 +594,58 @@ mod tests {
             "{}",
             reported[4]
         );
+    }
+
+    #[test]
+    fn every_exit_reason_says_who_ended_the_program_in_both_languages() {
+        // A page's exit control and the command line's `instance stop` send
+        // the same request, so its line must not claim it was a page. The
+        // idle line names the three things a headless runtime waits for.
+        let expected = [
+            (
+                LocalExitReason::NoPages,
+                "Shutting down: no page returned",
+                "正在关闭：没有页面回归",
+            ),
+            (
+                LocalExitReason::Requested,
+                "Shutting down: a client asked RBCSP to exit",
+                "正在关闭：客户端请求退出",
+            ),
+            (
+                LocalExitReason::Signal,
+                "Shutting down: the console asked RBCSP to stop",
+                "正在关闭：控制台请求停止",
+            ),
+            (
+                LocalExitReason::Idle,
+                "Shutting down: no page, watch connection or API request during the idle period",
+                "正在关闭：空闲期内没有页面、监看连接或 API 请求",
+            ),
+        ];
+        let (english, english_lines) = console(LocalConsoleLocale::EnUs);
+        let (chinese, chinese_lines) = console(LocalConsoleLocale::ZhCn);
+        for (reason, _, _) in expected {
+            english.report(&LocalConsoleEvent::Exiting { reason });
+            chinese.report(&LocalConsoleEvent::Exiting { reason });
+        }
+        let english_lines = lines(&english_lines);
+        let chinese_lines = lines(&chinese_lines);
+        for (index, (reason, english_text, chinese_text)) in expected.into_iter().enumerate() {
+            // Each line is the UTC stamp, two spaces, then the sentence.
+            assert!(
+                english_lines[index].ends_with(&format!("Z  {english_text}")),
+                "{reason:?}: {}",
+                english_lines[index]
+            );
+            assert!(
+                chinese_lines[index].ends_with(&format!("Z  {chinese_text}")),
+                "{reason:?}: {}",
+                chinese_lines[index]
+            );
+        }
+        assert!(!english_lines[1].contains("page"), "{}", english_lines[1]);
+        assert!(!chinese_lines[1].contains("页面"), "{}", chinese_lines[1]);
     }
 
     #[test]

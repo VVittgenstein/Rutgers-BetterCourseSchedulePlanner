@@ -191,19 +191,53 @@ fn trace(value: u64) -> TraceId {
 /// pull for each term, leaving `FIXTURE_CAMPUS`/`FIXTURE_SECTION_INDEX`
 /// admissible in every one of them.
 pub fn seed_ready_query_scope(prepared: &PreparedLocalRuntime, terms: &[&str]) {
+    seed_query_scope(prepared, terms, &[]);
+}
+
+/// [`seed_ready_query_scope`] for `ready_terms`, with `discovered_terms`
+/// in the same discovery scope but with no catalog and no Open pull: their
+/// targets are discovered and never READY, as a target is before its first
+/// complete snapshot.
+pub fn seed_query_scope(
+    prepared: &PreparedLocalRuntime,
+    ready_terms: &[&str],
+    discovered_terms: &[&str],
+) {
+    seed_query_scope_with(prepared, ready_terms, discovered_terms, &[]);
+}
+
+/// [`seed_query_scope`] with `courses`, written as the Rutgers catalog
+/// writes a course, published after the fixture course in every ready term.
+/// The Open pull reports only `FIXTURE_SECTION_INDEX` open, so every section
+/// of `courses` is CLOSED.
+pub fn seed_query_scope_with(
+    prepared: &PreparedLocalRuntime,
+    ready_terms: &[&str],
+    discovered_terms: &[&str],
+    courses: &[serde_json::Value],
+) {
     let completed = (OffsetDateTime::now_utc() - time::Duration::seconds(1))
         .format(&Rfc3339)
         .expect("fixture completion timestamp");
     let started = (OffsetDateTime::now_utc() - time::Duration::seconds(2))
         .format(&Rfc3339)
         .expect("fixture start timestamp");
-    let terms = terms
+    let terms = ready_terms
         .iter()
         .map(|term| TermId::try_from(*term).unwrap())
         .collect::<Vec<_>>();
+    let discovered_terms = terms
+        .iter()
+        .cloned()
+        .chain(
+            discovered_terms
+                .iter()
+                .map(|term| TermId::try_from(*term).unwrap()),
+        )
+        .collect::<Vec<_>>();
     let discovery_body = serde_json::to_vec(&serde_json::json!({
         "sourceVersion": "local-runtime-ready-fixture-v1",
-        "terms": terms.iter().map(|term| {
+        "terms": discovered_terms.iter().map(|term| {
             let raw = term.as_str();
             serde_json::json!({
                 "termId": raw,
@@ -218,7 +252,7 @@ pub fn seed_ready_query_scope(prepared: &PreparedLocalRuntime, terms: &[&str]) {
             "display": "New Brunswick",
             "enabled": true
         }],
-        "targets": terms.iter().map(|term| serde_json::json!({
+        "targets": discovered_terms.iter().map(|term| serde_json::json!({
             "termId": term.as_str(),
             "campusCode": FIXTURE_CAMPUS,
             "enabled": true
@@ -245,7 +279,7 @@ pub fn seed_ready_query_scope(prepared: &PreparedLocalRuntime, terms: &[&str]) {
             term.clone(),
             CampusCode::try_from(FIXTURE_CAMPUS).expect("product Campus"),
         );
-        let body = serde_json::to_vec(&serde_json::json!([{
+        let mut catalog = vec![serde_json::json!({
             "campusCode": FIXTURE_CAMPUS,
             "courseString": "01:198:111",
             "subject": "198",
@@ -261,8 +295,9 @@ pub fn seed_ready_query_scope(prepared: &PreparedLocalRuntime, terms: &[&str]) {
                 "meetingTimes": [],
                 "instructors": []
             }]
-        }]))
-        .expect("synthetic Catalog JSON");
+        })];
+        catalog.extend(courses.iter().cloned());
+        let body = serde_json::to_vec(&catalog).expect("synthetic Catalog JSON");
         let normalized = normalize_target(
             target.clone(),
             decode_catalog_payload(&body).expect("decode synthetic Catalog"),

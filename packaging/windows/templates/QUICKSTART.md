@@ -116,6 +116,149 @@ To uninstall everything:
 RBCSP does not install a Windows service or require an uninstaller. Deleting
 the folder deletes both the program and its package-relative local data.
 
+## Command line
+
+`RBCSP.exe` also runs single commands, so that a script or an AI agent can
+read the same local course data the page uses. Running `RBCSP.exe` with no
+arguments, as `Start-RBCSP.bat` and a double-click do, still starts the RBCSP
+service, opens your default browser and keeps running. Running it with
+arguments runs one command instead. An argument that is not a command, such
+as a file dropped onto `RBCSP.exe` or a shortcut that adds arguments, ends
+with the error `UNKNOWN_COMMAND` and exit code 2, and nothing is started.
+
+The commands in this release report whether course data is ready; list
+subject codes, core codes and filter values; search courses and Sections;
+show one course or Section; report open-Section status; and start, inspect or
+stop the local instance. None of them changes settings, filters, selected
+Sections, Saved views or desired-watch choices.
+
+### Help
+
+Open Command Prompt in the RBCSP folder and run the commands below. In
+PowerShell, write `.\RBCSP.exe` instead of `RBCSP.exe`.
+
+```text
+RBCSP.exe help
+RBCSP.exe help courses search
+RBCSP.exe describe
+```
+
+`help` lists every command, the global options, the exit codes and typical
+calls as text, and `help <command>` lists everything one command accepts.
+`describe` prints all of this as one JSON document, together with every error
+code, whether it can be retried and the next step it suggests. These three
+commands do not start the local instance.
+
+### Typical calls
+
+```text
+RBCSP.exe service status
+RBCSP.exe catalog subjects --term current --campus NB --query computer
+RBCSP.exe sections search --term current --campus NB --subject <CODE> --course-number-band 300 --open-status open --available TUE@12:00-18:00
+RBCSP.exe sections show <TERM>/NB/<INDEX>
+RBCSP.exe open status <TERM>/NB/<INDEX> <TERM>/NB/<INDEX>
+RBCSP.exe instance status
+RBCSP.exe instance start
+RBCSP.exe instance stop
+```
+
+`<CODE>` is a subject code that `catalog subjects` lists. A term is written as
+a term ID such as `92026`, as `current` or `next`, or as a season and year such
+as `fall-2026`. A Section is written `TERM/CAMPUS/INDEX`, such as
+`92026/NB/09223`, and a course `TERM/CAMPUS/COURSE`, such as
+`92026/NB/01:198:111`.
+
+### Output and exit codes
+
+Every command except `help` and `serve` writes one JSON document to standard
+output, also when it fails, on one line unless `--pretty` is given, and writes
+nothing to standard error unless `--verbose` is given. `ok` is `true` exactly
+when the exit code is 0, and the result is in `data`; otherwise `error.code`
+names the error and `error.hint` names the next step. Times such as
+`meta.evaluatedAt` are in UTC. Characters outside ASCII are written as
+`\uXXXX` escapes unless `--utf8` is given. For example, with `meta` shortened:
+
+```text
+> RBCSP.exe instance status
+{"cliContract":1,"ok":true,"command":"instance status","data":{"running":false,"lockRecord":"ABSENT"},"meta":{...}}
+```
+
+| Exit code | Name | Next step |
+|---|---|---|
+| 0 | `SUCCESS` | Use `data`. |
+| 1 | `INTERNAL` | Report the error: the command line or the local instance failed, or an answer could not be decoded. |
+| 2 | `USAGE` | Correct the command line; nothing was sent to the local instance. `RBCSP.exe help <command>` lists the options. |
+| 3 | `INSTANCE_UNAVAILABLE` | Check the local instance with `RBCSP.exe instance status` or start it with `RBCSP.exe instance start`, then repeat the command. |
+| 4 | `REJECTED` | Change the request: it was refused as given. |
+| 5 | `NOT_FOUND` | Change the key: the course or Section it names does not exist. |
+| 6 | `TEMPORARILY_UNAVAILABLE` | Wait `error.retryAfterSeconds`, then repeat the same command. |
+
+The commands in this release end with one of these exit codes.
+
+### The local instance
+
+A command that needs course data uses the local instance of the folder that
+contains the `RBCSP.exe` you run. When none is running, the command starts one
+without a browser window, called a headless instance, and waits up to
+`--start-timeout` (default 60 seconds) for it to answer; the whole command,
+start included, is limited by `--timeout` (default 100 seconds).
+`RBCSP.exe instance start` starts one ahead of a series of commands,
+`RBCSP.exe instance status` reports whether one is running without starting
+one, and `RBCSP.exe instance stop` asks it to exit in order and waits up to
+`--wait` (default 20 seconds) for it.
+
+A headless instance exits by itself when, for 10 minutes, no page has been
+open, no watch connection has been open and no request has arrived. Every
+command that reaches it, `instance status` included, starts the 10 minutes
+again, and an open page keeps it running. The `--idle-exit <DURATION>` option
+of `instance start` sets another period, from 5 seconds to 24 hours, for the
+instance it starts. To keep one running for a long session, run
+`RBCSP.exe serve --headless` as a background job; it runs until its idle
+period passes or `instance stop` stops it, and ends at once, leaving the
+running instance alone, when an instance is already running.
+
+Starting RBCSP without arguments while a headless instance runs opens the
+page of that instance, as it does for any running copy. The instance still
+follows its idle rule: after its last page closes, it exits when the idle
+period has passed, not after the 60-second countdown. A copy started without
+arguments keeps the behavior described in "3. Exit safely".
+
+`instance stop` does not stop an instance while an RBCSP page is open on it:
+it ends with `INSTANCE_IN_USE` and exit code 4, and the instance keeps
+running. `RBCSP.exe instance stop --force` stops it anyway and disconnects the
+open page.
+
+### First use and data readiness
+
+In a new folder, the local instance first lists the terms and campuses Rutgers
+offers, and it serves no term until that has succeeded. In that state
+`RBCSP.exe service status` reports `discovery.availability` as
+`UNAVAILABLE_NO_FIRST_SUCCESS`, and the other query commands ask again every
+2 seconds for up to `--wait-ready` (default 30 seconds) and then end with
+`DISCOVERY_NOT_READY` and exit code 6. `service status` also reports for each
+term and campus whether its data is `usable`.
+
+The instance prepares the data of the current and the next term by itself; a
+command on one of them whose data is not usable yet waits in the same way and
+ends with `SEARCH_DATA_NOT_READY` and exit code 6. Other terms in the term
+window become usable only after you pull them with the Pull button in the
+RBCSP page. The command line in this release has no pull command, and a
+command on such a term ends at once with `TERM_NOT_PULLED` and exit code 4.
+
+### Open seats
+
+`RBCSP.exe open status` reads the instance's open-Section record. One request
+takes about one second with a full database and holds the database while it
+runs, so repeating it in a tight loop slows the page and every other command.
+Each answered request also asks the instance to keep refreshing that term and
+campus from Rutgers for the next two minutes.
+
+In `courses search` and `sections search`, `--open-status open` also keeps
+Sections whose open status is not fresh or not certain, with `match.outcome`
+`UNCERTAIN`. A Section has open seats by the instance's evidence only when its
+`match.outcome` is `MATCH`, its `open.state` is `OPEN` and
+`open.freshAtEvaluation` is `true`.
+
 ## Troubleshooting
 
 - **The data-directory message appears:** move the complete extracted folder

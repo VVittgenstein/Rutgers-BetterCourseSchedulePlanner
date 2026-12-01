@@ -177,6 +177,7 @@ function ShellFrame({
 }) {
   const { navigate, pathname } = useAppRouter();
   const navigationRef = useRef<HTMLElement | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
   const [statusResource, setStatusResource] = useState<ServiceStatusResource | null>(null);
   const publishStatus = useCallback((resource: ServiceStatusResource | null) => {
     setStatusResource(resource);
@@ -194,6 +195,8 @@ function ShellFrame({
     : i18n.t('search.course_workspace'));
   const workspaceIntro = extension?.intro ?? (watchWorkspace
     ? i18n.t('watch.desk_lede', { max: i18n.formatNumber(maximumSelectedSections) })
+    : directSection
+    ? i18n.t('search.section_detail_intro')
     : i18n.t('search.course_intro'));
 
   useEffect(() => {
@@ -226,7 +229,32 @@ function ShellFrame({
     <ServiceStatusPublisherContext.Provider value={statusPublisher}>
       <DesignSystemStyles />
       <ShellStyles />
-      <a className="bcsp-skip-link" href="#bcsp-workspace">
+      <a
+        className="bcsp-skip-link"
+        href="#bcsp-workspace"
+        onClick={(event) => {
+          // A plain activation (a primary click, or Enter on the link) moves focus to the
+          // workspace without a #fragment navigation, so the address stays as it is and no
+          // history entry without router state is added. Modified and non-primary clicks
+          // keep the link's own behaviour. The href keeps this element a link (focusable, and
+          // exposed with the link role) and gives those clicks and the context menu an
+          // address to open or copy.
+          const workspace = workspaceRef.current;
+          if (
+            workspace === null
+            || event.defaultPrevented
+            || event.button !== 0
+            || event.metaKey
+            || event.ctrlKey
+            || event.shiftKey
+            || event.altKey
+          ) return;
+          event.preventDefault();
+          workspace.focus({ preventScroll: true });
+          // Aligned like a #fragment target: .bcsp-main's scroll-margin-top clears the app bar.
+          workspace.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+        }}
+      >
         {i18n.t('app.skip_to_workspace')}
       </a>
       <header className="bcsp-masthead">
@@ -274,7 +302,7 @@ function ShellFrame({
           </RouterLink>
         ))}
       </nav>
-      <main className="bcsp-main" id="bcsp-workspace" tabIndex={-1}>
+      <main className="bcsp-main" id="bcsp-workspace" ref={workspaceRef} tabIndex={-1}>
         <section className="bcsp-workspace" aria-labelledby="bcsp-workspace-title">
           <header className="bcsp-workspace__heading">
             <div className="bcsp-workspace__identity">
@@ -355,8 +383,12 @@ function targetLabel(status: ServiceStatus): string | null {
 
 function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResource }) {
   const i18n = useBcspI18n();
+  const cardRef = useRef<HTMLElement | null>(null);
   const status = resource.snapshot;
   const interrupted = resource.connection === 'INTERRUPTED';
+  // A failed start has no status connection to retry: the page panel below offers
+  // the same reload, so the card does not repeat it.
+  const offersRetry = interrupted && resource !== BOOTSTRAP_ERROR_RESOURCE;
   const progress = searchDataProgress(status);
   const retrying = status !== null && (isServiceStatusV2(status)
     ? status.targets.some(({ nextRetryAt, workState }) =>
@@ -394,6 +426,8 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
       data-expanded={interrupted || retrying || !progress.ready || undefined}
       data-level={status?.level.toLowerCase() ?? 'initializing'}
       id="bcsp-system-status"
+      ref={cardRef}
+      tabIndex={-1}
     >
       <div className="bcsp-service-status__lead">
         <span
@@ -403,8 +437,27 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
         />
         <div>
           <p className="bcsp-service-status__kicker">{i18n.t('service.status_label')}</p>
-          <p className="bcsp-service-status__headline">{level}</p>
+          <p className="bcsp-service-status__headline" id="bcsp-system-status-headline">{level}</p>
         </div>
+        {/* Recovery stays in the first row, outside the collapsed diagnostics. The
+            headline describes it, so it is told apart from a page panel's Retry. */}
+        {offersRetry ? (
+          <button
+            aria-describedby="bcsp-system-status-headline"
+            className="bcsp-service-status__retry"
+            onClick={(event) => {
+              // Retrying ends the interruption and removes this button: keep keyboard
+              // focus in the card instead of letting it fall to <body>.
+              if (globalThis.document?.activeElement === event.currentTarget) {
+                cardRef.current?.focus({ preventScroll: true });
+              }
+              resource.retry();
+            }}
+            type="button"
+          >
+            {i18n.t('action.retry')}
+          </button>
+        ) : null}
       </div>
       <div className="bcsp-service-status__operation">
         <span className="bcsp-service-status__label">{i18n.t('service.current_operation')}</span>
@@ -459,11 +512,6 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
               {issue.component} / {issue.code}
             </samp>
           ))}
-          {interrupted ? (
-            <button className="bcsp-service-status__retry" onClick={resource.retry} type="button">
-              {i18n.t('action.retry')}
-            </button>
-          ) : null}
         </div>
       </details>
       <p className="bcsp-visually-hidden" aria-atomic="true" aria-live="polite" role="status">

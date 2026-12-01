@@ -1,0 +1,9 @@
+RBCSP.exe sections <search|show> [options]
+
+Commands:
+  sections search  Search sections by filters, each with its course, meetings,
+                   instructors and open status.
+  sections show    Show one section: its course, meetings, instructors, notes,
+                   special permission and open status.
+
+RBCSP.exe help sections <command> prints the options of one command.

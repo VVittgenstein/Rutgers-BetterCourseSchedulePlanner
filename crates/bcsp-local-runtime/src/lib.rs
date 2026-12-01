@@ -4,6 +4,7 @@
 #![deny(warnings)]
 
 mod bootstrap;
+mod cli;
 mod console;
 mod desired;
 mod diagnostic;
@@ -21,6 +22,7 @@ mod watch;
 pub use bootstrap::{
     LocalBootstrapError, LocalPrimaryDatabase, LocalRuntimeState, OperationalGate,
 };
+pub use cli::{CliPackage, run_cli, run_cli_with};
 pub use console::{
     LocalConsole, LocalConsoleEvent, LocalConsoleLayer, LocalConsoleLocale, LocalConsoleSink,
     LocalExitReason,
@@ -38,16 +40,18 @@ pub use desired::{
 };
 pub use diagnostic::StartupFailureReport;
 pub use extension::{
-    LocalApiErrorCode, LocalRouteExtension, LocalSurfaceFailure, LocalSurfaceOutcome,
-    LocalSurfaceState,
+    LOCAL_INSTANCE_CONTRACT_VERSION, LOCAL_INSTANCE_PATH, LocalApiErrorCode,
+    LocalInstanceIdleExitV1, LocalInstanceLifecycleV1, LocalInstanceV1, LocalRouteExtension,
+    LocalSurfaceFailure, LocalSurfaceOutcome, LocalSurfaceState,
 };
 pub use instance::{
     ExistingLocalInstance, LOCAL_INSTANCE_LOCK_FILE_NAME, LocalInstanceClaim, LocalInstanceError,
     LoopbackBrowserUrl, PrimaryInstanceLease,
 };
 pub use lifecycle::{
-    LocalRuntimeError, PreparedLocalRuntime, RunningLocalRuntime, SKIP_BROWSER_LAUNCH_ENVIRONMENT,
-    browser_launch_skipped, prepare_and_start_with, run, run_blocking,
+    LocalLaunchMode, LocalRuntimeError, PreparedLocalRuntime, RunningLocalRuntime,
+    SKIP_BROWSER_LAUNCH_ENVIRONMENT, browser_launch_skipped, prepare_and_start_with, run,
+    run_blocking, run_headless_blocking,
 };
 pub use path::{
     LOCAL_DATA_DIRECTORY_NAME, LOCAL_DATABASE_FILE_NAME, LocalPathError, LocalRuntimePaths,
@@ -55,8 +59,10 @@ pub use path::{
 pub use personal::PersonalSurface;
 pub use policy::{LocalRefreshPolicyProvider, LocalRuntimeCore, create_local_runtime_core};
 pub use presence::{
-    LOCAL_IDLE_EXIT_COUNTDOWN, LOCAL_PRESENCE_HELLO_DEADLINE, LocalPresenceCommandV1,
-    LocalPresenceEventV1, LocalPresencePhase, LocalPresenceRoute, LocalPresenceStateV1,
+    LOCAL_HEADLESS_IDLE_EXIT_DEFAULT, LOCAL_HEADLESS_IDLE_EXIT_MAX, LOCAL_HEADLESS_IDLE_EXIT_MIN,
+    LOCAL_IDLE_EXIT_COUNTDOWN, LOCAL_PRESENCE_HELLO_DEADLINE, LocalHeadlessIdleExit,
+    LocalHeadlessIdleExitError, LocalPresenceCommandV1, LocalPresenceEventV1, LocalPresencePhase,
+    LocalPresenceRoute, LocalPresenceStateV1,
 };
 pub use product::LOCAL_PREPARED_ADMISSION_WAIT;
 pub use watch::{

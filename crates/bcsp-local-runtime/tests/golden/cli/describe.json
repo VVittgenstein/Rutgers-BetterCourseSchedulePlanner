@@ -1,0 +1,3187 @@
+{
+  "cliContract": 1,
+  "ok": true,
+  "command": "describe",
+  "data": {
+    "cliContract": 1,
+    "release": "<release>",
+    "invocation": {
+      "executable": "RBCSP.exe",
+      "usage": "RBCSP.exe <command> [arguments] [options]",
+      "noArguments": "Running RBCSP.exe with no arguments starts the RBCSP service, opens a browser and keeps running; that is not a command-line call.",
+      "options": "Options follow the command, written --name value or --name=value. A repeatable option may be given several times and its values add up. Enumerated values ignore case. -- ends the options.",
+      "durations": "A duration is a whole number and one unit, s, m or h: 90s, 10m, 2h.",
+      "keys": "TERM is a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. CAMPUS is read in upper case. A section is written TERM/CAMPUS/INDEX, such as 92026/NB/09223, and a course TERM/CAMPUS/COURSE, such as 92026/NB/01:198:111.",
+      "help": "RBCSP.exe help [COMMAND...] prints text help; -h or --help after a command prints the help of that command.",
+      "stdout": "A command writes exactly one JSON document and a line feed: {cliContract, ok: true, command, data, meta} on success, {cliContract, ok: false, command, error, data?, meta} on failure. ok is true exactly when the exit code is 0. Two commands succeed with other output: help writes text, and serve writes the console text of the instance it runs. Both still answer a usage error with a JSON document.",
+      "data": "In data, a field whose value is not known is null and named in the unknownFields of the object that holds it; an object without unknownFields of its own, such as open or permission, has its unknown fields named with their path in the object around it, as open.observedAt. A null field not named there is one the source leaves empty. An enumerated field such as modality, synchronicity or prerequisite may instead hold a value of its own such as UNKNOWN, UNKNOWN_CONFLICT or UNSPECIFIED, which is how the source states that it does not know; such a value is not named in unknownFields. Every open status carries state, observedAt, freshUntil, uncertainty and source, and freshAtEvaluation, which is true only while freshUntil is later than meta.evaluatedAt. A list that --max-bytes shortened loses whole items from its end and says so in truncated: {returned, omitted, reason: MAX_BYTES}. meta.view is the view of a command with --view: summary keeps the fields a caller needs, full is the instance's data unchanged.",
+      "stderr": "Empty unless --verbose is given; its text is not part of the interface.",
+      "encoding": "Characters outside ASCII are written as \\uXXXX escapes unless --utf8 is given. Lines end with a line feed. Times are RFC 3339 in UTC.",
+      "instance": "Commands that need the instance read data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and use the instance at the address it names. That instance is not checked further to belong to this package: a record left by an instance that was ended abnormally can name a port another RBCSP package's instance took later."
+    },
+    "globalOptions": [
+      {
+        "name": "--timeout",
+        "positional": false,
+        "kind": "duration",
+        "valueName": "DURATION",
+        "required": false,
+        "repeatable": false,
+        "default": "100s",
+        "values": null,
+        "valueAliases": null,
+        "min": "1s",
+        "max": "24h",
+        "filterFieldId": null,
+        "description": "The longest the whole command may take, including starting an instance and waiting for it."
+      },
+      {
+        "name": "--no-start",
+        "positional": false,
+        "kind": "flag",
+        "valueName": null,
+        "required": false,
+        "repeatable": false,
+        "default": null,
+        "values": null,
+        "valueAliases": null,
+        "min": null,
+        "max": null,
+        "filterFieldId": null,
+        "description": "Fail with INSTANCE_NOT_RUNNING instead of starting an instance when none is running."
+      },
+      {
+        "name": "--start-timeout",
+        "positional": false,
+        "kind": "duration",
+        "valueName": "DURATION",
+        "required": false,
+        "repeatable": false,
+        "default": "60s",
+        "values": null,
+        "valueAliases": null,
+        "min": "1s",
+        "max": "24h",
+        "filterFieldId": null,
+        "description": "How long to wait for an instance this command starts to answer. --timeout still bounds the whole command."
+      },
+      {
+        "name": "--wait-ready",
+        "positional": false,
+        "kind": "duration",
+        "valueName": "DURATION",
+        "required": false,
+        "repeatable": false,
+        "default": "30s",
+        "values": null,
+        "valueAliases": null,
+        "min": "0s",
+        "max": "24h",
+        "filterFieldId": null,
+        "description": "How long to keep asking, every 2 seconds, while the instance is still listing the terms and campuses Rutgers offers or preparing the course data a command needs. A term the instance prepares only once it is pulled in the page is not waited for. --timeout still bounds the whole command."
+      },
+      {
+        "name": "--view",
+        "positional": false,
+        "kind": "enum",
+        "valueName": "summary|full",
+        "required": false,
+        "repeatable": false,
+        "default": "summary",
+        "values": [
+          "summary",
+          "full"
+        ],
+        "valueAliases": {
+          "summary": [],
+          "full": []
+        },
+        "min": null,
+        "max": null,
+        "filterFieldId": null,
+        "description": "summary keeps the fields a caller needs, every open-status time included; full prints the instance's data unchanged."
+      },
+      {
+        "name": "--max-bytes",
+        "positional": false,
+        "kind": "integer",
+        "valueName": "N",
+        "required": false,
+        "repeatable": false,
+        "default": "65536",
+        "values": null,
+        "valueAliases": null,
+        "min": "1024",
+        "max": "67108864",
+        "filterFieldId": null,
+        "description": "The largest JSON document the command writes. A longer list loses whole items from its end and says so in truncated; any other longer result fails with OUTPUT_TOO_LARGE."
+      },
+      {
+        "name": "--pretty",
+        "positional": false,
+        "kind": "flag",
+        "valueName": null,
+        "required": false,
+        "repeatable": false,
+        "default": null,
+        "values": null,
+        "valueAliases": null,
+        "min": null,
+        "max": null,
+        "filterFieldId": null,
+        "description": "Indent the JSON document."
+      },
+      {
+        "name": "--utf8",
+        "positional": false,
+        "kind": "flag",
+        "valueName": null,
+        "required": false,
+        "repeatable": false,
+        "default": null,
+        "values": null,
+        "valueAliases": null,
+        "min": null,
+        "max": null,
+        "filterFieldId": null,
+        "description": "Write characters outside ASCII as UTF-8 instead of \\uXXXX escapes."
+      },
+      {
+        "name": "--verbose",
+        "positional": false,
+        "kind": "flag",
+        "valueName": null,
+        "required": false,
+        "repeatable": false,
+        "default": null,
+        "values": null,
+        "valueAliases": null,
+        "min": null,
+        "max": null,
+        "filterFieldId": null,
+        "description": "Write progress notes to stderr. Their text is not part of the interface."
+      }
+    ],
+    "commands": [
+      {
+        "path": "help",
+        "phase": "P1",
+        "summary": "Print text help for every command, or for the command named.",
+        "description": [
+          "Prints English text: the commands, the global options, the exit codes and typical calls; with a command named, every option of that command with its values and examples.",
+          "-h or --help after any command prints the help of that command, and RBCSP.exe -h or RBCSP.exe --help is RBCSP.exe help. help reads no instance and starts nothing."
+        ],
+        "usage": "RBCSP.exe help [COMMAND...]",
+        "arguments": [
+          {
+            "name": "COMMAND",
+            "positional": true,
+            "kind": "command",
+            "valueName": "COMMAND",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The command to describe, such as instance start."
+          }
+        ],
+        "globalOptions": [],
+        "outputFormat": "text",
+        "output": "Plain text on stdout, exit 0. A COMMAND that names no command is answered with one JSON document instead: UNKNOWN_COMMAND, exit 2.",
+        "mapsTo": [
+          "No request: the text is generated from the command table."
+        ],
+        "examples": [
+          "RBCSP.exe help",
+          "RBCSP.exe help instance start",
+          "RBCSP.exe instance stop --help"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UNKNOWN_COMMAND",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "describe",
+        "phase": "P1",
+        "summary": "Print every command, option, exit code and error code as one JSON document.",
+        "description": [
+          "The machine-readable form of help: every command with its arguments, their kinds, defaults, values and ranges, the global options it accepts, its output and the error codes it can end with; every exit code with the next action it calls for; and every error code with its exit code, whether repeating the command can succeed, and a fixed hint.",
+          "describe reads no instance and starts nothing."
+        ],
+        "usage": "RBCSP.exe describe [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "data: {cliContract, release, invocation, globalOptions, commands, exitCodes, errorCodes}.",
+        "mapsTo": [
+          "No request: generated from the command table and the error code sets."
+        ],
+        "examples": [
+          "RBCSP.exe describe",
+          "RBCSP.exe describe --pretty"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "version",
+        "phase": "P1",
+        "summary": "Print the release and the version of every contract the output depends on.",
+        "description": [
+          "A changed contract version tells a caller that the structure of some output may have changed. version reads no instance and starts nothing.",
+          "RBCSP.exe --version is the same command."
+        ],
+        "usage": "RBCSP.exe version [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "data: {release, cliContract, contracts: {apiProtocol, query, open, catalog, serviceStatus, watch, desiredWatch, localInstance}}.",
+        "mapsTo": [
+          "No request."
+        ],
+        "examples": [
+          "RBCSP.exe version",
+          "RBCSP.exe --version"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "instance status",
+        "phase": "P1",
+        "summary": "Report whether the instance of this package is running, without starting one.",
+        "description": [
+          "Reads data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and asks the instance at the address it names about itself. Nothing is started and no data folder is created. The instance is not checked further to belong to this package: a record left by an instance that was ended abnormally can name a port another RBCSP package's instance took later.",
+          "A running instance is reported with its mode (BROWSER when a person started it, HEADLESS when it was started for a client), whether it is exiting, its process ID, start time, open pages and watch connections, and, for a headless instance, the earliest time it exits if nothing uses it. Asking is an API request: it starts the idle period of a headless instance again, so with nothing attached that time is the idle period from now.",
+          "When none is running, lockRecord says what the record holds: ABSENT, no record; EMPTY, an instance has taken the package and is still starting, or one ended before it wrote its address; INVALID, not an address an instance writes; UNHEALTHY, an address where no instance answers."
+        ],
+        "usage": "RBCSP.exe instance status [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--timeout",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Running: data {running: true, origin, mode, lifecycle, release, pid, startedAt, pages, watchConnections, idleExit, unknownFields}. Not running: data {running: false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY}. Both exit 0.",
+        "mapsTo": [
+          "data\\rbcsp.instance.lock, read without locking it",
+          "GET /api/v1/local/instance",
+          "GET / when the instance predates /api/v1/local/instance"
+        ],
+        "examples": [
+          "RBCSP.exe instance status"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "instance start",
+        "phase": "P1",
+        "summary": "Make sure an instance is running, starting a headless one if none is.",
+        "description": [
+          "Uses the instance that is already running, whatever its mode. When none is, starts RBCSP.exe serve --headless in the background without opening a browser, then asks every 100 ms until it answers or the start timeout passes. One call starts at most one instance, and none once the start timeout has passed; when several calls start at once, one instance wins and every call reports it.",
+          "A headless instance exits by itself once it has had no page, no watch connection and no API request (a request to a path under /api/) for its idle period. Every command that reaches it, instance status included, is an API request and starts that period again."
+        ],
+        "usage": "RBCSP.exe instance start [options]",
+        "arguments": [
+          {
+            "name": "--idle-exit",
+            "positional": false,
+            "kind": "duration",
+            "valueName": "DURATION",
+            "required": false,
+            "repeatable": false,
+            "default": "10m",
+            "values": null,
+            "valueAliases": null,
+            "min": "5s",
+            "max": "24h",
+            "filterFieldId": null,
+            "description": "The idle period of an instance this call starts. An instance that is already running keeps its own."
+          }
+        ],
+        "globalOptions": [
+          "--start-timeout",
+          "--timeout",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "data: the fields of instance status for the running instance, plus launchedByThisCall and waitedMilliseconds. When the start timeout passes first: INSTANCE_START_TIMEOUT, exit 3, with data {launchedByThisCall}; an instance this call launched may still finish starting.",
+        "mapsTo": [
+          "The discovery of instance status",
+          "Windows: powershell.exe -NoProfile -NonInteractive -Command Start-Process RBCSP.exe serve --headless -WindowStyle Hidden",
+          "Other systems: RBCSP.exe serve --headless in a new process group with null standard streams",
+          "GET /api/v1/local/instance until lifecycle is RUNNING"
+        ],
+        "examples": [
+          "RBCSP.exe instance start",
+          "RBCSP.exe instance start --idle-exit 30m --start-timeout 90s"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "instance stop",
+        "phase": "P1",
+        "summary": "Ask the instance to exit in order, and wait until it has.",
+        "description": [
+          "Refuses with INSTANCE_IN_USE while a page is open on the instance, unless --force is given; with --force the page loses its connection. Otherwise sends the exit request a page's exit control sends, and waits until the instance has removed its record. stopped true says the instance found at the start has gone; the exit request is never sent on to another instance that took the package meanwhile.",
+          "An instance that is still starting, with an empty record, is waited for until --wait passes and then stopped the same way. An instance that is not running is not an error: data says stopped false with reason NOT_RUNNING."
+        ],
+        "usage": "RBCSP.exe instance stop [options]",
+        "arguments": [
+          {
+            "name": "--force",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Stop the instance even while a page is open on it."
+          },
+          {
+            "name": "--wait",
+            "positional": false,
+            "kind": "duration",
+            "valueName": "DURATION",
+            "required": false,
+            "repeatable": false,
+            "default": "20s",
+            "values": null,
+            "valueAliases": null,
+            "min": "1s",
+            "max": "24h",
+            "filterFieldId": null,
+            "description": "How long to wait for the instance to finish exiting, including the wait for one still starting to write its address. --timeout still bounds the whole command."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Stopped: data {stopped: true, waitedMilliseconds}. Not running: data {stopped: false, reason: NOT_RUNNING, lockRecord}, exit 0. A page open without --force: INSTANCE_IN_USE, exit 4, with data {pages}. Still exiting, or still starting, when --wait passes: INSTANCE_STOP_TIMEOUT, exit 3.",
+        "mapsTo": [
+          "GET /api/v1/local/instance for the pages and the session",
+          "POST /api/v1/local/exit, answered 204",
+          "data\\rbcsp.instance.lock until it is removed"
+        ],
+        "examples": [
+          "RBCSP.exe instance stop",
+          "RBCSP.exe instance stop --force --wait 30s"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_IN_USE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_STOP_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "serve",
+        "phase": "P1",
+        "summary": "Run a headless instance in this process until it exits.",
+        "description": [
+          "This is the instance that instance start launches, and one a caller can keep running from a background job of its own. No browser is opened. The instance exits after its idle period with no page, no watch connection and no API request, on RBCSP.exe instance stop, or on Ctrl+C.",
+          "When another instance of this package is already running, serve waits up to 5 seconds for it to answer and exits 0 without starting a second one. If that instance lets the package go within those 5 seconds, as one at the end of its shutdown does, serve takes the package and runs instead; if it does neither, serve exits 1. Its console text is meant for people and is not part of the interface."
+        ],
+        "usage": "RBCSP.exe serve --headless [options]",
+        "arguments": [
+          {
+            "name": "--headless",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Run without a browser; serve has no other mode."
+          },
+          {
+            "name": "--idle-exit",
+            "positional": false,
+            "kind": "duration",
+            "valueName": "DURATION",
+            "required": false,
+            "repeatable": false,
+            "default": "10m",
+            "values": null,
+            "valueAliases": null,
+            "min": "5s",
+            "max": "24h",
+            "filterFieldId": null,
+            "description": "How long the instance may go without a page, a watch connection or an API request before it exits."
+          }
+        ],
+        "globalOptions": [],
+        "outputFormat": "console",
+        "output": "Console text while it runs, which is not part of the interface; exit 0 when it exits normally or defers to a running instance, 1 when it cannot start, with the reason on stderr. A command line serve does not accept is answered with one JSON document instead: USAGE_ERROR, exit 2.",
+        "mapsTo": [
+          "The local runtime in headless mode: no browser, and the idle exit instead of the page countdown"
+        ],
+        "examples": [
+          "RBCSP.exe serve --headless",
+          "RBCSP.exe serve --headless --idle-exit 2h"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "service status",
+        "phase": "P1",
+        "summary": "Report whether the instance's course data is ready, by term and campus.",
+        "description": [
+          "Reads the service status the browser page shows: the overall level; whether the instance has listed the terms and campuses it offers; the term window, with the current term, the next term and every term the instance offers; and for each term and campus (a target) whether its search data can be used, what is being fetched, when it was last complete and when the next attempt is due.",
+          "The instance keeps its listing in its data folder, so discovery.availability is UNAVAILABLE_NO_FIRST_SUCCESS only until the first listing in a data folder that has never had one, as in a new package. Until then the instance serves no term, and the other query commands wait for the listing for --wait-ready and end with DISCOVERY_NOT_READY (exit 6).",
+          "After it, a command on a target that is not usable waits for --wait-ready and ends with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms whose autoManaged is true, the current and the next; a target of another term of the window is usable only once the term is pulled in the page, and while nothing is downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a term ID as a season and year, such as Fall 2026 for 92026."
+        ],
+        "usage": "RBCSP.exe service status [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {observedAt, level, discovery: {availability, lastSuccessAt, errorCode}, termWindow: {currentTerm, nextTerm, visibleTerms: [{term, label, relativeOffset, publication, autoManaged, manualPullAllowed, watchable, unknownFields}]}, targets: [{target, usable, snapshotAvailability, workState, stage, lastCompleteAt, nextRetryAt, errorCode}], issues: [{component, target, code, severity, recovery, retryAt}]}; a target is written TERM/CAMPUS. Full: the instance's ServiceStatusV2 unchanged.",
+        "mapsTo": [
+          "GET /api/v1/service/status, without activeTerm and activeCampus"
+        ],
+        "examples": [
+          "RBCSP.exe service status",
+          "RBCSP.exe service status --view full --pretty"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "catalog subjects",
+        "phase": "P1",
+        "summary": "List the subject codes and names of a term, for --subject.",
+        "description": [
+          "Reads the subject dictionary of the term, on the campuses given or on every campus the instance offers for the term, and keeps the subjects whose code or name contains --query, ignoring case. Each subject is listed for each campus that has it.",
+          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term not pulled in the page, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
+        ],
+        "usage": "RBCSP.exe catalog subjects --term TERM [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A campus to list: NB, NK or CM, in any case. Without --campus every campus the instance offers for the term is listed, and each must be ready."
+          },
+          {
+            "name": "--query",
+            "positional": false,
+            "kind": "text",
+            "valueName": "TEXT",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep the entries whose code or name contains this text, ignoring case. This command filters; the instance returns the whole dictionary."
+          },
+          {
+            "name": "--limit",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "50",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "1000",
+            "filterFieldId": null,
+            "description": "The most entries to return; moreAvailable says whether more match."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "data {term, campuses, items: [{campus, code, label, unknownFields}], moreAvailable}, and truncated when --max-bytes left items out. campuses are the campuses the items cover; moreAvailable is true when more subjects match than --limit returned.",
+        "mapsTo": [
+          "POST /api/v1/query/validate-dynamic-filters with the term and campuses alone, which the instance checks as it checks a search's",
+          "POST /api/v1/catalog/discovery: subjects",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe catalog subjects --term current --campus NB --query computer",
+          "RBCSP.exe catalog subjects --term 92026 --limit 500"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "catalog core-codes",
+        "phase": "P1",
+        "summary": "List the core curriculum codes of a term and what they stand for, for --core.",
+        "description": [
+          "Reads the core code dictionaries derived from the published course data of the term, on the campuses given or on every campus the instance offers for the term, and keeps the codes whose code or description contains --query, ignoring case. A code that several campuses describe the same way is listed once, with those campuses.",
+          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term not pulled in the page, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
+        ],
+        "usage": "RBCSP.exe catalog core-codes --term TERM [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A campus to list: NB, NK or CM, in any case. Without --campus every campus the instance offers for the term is listed, and each must be ready."
+          },
+          {
+            "name": "--query",
+            "positional": false,
+            "kind": "text",
+            "valueName": "TEXT",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep the entries whose code or name contains this text, ignoring case. This command filters; the instance returns the whole dictionary."
+          },
+          {
+            "name": "--limit",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "50",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "1000",
+            "filterFieldId": null,
+            "description": "The most entries to return; moreAvailable says whether more match."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "data {term, campuses, items: [{code, description, campuses, unknownFields}], moreAvailable}, and truncated when --max-bytes left items out. The campuses of data are the campuses the items cover; moreAvailable is true when more codes match than --limit returned.",
+        "mapsTo": [
+          "POST /api/v1/query/validate-dynamic-filters with the term and campuses alone, which the instance checks as it checks a search's",
+          "POST /api/v1/catalog/discovery: coreCodeDictionaries",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe catalog core-codes --term current --campus NB",
+          "RBCSP.exe catalog core-codes --term fall-2026 --query writing"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "filters options",
+        "phase": "P1",
+        "summary": "List the values a filter offers in a term: keywords, number bands, levels, instructors, locations or exam codes.",
+        "description": [
+          "FIELD names the filter: keyword for --keyword, course-number-band for --course-number-band, course-level for --level, instructor for --instructor, meeting-location for --location and exam-code for --exam. The values come from the course data of the term on the campuses given.",
+          "--query keeps the values that contain it, ignoring case, and is accepted for keyword and instructor only. course-number-band lists every band whatever --limit says."
+        ],
+        "usage": "RBCSP.exe filters options <FIELD> --term TERM --campus CAMPUS [options]",
+        "arguments": [
+          {
+            "name": "FIELD",
+            "positional": true,
+            "kind": "enum",
+            "valueName": "FIELD",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": [
+              "keyword",
+              "course-number-band",
+              "course-level",
+              "instructor",
+              "meeting-location",
+              "exam-code"
+            ],
+            "valueAliases": {
+              "keyword": [],
+              "course-number-band": [
+                "COURSE_NUMBER_BAND"
+              ],
+              "course-level": [
+                "COURSE_LEVEL"
+              ],
+              "instructor": [],
+              "meeting-location": [
+                "MEETING_LOCATION"
+              ],
+              "exam-code": [
+                "EXAM_CODE"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The filter whose values to list."
+          },
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": true,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A campus whose values to list: NB, NK or CM, in any case. At least one."
+          },
+          {
+            "name": "--query",
+            "positional": false,
+            "kind": "text",
+            "valueName": "TEXT",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep the values that contain this text, ignoring case; for keyword and instructor only."
+          },
+          {
+            "name": "--limit",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "20",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "100",
+            "filterFieldId": null,
+            "description": "The most values to return; moreAvailable says whether the instance has more."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {field, items: [{value, label}], moreAvailable}, and truncated when --max-bytes left items out; moreAvailable is true when the instance has more values than --limit. Full: the instance's FilterOptionsResponseV2 unchanged.",
+        "mapsTo": [
+          "POST /api/v1/query/filter-options",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe filters options keyword --term current --campus NB --query calc",
+          "RBCSP.exe filters options instructor --term 92026 --campus nb --query smith"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "courses search",
+        "phase": "P1",
+        "summary": "Search courses by filters, each with its section counts and a sample of sections with their open status.",
+        "description": [
+          "Sends the filters of the course search page. The values of one option are alternatives, and every option given must hold. Without --campus the instance searches every campus it offers for the term.",
+          "Each course reports its sections: how many the instance returned for it, which with section filters are the matching ones, how many of those are OPEN, CLOSED and UNKNOWN, and the first --sections-per-course with their open status and their own match. match is MATCH when the course or section meets every filter, or UNCERTAIN when it stays in only because some of its data is not known, with those filters in uncertainFilters."
+        ],
+        "usage": "RBCSP.exe courses search --term TERM [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C01",
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C02",
+            "description": "A campus to search: NB, NK or CM, in any case. Without --campus the instance searches every campus it offers for the term."
+          },
+          {
+            "name": "--subject",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C03",
+            "description": "A subject code such as 198, as RBCSP.exe catalog subjects lists them."
+          },
+          {
+            "name": "--keyword",
+            "positional": false,
+            "kind": "text",
+            "valueName": "WORD",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C04",
+            "description": "A keyword: a whole word from the keyword list of the term and campus, as RBCSP.exe filters options keyword lists it, or a course code such as 01:198:111; the case of the letters A to Z does not matter. The instance refuses any other word, a part of a listed word included, with INVALID_FILTER_OPTION. A course must contain every keyword given; a value with spaces is one keyword per word, and 32 keywords at most."
+          },
+          {
+            "name": "--course-number-band",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C05",
+            "description": "The hundreds of the course number, a multiple of 100: 300 for courses numbered 300 to 399."
+          },
+          {
+            "name": "--level",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LEVEL",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C06",
+            "description": "A course level, as RBCSP.exe filters options course-level lists the levels, in any case."
+          },
+          {
+            "name": "--credits",
+            "positional": false,
+            "kind": "credit-range",
+            "valueName": "MIN..MAX",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C07",
+            "description": "Credits from MIN to MAX, both included: 3..4, ..3 or 3..; a bound may have two decimals, such as 1.5."
+          },
+          {
+            "name": "--core",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C08",
+            "description": "A core curriculum code, as RBCSP.exe catalog core-codes lists them, in any case. --core-mode says whether a course needs any of them or all."
+          },
+          {
+            "name": "--core-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|all",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "all"
+            ],
+            "valueAliases": {
+              "any": [],
+              "all": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Whether a course needs any of the --core codes or all of them."
+          },
+          {
+            "name": "--prerequisite",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|has|none-reported",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "has",
+              "none-reported"
+            ],
+            "valueAliases": {
+              "any": [],
+              "has": [],
+              "none-reported": [
+                "NONE_REPORTED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C09",
+            "description": "has keeps the courses that state a prerequisite, none-reported those that state none, and any does not filter. A course whose prerequisite is not known is left out unless --include-incomplete prerequisite is given."
+          },
+          {
+            "name": "--index",
+            "positional": false,
+            "kind": "text",
+            "valueName": "INDEX",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S01",
+            "description": "A section index: five digits, such as 09223."
+          },
+          {
+            "name": "--open-status",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "open|closed|unknown",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "open",
+              "closed",
+              "unknown"
+            ],
+            "valueAliases": {
+              "open": [],
+              "closed": [],
+              "unknown": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S03",
+            "description": "Keep the sections whose open status is one of these values. Only fresh, certain evidence decides: a section whose evidence is past its freshUntil, UNKNOWN or uncertain stays in the results with match UNCERTAIN and FLT-S03 in uncertainFilters, unless unknown is among the values, which is the value of exactly those sections and makes them match. So a section kept for open has open seats by the instance's evidence only when its match.outcome is MATCH."
+          },
+          {
+            "name": "--modality",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "in-person|online|hybrid",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "in-person",
+              "online",
+              "hybrid"
+            ],
+            "valueAliases": {
+              "in-person": [
+                "ON_CAMPUS_OR_IN_PERSON"
+              ],
+              "online": [],
+              "hybrid": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04a",
+            "description": "How a section is taught. A section whose modality is not known is left out unless --include-incomplete modality is given."
+          },
+          {
+            "name": "--sync",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "sync|async|mixed",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "sync",
+              "async",
+              "mixed"
+            ],
+            "valueAliases": {
+              "sync": [],
+              "async": [],
+              "mixed": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04b",
+            "description": "Whether a section meets at set times (sync), never at set times (async), or both (mixed). A section whose synchronicity is not known is left out unless --include-incomplete synchronicity is given."
+          },
+          {
+            "name": "--instructor",
+            "positional": false,
+            "kind": "text",
+            "valueName": "NAME",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S05",
+            "description": "An instructor's name as RBCSP.exe filters options instructor lists it."
+          },
+          {
+            "name": "--available",
+            "positional": false,
+            "kind": "window",
+            "valueName": "DAY@HH:MM-HH:MM",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S06",
+            "description": "A time the student is free, such as TUE@12:00-18:00; DAY is MON to SUN and 24:00 may end a day. Every meeting with a day and times must fit inside one window on each of its days, start and end included, or the section is left out. Windows are not joined: 09:00-10:00 and 10:00-11:00 do not hold a meeting from 09:30 to 10:30. When all such meetings fit and another meeting has no usable times (TBA), the section stays in the results with match UNCERTAIN. A section with no meetings matches when it is asynchronous and otherwise stays with match UNCERTAIN; an asynchronous meeting always fits, and one marked optional is ignored. At most 64 windows."
+          },
+          {
+            "name": "--location",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LOCATION",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S07",
+            "description": "A meeting location, as RBCSP.exe filters options meeting-location lists them, in any case. Every meeting a student travels to must be at one of the locations given, or the section is left out; online and remote meetings do not count, and one marked optional is ignored. A section with no meeting elsewhere stays in the results with match UNCERTAIN when a meeting has no location data, or it is not known whether it is attended in person. A section with no meetings matches when it is taught online and otherwise stays with match UNCERTAIN."
+          },
+          {
+            "name": "--exam",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S09",
+            "description": "An exam code, as RBCSP.exe filters options exam-code lists them, in any case."
+          },
+          {
+            "name": "--permission",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|required|not-required",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "required",
+              "not-required"
+            ],
+            "valueAliases": {
+              "any": [],
+              "required": [],
+              "not-required": [
+                "NOT_REQUIRED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S10",
+            "description": "required keeps the sections that need a special permission number to add, not-required those that do not, and any does not filter."
+          },
+          {
+            "name": "--include-incomplete",
+            "positional": false,
+            "kind": "enum-list",
+            "valueName": "FILTERS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "prerequisite",
+              "modality",
+              "synchronicity"
+            ],
+            "valueAliases": {
+              "prerequisite": [],
+              "modality": [],
+              "synchronicity": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep, with match UNCERTAIN, the results whose prerequisite, modality or synchronicity is not known instead of leaving them out, for the filters named, separated by commas."
+          },
+          {
+            "name": "--sort",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "FIELD[:asc|desc]",
+            "required": false,
+            "repeatable": false,
+            "default": "relevance:desc",
+            "values": [
+              "relevance:desc",
+              "relevance:asc",
+              "course:asc",
+              "course:desc",
+              "title:asc",
+              "title:desc"
+            ],
+            "valueAliases": {
+              "relevance:desc": [
+                "relevance",
+                "RELEVANCE:DESCENDING"
+              ],
+              "relevance:asc": [
+                "RELEVANCE:ASCENDING"
+              ],
+              "course:asc": [
+                "course",
+                "COURSE_IDENTIFIER",
+                "COURSE_IDENTIFIER:ASCENDING"
+              ],
+              "course:desc": [
+                "COURSE_IDENTIFIER:DESCENDING"
+              ],
+              "title:asc": [
+                "title",
+                "TITLE:ASCENDING"
+              ],
+              "title:desc": [
+                "TITLE:DESCENDING"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The order: relevance to the keywords, the course code, or the title, ascending (asc) or descending (desc). Without a direction, relevance sorts descending, best match first, and the others ascending. Courses that match every filter come first."
+          },
+          {
+            "name": "--page",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "1",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "1000000",
+            "filterFieldId": null,
+            "description": "The page of results to return, from 1."
+          },
+          {
+            "name": "--page-size",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "10",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "200",
+            "filterFieldId": null,
+            "description": "How many results a page holds; the instance accepts 1 to 200."
+          },
+          {
+            "name": "--sections-per-course",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "5",
+            "values": null,
+            "valueAliases": null,
+            "min": "0",
+            "max": "200",
+            "filterFieldId": null,
+            "description": "How many of each course's sections sample lists, with their open status; the counts in sections cover all of them."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {page: {page, pageSize, total, totalPages}, items: [{course, code, title, credits, variants, sections: {total, byState: {OPEN, CLOSED, UNKNOWN}}, sample: [{section, sectionNumber, open, match, unknownFields}], match: {outcome, uncertainFilters}, unknownFields}]}, and truncated when --max-bytes left items out. A course is written TERM/CAMPUS/COURSE, a section TERM/CAMPUS/INDEX. credits is written in decimal as the browser page shows it, 4 for the course data's 4_0 and 1.5 for 1_5, and a value of another form, such as BA, as the course data has it. Full: the instance's CourseQueryResponseV1 unchanged, with credits in the course data's form, such as 4_0.",
+        "mapsTo": [
+          "POST /api/v1/query/courses",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe courses search --term current --campus NB --keyword calculus",
+          "RBCSP.exe courses search --term fall-2026 --subject 198 --open-status open"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER_OPTION",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "courses show",
+        "phase": "P1",
+        "summary": "Show one course: each variant with its title, credits, prerequisite and core codes, and each section with its meetings and open status.",
+        "description": [
+          "A course can have several variants, such as topics under one course code; each is listed with its own sections. Sections are not filtered."
+        ],
+        "usage": "RBCSP.exe courses show <KEY> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "course-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The course, written TERM/CAMPUS/COURSE such as 92026/NB/01:198:111; TERM takes every form --term takes and CAMPUS is read in upper case."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {course, code, variants: [{title, credits, level, prerequisite, coreCodes, sections: [{section, sectionNumber, instructors, modality, synchronicity, meetings, open, unknownFields}], unknownFields}]}. credits is written in decimal as the browser page shows it, 4 for the course data's 4_0 and 1.5 for 1_5, and a value of another form, such as BA, as the course data has it. Full: the instance's CourseDetailResponseV1 unchanged, with credits in the course data's form, such as 4_0. A course that does not exist: INVALID_COURSE_GROUP_KEY, exit 5.",
+        "mapsTo": [
+          "POST /api/v1/query/course-detail",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe courses show 92026/NB/01:198:111",
+          "RBCSP.exe courses show current/NB/01:640:151 --view full --max-bytes 1048576"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INVALID_COURSE_GROUP_KEY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "sections search",
+        "phase": "P1",
+        "summary": "Search sections by filters, each with its course, meetings, instructors and open status.",
+        "description": [
+          "Sends the filters of the course search page and lists sections rather than courses. The values of one option are alternatives, and every option given must hold. Without --campus the instance searches every campus it offers for the term.",
+          "match is MATCH when the section meets every filter, or UNCERTAIN when it stays in only because some of its data is not known, with those filters in uncertainFilters."
+        ],
+        "usage": "RBCSP.exe sections search --term TERM [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C01",
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C02",
+            "description": "A campus to search: NB, NK or CM, in any case. Without --campus the instance searches every campus it offers for the term."
+          },
+          {
+            "name": "--subject",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C03",
+            "description": "A subject code such as 198, as RBCSP.exe catalog subjects lists them."
+          },
+          {
+            "name": "--keyword",
+            "positional": false,
+            "kind": "text",
+            "valueName": "WORD",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C04",
+            "description": "A keyword: a whole word from the keyword list of the term and campus, as RBCSP.exe filters options keyword lists it, or a course code such as 01:198:111; the case of the letters A to Z does not matter. The instance refuses any other word, a part of a listed word included, with INVALID_FILTER_OPTION. A course must contain every keyword given; a value with spaces is one keyword per word, and 32 keywords at most."
+          },
+          {
+            "name": "--course-number-band",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C05",
+            "description": "The hundreds of the course number, a multiple of 100: 300 for courses numbered 300 to 399."
+          },
+          {
+            "name": "--level",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LEVEL",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C06",
+            "description": "A course level, as RBCSP.exe filters options course-level lists the levels, in any case."
+          },
+          {
+            "name": "--credits",
+            "positional": false,
+            "kind": "credit-range",
+            "valueName": "MIN..MAX",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C07",
+            "description": "Credits from MIN to MAX, both included: 3..4, ..3 or 3..; a bound may have two decimals, such as 1.5."
+          },
+          {
+            "name": "--core",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C08",
+            "description": "A core curriculum code, as RBCSP.exe catalog core-codes lists them, in any case. --core-mode says whether a course needs any of them or all."
+          },
+          {
+            "name": "--core-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|all",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "all"
+            ],
+            "valueAliases": {
+              "any": [],
+              "all": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Whether a course needs any of the --core codes or all of them."
+          },
+          {
+            "name": "--prerequisite",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|has|none-reported",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "has",
+              "none-reported"
+            ],
+            "valueAliases": {
+              "any": [],
+              "has": [],
+              "none-reported": [
+                "NONE_REPORTED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C09",
+            "description": "has keeps the courses that state a prerequisite, none-reported those that state none, and any does not filter. A course whose prerequisite is not known is left out unless --include-incomplete prerequisite is given."
+          },
+          {
+            "name": "--index",
+            "positional": false,
+            "kind": "text",
+            "valueName": "INDEX",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S01",
+            "description": "A section index: five digits, such as 09223."
+          },
+          {
+            "name": "--open-status",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "open|closed|unknown",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "open",
+              "closed",
+              "unknown"
+            ],
+            "valueAliases": {
+              "open": [],
+              "closed": [],
+              "unknown": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S03",
+            "description": "Keep the sections whose open status is one of these values. Only fresh, certain evidence decides: a section whose evidence is past its freshUntil, UNKNOWN or uncertain stays in the results with match UNCERTAIN and FLT-S03 in uncertainFilters, unless unknown is among the values, which is the value of exactly those sections and makes them match. So a section kept for open has open seats by the instance's evidence only when its match.outcome is MATCH."
+          },
+          {
+            "name": "--modality",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "in-person|online|hybrid",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "in-person",
+              "online",
+              "hybrid"
+            ],
+            "valueAliases": {
+              "in-person": [
+                "ON_CAMPUS_OR_IN_PERSON"
+              ],
+              "online": [],
+              "hybrid": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04a",
+            "description": "How a section is taught. A section whose modality is not known is left out unless --include-incomplete modality is given."
+          },
+          {
+            "name": "--sync",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "sync|async|mixed",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "sync",
+              "async",
+              "mixed"
+            ],
+            "valueAliases": {
+              "sync": [],
+              "async": [],
+              "mixed": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04b",
+            "description": "Whether a section meets at set times (sync), never at set times (async), or both (mixed). A section whose synchronicity is not known is left out unless --include-incomplete synchronicity is given."
+          },
+          {
+            "name": "--instructor",
+            "positional": false,
+            "kind": "text",
+            "valueName": "NAME",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S05",
+            "description": "An instructor's name as RBCSP.exe filters options instructor lists it."
+          },
+          {
+            "name": "--available",
+            "positional": false,
+            "kind": "window",
+            "valueName": "DAY@HH:MM-HH:MM",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S06",
+            "description": "A time the student is free, such as TUE@12:00-18:00; DAY is MON to SUN and 24:00 may end a day. Every meeting with a day and times must fit inside one window on each of its days, start and end included, or the section is left out. Windows are not joined: 09:00-10:00 and 10:00-11:00 do not hold a meeting from 09:30 to 10:30. When all such meetings fit and another meeting has no usable times (TBA), the section stays in the results with match UNCERTAIN. A section with no meetings matches when it is asynchronous and otherwise stays with match UNCERTAIN; an asynchronous meeting always fits, and one marked optional is ignored. At most 64 windows."
+          },
+          {
+            "name": "--location",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LOCATION",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S07",
+            "description": "A meeting location, as RBCSP.exe filters options meeting-location lists them, in any case. Every meeting a student travels to must be at one of the locations given, or the section is left out; online and remote meetings do not count, and one marked optional is ignored. A section with no meeting elsewhere stays in the results with match UNCERTAIN when a meeting has no location data, or it is not known whether it is attended in person. A section with no meetings matches when it is taught online and otherwise stays with match UNCERTAIN."
+          },
+          {
+            "name": "--exam",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S09",
+            "description": "An exam code, as RBCSP.exe filters options exam-code lists them, in any case."
+          },
+          {
+            "name": "--permission",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|required|not-required",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "required",
+              "not-required"
+            ],
+            "valueAliases": {
+              "any": [],
+              "required": [],
+              "not-required": [
+                "NOT_REQUIRED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S10",
+            "description": "required keeps the sections that need a special permission number to add, not-required those that do not, and any does not filter."
+          },
+          {
+            "name": "--include-incomplete",
+            "positional": false,
+            "kind": "enum-list",
+            "valueName": "FILTERS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "prerequisite",
+              "modality",
+              "synchronicity"
+            ],
+            "valueAliases": {
+              "prerequisite": [],
+              "modality": [],
+              "synchronicity": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep, with match UNCERTAIN, the results whose prerequisite, modality or synchronicity is not known instead of leaving them out, for the filters named, separated by commas."
+          },
+          {
+            "name": "--sort",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "FIELD[:asc|desc]",
+            "required": false,
+            "repeatable": false,
+            "default": "index:asc",
+            "values": [
+              "index:asc",
+              "index:desc",
+              "number:asc",
+              "number:desc",
+              "course:asc",
+              "course:desc",
+              "open:desc",
+              "open:asc"
+            ],
+            "valueAliases": {
+              "index:asc": [
+                "index",
+                "SECTION_INDEX",
+                "SECTION_INDEX:ASCENDING"
+              ],
+              "index:desc": [
+                "SECTION_INDEX:DESCENDING"
+              ],
+              "number:asc": [
+                "number",
+                "SECTION_NUMBER",
+                "SECTION_NUMBER:ASCENDING"
+              ],
+              "number:desc": [
+                "SECTION_NUMBER:DESCENDING"
+              ],
+              "course:asc": [
+                "course",
+                "COURSE_IDENTIFIER",
+                "COURSE_IDENTIFIER:ASCENDING"
+              ],
+              "course:desc": [
+                "COURSE_IDENTIFIER:DESCENDING"
+              ],
+              "open:desc": [
+                "open",
+                "OPEN_STATUS",
+                "OPEN_STATUS:DESCENDING"
+              ],
+              "open:asc": [
+                "OPEN_STATUS:ASCENDING"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The order: the section index, the section number, the course code, or the open status, ascending (asc) or descending (desc). open:desc lists OPEN sections first and CLOSED ones last. Without a direction, open and OPEN_STATUS sort descending and the others ascending. Sections that match every filter come first."
+          },
+          {
+            "name": "--page",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "1",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "1000000",
+            "filterFieldId": null,
+            "description": "The page of results to return, from 1."
+          },
+          {
+            "name": "--page-size",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "20",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "200",
+            "filterFieldId": null,
+            "description": "How many results a page holds; the instance accepts 1 to 200."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {page: {page, pageSize, total, totalPages}, items: [{section, course, title, sectionNumber, credits, instructors, modality, synchronicity, meetings: [{days, start, end, kind, modality, campus, building, room, unknownFields}], open, match: {outcome, uncertainFilters}, unknownFields}]}, and truncated when --max-bytes left items out. credits is written in decimal as the browser page shows it, 4 for the course data's 4_0 and 1.5 for 1_5, and a value of another form, such as BA, as the course data has it. Full: the instance's SectionQueryResponseV1 unchanged, with credits in the course data's form, such as 4_0.",
+        "mapsTo": [
+          "POST /api/v1/query/sections",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe sections search --term current --subject 198 --open-status open",
+          "RBCSP.exe sections search --term 92026 --available TUE@12:00-18:00"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER_OPTION",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "sections show",
+        "phase": "P1",
+        "summary": "Show one section: its course, meetings, instructors, notes, special permission and open status.",
+        "description": [
+          "permission gives the special permission codes and their descriptions for adding and for dropping the section; a code means the section needs that permission."
+        ],
+        "usage": "RBCSP.exe sections show <KEY> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {section, course, title, sectionNumber, subtitle, credits, instructors, modality, synchronicity, meetings, examCode, sessionDates, notes, comments, permission: {addCode, addDescription, dropCode, dropDescription}, open, unknownFields}. credits is written in decimal as the browser page shows it, 4 for the course data's 4_0 and 1.5 for 1_5, and a value of another form, such as BA, as the course data has it. Full: the instance's SectionDetailResponseV1 unchanged, with credits in the course data's form, such as 4_0. A section that does not exist: SECTION_NOT_FOUND, exit 5.",
+        "mapsTo": [
+          "POST /api/v1/query/section-detail",
+          "GET /api/v1/service/status first when TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe sections show 92026/NB/09223",
+          "RBCSP.exe sections show current/NB/09223 --view full"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "SECTION_NOT_FOUND",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "open status",
+        "phase": "P1",
+        "summary": "Report whether sections have open seats, when that was observed and how fresh it is.",
+        "description": [
+          "Asks the instance's open-seat record of each term and campus, one request for each, about the sections given. state is OPEN, CLOSED or UNKNOWN as the instance last observed it; freshness is FRESH while that observation is within its freshness window, STALE after it, and UNKNOWN without one; ageSeconds is the age of the observation at meta.evaluatedAt.",
+          "A key the course data does not contain is listed in notFound; when no key is found the command ends with SECTIONS_NOT_FOUND, exit 5. Each answered request also asks the instance to keep refreshing the term and campus for the next two minutes.",
+          "One request takes about a second against a full database and holds the instance's storage while it runs, so repeating this command in a tight loop slows the page and every other command. Waiting for a seat belongs to the watch commands of a later phase."
+        ],
+        "usage": "RBCSP.exe open status <KEY...> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Sections, each written TERM/CAMPUS/INDEX such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case. A key given twice is asked once; more than 510 of one term and campus are asked in several requests."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Summary: data {sections: [{section, open: {state, observedAt, freshUntil, uncertainty, freshAtEvaluation, source: OPEN_STATUS, freshness, lastKnownGoodAgeSeconds, ageSeconds}, lastObservationId, unknownFields}], notFound, targets: [{target, freshness: {state, observedAt, freshUntil, lastKnownGoodAgeSeconds, uncertainty}, latestFailureAt, unknownFields}]}, sections in the order given, and truncated when --max-bytes left sections out. Full: an array of the instance's OpenBatchStatusV1, one for each request.",
+        "mapsTo": [
+          "POST /api/v1/open/batch-status, once for each term and campus",
+          "GET /api/v1/service/status first when a TERM is current or next, and after an answer that the term, a campus or its data is not ready, to tell whether waiting can help"
+        ],
+        "examples": [
+          "RBCSP.exe open status 92026/NB/09223",
+          "RBCSP.exe open status current/NB/09223 current/NB/09224 --pretty"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SECTIONS_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      }
+    ],
+    "exitCodes": [
+      {
+        "code": 0,
+        "name": "SUCCESS",
+        "nextAction": "Use data.",
+        "httpStatuses": []
+      },
+      {
+        "code": 1,
+        "name": "INTERNAL",
+        "nextAction": "Report the error: the command line or the instance failed, or an answer could not be decoded.",
+        "httpStatuses": [
+          500,
+          507
+        ]
+      },
+      {
+        "code": 2,
+        "name": "USAGE",
+        "nextAction": "Correct the command line; nothing was sent to the instance. RBCSP.exe help <command> lists the options.",
+        "httpStatuses": []
+      },
+      {
+        "code": 3,
+        "name": "INSTANCE_UNAVAILABLE",
+        "nextAction": "Check the instance with RBCSP.exe instance status or start it with RBCSP.exe instance start, then repeat the command.",
+        "httpStatuses": [
+          403,
+          421
+        ]
+      },
+      {
+        "code": 4,
+        "name": "REJECTED",
+        "nextAction": "Change the request: it was refused as given.",
+        "httpStatuses": [
+          400,
+          405,
+          409,
+          413,
+          422
+        ]
+      },
+      {
+        "code": 5,
+        "name": "NOT_FOUND",
+        "nextAction": "Change the key: the object it names does not exist.",
+        "httpStatuses": [
+          404
+        ]
+      },
+      {
+        "code": 6,
+        "name": "TEMPORARILY_UNAVAILABLE",
+        "nextAction": "Wait retryAfterSeconds, then repeat the same command.",
+        "httpStatuses": [
+          429,
+          503
+        ]
+      },
+      {
+        "code": 7,
+        "name": "WAIT_TIMEOUT",
+        "nextAction": "Decide whether to keep waiting. Reserved for the watch commands of a later phase.",
+        "httpStatuses": []
+      },
+      {
+        "code": 8,
+        "name": "WAIT_INTERRUPTED",
+        "nextAction": "Repeat the wait. Reserved for the watch commands of a later phase.",
+        "httpStatuses": []
+      }
+    ],
+    "errorCodes": [
+      {
+        "code": "MALFORMED_REQUEST",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The instance refused the request itself; with httpStatus 403 or 421 the instance changed while the command ran and repeating it can succeed; otherwise compare RBCSP.exe version with RBCSP.exe instance status and run RBCSP.exe instance stop when the releases differ."
+      },
+      {
+        "code": "UNSUPPORTED_PROTOCOL_VERSION",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The running instance speaks another protocol version; run RBCSP.exe instance stop, then repeat the command so an instance of this RBCSP.exe starts."
+      },
+      {
+        "code": "INVALID_SECTION_KEY",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Correct the section key, written TERM/CAMPUS/INDEX such as 92026/NB/09223, and repeat the command."
+      },
+      {
+        "code": "INVALID_COURSE_GROUP_KEY",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 404,
+        "exitCode": 5,
+        "retryable": false,
+        "hint": "No course has that key in that term and campus; find the course with RBCSP.exe courses search and repeat the command with the course key from its results."
+      },
+      {
+        "code": "INVALID_COURSE_VARIANT_KEY",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Correct the course variant key and repeat the command."
+      },
+      {
+        "code": "INVALID_FILTER",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The request was refused as given: the term must be one RBCSP.exe service status lists in termWindow.visibleTerms with publication PUBLISHED, the campus NB, NK or CM and one Rutgers lists for that term, and every filter value in a form RBCSP.exe help <command> describes; correct it and repeat the command."
+      },
+      {
+        "code": "INVALID_FILTER_OPTION",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A filter value is not offered in that term and campus; look it up with RBCSP.exe filters options, or RBCSP.exe catalog subjects or catalog core-codes, and repeat the command with a value they list."
+      },
+      {
+        "code": "SECTION_NOT_FOUND",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 404,
+        "exitCode": 5,
+        "retryable": false,
+        "hint": "No section has that index in that term and campus; find it with RBCSP.exe sections search and repeat the command with a key from its results."
+      },
+      {
+        "code": "SELECTION_LIMIT_EXCEEDED",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Too many sections were given at once; split them over several commands."
+      },
+      {
+        "code": "CATALOG_NOT_READY",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Course data for the term is not downloaded yet; RBCSP.exe service status shows its progress. Wait retryAfterSeconds and repeat the command."
+      },
+      {
+        "code": "SEARCH_DATA_NOT_READY",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Search data for the targets in details is still being prepared; RBCSP.exe service status shows its progress. Wait retryAfterSeconds, repeat the command with a longer --wait-ready, or name with --campus only campuses whose targets service status reports usable."
+      },
+      {
+        "code": "UPSTREAM_UNAVAILABLE",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "The instance could not serve the data right now, for example while it rebuilds its search snapshot; wait retryAfterSeconds and repeat the command."
+      },
+      {
+        "code": "AUDIO_BLOCKED",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "This code concerns sound in a browser page and is not expected from a command-line call; report it with the traceId."
+      },
+      {
+        "code": "INTERNAL_ERROR",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 500,
+        "exitCode": 1,
+        "retryable": false,
+        "hint": "The instance failed while answering; repeat the command once, and report the traceId if it fails again."
+      },
+      {
+        "code": "RATE_LIMITED",
+        "source": "SERVER",
+        "codeSet": "SHARED",
+        "httpStatus": 429,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Too many requests were made; wait retryAfterSeconds and repeat the command."
+      },
+      {
+        "code": "MALFORMED_REQUEST",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The instance refused the request body; compare RBCSP.exe version with RBCSP.exe instance status and run RBCSP.exe instance stop when the releases differ."
+      },
+      {
+        "code": "UNSUPPORTED_PROTOCOL_VERSION",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The running instance speaks another protocol version; run RBCSP.exe instance stop, then repeat the command so an instance of this RBCSP.exe starts."
+      },
+      {
+        "code": "METHOD_NOT_ALLOWED",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 405,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The instance does not accept this request on that path, which points to a release mismatch; run RBCSP.exe instance stop and repeat the command."
+      },
+      {
+        "code": "SETTINGS_REVISION_CONFLICT",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The stored value changed in between; read it again and repeat the change from the page."
+      },
+      {
+        "code": "USER_STATE_REVISION_CONFLICT",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The stored value changed in between; read it again and repeat the change from the page."
+      },
+      {
+        "code": "CURRENT_FILTERS_REVISION_CONFLICT",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The stored value changed in between; read it again and repeat the change from the page."
+      },
+      {
+        "code": "SAVED_VIEW_REVISION_CONFLICT",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The stored value changed in between; read it again and repeat the change from the page."
+      },
+      {
+        "code": "SAVED_VIEW_NOT_FOUND",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 404,
+        "exitCode": 5,
+        "retryable": false,
+        "hint": "The saved view no longer exists; choose one from the current list."
+      },
+      {
+        "code": "SAVED_VIEW_NAME_CONFLICT",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A saved view already has that name; choose another name."
+      },
+      {
+        "code": "INVALID_SAVED_VIEW",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The saved view is not valid; correct its name or filters."
+      },
+      {
+        "code": "SAVED_VIEW_INCOMPATIBLE",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 422,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The saved view cannot be applied to the terms offered now; choose another view."
+      },
+      {
+        "code": "STORAGE_FULL",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 507,
+        "exitCode": 1,
+        "retryable": false,
+        "hint": "The disk holding the data folder next to RBCSP.exe is full; free space, then repeat the command."
+      },
+      {
+        "code": "RESET_CONFIRMATION_REQUIRED",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A data reset is confirmed in two steps from the page; start it again there."
+      },
+      {
+        "code": "RESET_CONFIRMATION_INVALID",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A data reset is confirmed in two steps from the page; start it again there."
+      },
+      {
+        "code": "RESET_CONFIRMATION_EXPIRED",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A data reset is confirmed in two steps from the page; start it again there."
+      },
+      {
+        "code": "RESET_INCOMPLETE",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "A data reset is still finishing; wait retryAfterSeconds and repeat the command."
+      },
+      {
+        "code": "INVALID_LOCAL_STATE",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 400,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The instance refused a value of the request; correct it and repeat the command."
+      },
+      {
+        "code": "TERM_OUT_OF_RANGE",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 422,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The term is outside the terms this instance offers; choose a term from its term window."
+      },
+      {
+        "code": "TERM_NOT_PUBLISHED",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 422,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Rutgers has not published that term yet; choose another term."
+      },
+      {
+        "code": "STORAGE_BUSY",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "The data folder is busy with another write; wait retryAfterSeconds and repeat the command."
+      },
+      {
+        "code": "INTERNAL_ERROR",
+        "source": "SERVER",
+        "codeSet": "LOCAL",
+        "httpStatus": 500,
+        "exitCode": 1,
+        "retryable": false,
+        "hint": "The instance failed while answering; repeat the command once, and report the traceId if it fails again."
+      },
+      {
+        "code": "USAGE_ERROR",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 2,
+        "retryable": false,
+        "hint": "Correct the argument named in details and repeat the command; RBCSP.exe help <command> lists every option."
+      },
+      {
+        "code": "UNKNOWN_COMMAND",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 2,
+        "retryable": false,
+        "hint": "Use one of the candidates in details, or run RBCSP.exe help for the list of commands."
+      },
+      {
+        "code": "INSTANCE_NOT_RUNNING",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": false,
+        "hint": "No instance is running and --no-start was given; run RBCSP.exe instance start, or repeat the command without --no-start."
+      },
+      {
+        "code": "INSTANCE_START_FAILED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": false,
+        "hint": "The headless instance could not be launched through powershell.exe; start RBCSP.exe yourself, or run RBCSP.exe serve --headless as a background job, then repeat the command."
+      },
+      {
+        "code": "INSTANCE_START_TIMEOUT",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": true,
+        "hint": "The instance did not answer before the start timeout and may still be starting; run RBCSP.exe instance status after retryAfterSeconds, or repeat the command with a longer --start-timeout."
+      },
+      {
+        "code": "INSTANCE_UNREACHABLE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": true,
+        "hint": "The instance stopped answering; run RBCSP.exe instance status, then repeat the command."
+      },
+      {
+        "code": "INSTANCE_EXITED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": true,
+        "hint": "The instance exited while the command ran; repeat the command, which starts a new instance unless --no-start is given."
+      },
+      {
+        "code": "INSTANCE_IN_USE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "A page is open on this instance; close the page, or repeat RBCSP.exe instance stop with --force to disconnect it as well."
+      },
+      {
+        "code": "INSTANCE_STOP_TIMEOUT",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": true,
+        "hint": "The instance had not finished exiting, or had not finished starting, when --wait passed; run RBCSP.exe instance status, and repeat RBCSP.exe instance stop with a longer --wait unless it reports lockRecord ABSENT."
+      },
+      {
+        "code": "DISCOVERY_NOT_READY",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "The instance has not yet listed the terms and campuses Rutgers offers, as only happens in a data folder that has never had such a listing, and serves no term until it has; RBCSP.exe service status shows discovery.availability. Wait retryAfterSeconds, or repeat the command with a longer --wait-ready; while discovery.errorCode is set, its attempts to list them are failing."
+      },
+      {
+        "code": "TERM_NOT_OFFERED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The instance's listing of terms and campuses has no campus for the term: it is outside the term window, or Rutgers has not published it. Repeat the command with a term RBCSP.exe service status lists in termWindow.visibleTerms with publication PUBLISHED."
+      },
+      {
+        "code": "TERM_NOT_PULLED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The term in details is one the instance prepares only once it is pulled (autoManaged false in RBCSP.exe service status), and nothing is downloading its data, so waiting does not help. Ask the person to pull it with the Pull button of the term in the RBCSP page and repeat the command once service status reports its targets usable, or choose the current or the next term."
+      },
+      {
+        "code": "SECTIONS_NOT_FOUND",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 5,
+        "retryable": false,
+        "hint": "No key given names a section in the course data of its term and campus; find the sections with RBCSP.exe sections search and repeat the command with their keys."
+      },
+      {
+        "code": "OUTPUT_TOO_LARGE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "The result is larger than --max-bytes; repeat the command with a larger --max-bytes, or ask for less: a smaller --page-size or --limit, or the summary view."
+      },
+      {
+        "code": "RESPONSE_MALFORMED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 1,
+        "retryable": false,
+        "hint": "The instance answered in a form this RBCSP.exe cannot decode, which happens when RBCSP.exe was replaced while an older instance kept running; run RBCSP.exe instance stop, or end the RBCSP process if that fails too, then repeat the command."
+      },
+      {
+        "code": "INTERNAL",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 1,
+        "retryable": false,
+        "hint": "The command line failed unexpectedly; report message together with the output of RBCSP.exe version."
+      }
+    ]
+  },
+  "meta": {
+    "release": "<release>",
+    "evaluatedAt": "<evaluatedAt>",
+    "view": null,
+    "warnings": []
+  }
+}

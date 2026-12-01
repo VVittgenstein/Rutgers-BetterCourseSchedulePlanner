@@ -154,7 +154,7 @@ export const GRAPH_SPEC = Object.freeze({
     dir: 'apps/bcsp-local',
     kind: 'bin',
     internal: ['bcsp-local-runtime'],
-    external: [],
+    external: [['serde_json', DEV]],
   },
   'bcsp-server': {
     dir: 'apps/bcsp-server',

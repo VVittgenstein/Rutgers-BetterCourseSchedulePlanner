@@ -1,0 +1,10 @@
+RBCSP.exe instance <status|start|stop> [options]
+
+Commands:
+  instance status  Report whether the instance of this package is running,
+                   without starting one.
+  instance start   Make sure an instance is running, starting a headless one if
+                   none is.
+  instance stop    Ask the instance to exit in order, and wait until it has.
+
+RBCSP.exe help instance <command> prints the options of one command.

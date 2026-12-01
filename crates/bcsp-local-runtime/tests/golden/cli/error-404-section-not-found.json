@@ -1,0 +1,22 @@
+{
+  "cliContract": 1,
+  "ok": false,
+  "command": "sections show",
+  "error": {
+    "code": "SECTION_NOT_FOUND",
+    "source": "SERVER",
+    "codeSet": "SHARED",
+    "httpStatus": 404,
+    "retryable": false,
+    "message": "the instance answered HTTP 404 SECTION_NOT_FOUND",
+    "hint": "No section has that index in that term and campus; find it with RBCSP.exe sections search and repeat the command with a key from its results.",
+    "traceId": "00000000-0000-4000-8000-0000000000e1",
+    "details": []
+  },
+  "meta": {
+    "release": "<release>",
+    "evaluatedAt": "2026-11-20T15:00:00Z",
+    "view": "summary",
+    "warnings": []
+  }
+}

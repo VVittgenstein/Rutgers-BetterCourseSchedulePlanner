@@ -1,18 +1,24 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 use bcsp_application::{
-    ApplicationClock, CoordinatorStatusSink, ExtensionRequest, FixedRefreshPolicyProvider,
-    OpenRuntimeSnapshot, OpenRuntimeSnapshotRegistry, PRODUCT_CATALOG_DISCOVERY_PATH,
-    PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH, PRODUCT_DYNAMIC_FILTER_VALIDATION_PATH,
-    PRODUCT_FILTER_OPTIONS_PATH, PRODUCT_FILTER_SCHEMA_PATH, PRODUCT_OPEN_BATCH_STATUS_PATH,
-    PRODUCT_OPEN_SECTION_STATUS_PATH, PRODUCT_OPEN_STATUS_PATH, PRODUCT_SECTION_DETAIL_PATH,
-    PRODUCT_SECTION_SEARCH_PATH, PRODUCT_SERVICE_STATUS_PATH, PreparedServingError,
-    PreparedServingRebuildRuntime, REFRESH_MAX_CONCURRENCY, RefreshPolicy, RefreshPolicyProvider,
-    RefreshPolicyReadError, RequestMethod, RouteExtension, SHARED_PRODUCT_ROUTE_INVENTORY,
-    ServiceStatusRegistry, SharedProductRoutes, SharedRuntimeContext, TargetRefreshDemand,
-    TargetWorkActivity, TargetWorkflowKind, WorkflowOperationActivity, WorkflowOperationId,
+    ApplicationClock, CoordinatorStatusSink, ExtensionRequest, ExtensionResponse,
+    FixedRefreshPolicyProvider, OpenRuntimeSnapshot, OpenRuntimeSnapshotRegistry,
+    PRODUCT_CATALOG_DISCOVERY_PATH, PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH,
+    PRODUCT_DYNAMIC_FILTER_VALIDATION_PATH, PRODUCT_FILTER_OPTIONS_PATH,
+    PRODUCT_FILTER_SCHEMA_PATH, PRODUCT_OPEN_BATCH_STATUS_PATH, PRODUCT_OPEN_SECTION_STATUS_PATH,
+    PRODUCT_OPEN_STATUS_PATH, PRODUCT_SECTION_DETAIL_PATH, PRODUCT_SECTION_SEARCH_PATH,
+    PRODUCT_SERVICE_STATUS_PATH, PreparedServingError, PreparedServingRebuildRuntime,
+    ProductStorageAccess, ProductStorageLockError, REFRESH_MAX_CONCURRENCY, RefreshPolicy,
+    RefreshPolicyProvider, RefreshPolicyReadError, RequestMethod, RouteExtension,
+    SHARED_PRODUCT_ROUTE_INVENTORY, ServiceStatusRegistry, SharedProductRoutes,
+    SharedRuntimeContext, TargetRefreshDemand, TargetWorkActivity, TargetWorkflowKind,
+    WorkflowOperationActivity, WorkflowOperationId,
 };
 use bcsp_catalog::{normalize_target, to_catalog_refresh_command, to_discovery_refresh_command};
 use bcsp_contracts::{
@@ -22,29 +28,35 @@ use bcsp_contracts::{
     CourseSortV1, DynamicFilterValidationRequestV3, DynamicFilterValidationResponseV3,
     FilterFieldId, FilterOptionsFieldV2, FilterOptionsRequestV2, FilterOptionsResponseV2,
     FilterRequestV1, FilterSchemaV1, FilterSearchTextV1, FilterTokenV1, FilterValuesInputV1,
-    HttpRequestEnvelope, HttpSuccessEnvelope, LiveOpenStateV1, OpenBatchKey,
-    OpenBatchStatusRequestV1, OpenBatchStatusV1, OpenRefreshStatusV1, OpenSchedulerLane,
-    OpenSectionStatusRequestV1, OpenSectionStatusV1, OpenState, OpenStatusRequestV1, PageRequestV1,
-    QUERY_CONTRACT_VERSION, SectionDetailRequestV1, SectionDetailResponseV1, SectionKey,
-    SectionQueryRequestV1, SectionQueryResponseV1, SectionSortV1, ServiceLevelV1,
-    ServiceOperationStageV2, ServiceRuntimeV1, ServiceSnapshotAvailabilityV2, ServiceStatusV1,
-    ServiceStatusV2, ServiceTargetErrorV2, ServiceTermPublicationV2, ServiceWorkStateV2,
-    TermCampusKey, TermId, TraceId,
+    HttpRequestEnvelope, HttpSuccessEnvelope, LiveOpenStateV1, MAX_OPEN_BATCH_STATUS_SECTIONS,
+    OpenBatchKey, OpenBatchStatusRequestV1, OpenBatchStatusV1, OpenRefreshStatusV1,
+    OpenSchedulerLane, OpenSectionStatusRequestV1, OpenSectionStatusV1, OpenState,
+    OpenStatusRequestV1, PageRequestV1, QUERY_CONTRACT_VERSION, SectionDetailRequestV1,
+    SectionDetailResponseV1, SectionKey, SectionQueryRequestV1, SectionQueryResponseV1,
+    SectionSortV1, ServiceIssueComponentV1, ServiceLevelV1, ServiceOperationStageV2,
+    ServiceRuntimeV1, ServiceSnapshotAvailabilityV2, ServiceStatusV1, ServiceStatusV2,
+    ServiceTargetErrorV2, ServiceTermPublicationV2, ServiceWorkStateV2, TermCampusKey, TermId,
+    TraceId,
 };
 use bcsp_open::{GeneralOpenInterval, OpenCounterAudience};
 use bcsp_operational_storage::{
     BeginOpenPullAttemptCommand, EmptySnapshotDecision, FinishOpenPullFailureCommand,
     FinishOpenPullSuccessCommand, OpenCacheStatus, OpenHttpAuditMetadata, OpenRequestLane,
-    OperationalStorage, PublishOutcome,
+    OperationalStorage, PublishOutcome, StorageError,
 };
 use bcsp_rutgers_client::{
     DiscoverySnapshot, DiscoverySourceInput, SourceProvenance, decode_catalog_payload,
     decode_discovery_payload,
 };
+use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
 use time::OffsetDateTime;
+use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 const STARTED: &str = "2026-07-17T12:00:00Z";
 const COMPLETED: &str = "2026-07-17T12:00:01Z";
@@ -619,6 +631,480 @@ fn search_filters() -> FilterRequestV1 {
     )
 }
 
+// Helpers for the scoped service status (R1) and the Open status (R2),
+// batch-status (R3) and section-status (R4) routes.
+
+/// A canonical lowercase SHA-256 value that matches no stored Catalog rows.
+const FORGED_SEMANTIC_HASH: &str =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn target_key(term: &str, campus: &str) -> TermCampusKey {
+    TermCampusKey::try_new(term, campus).expect("synthetic target")
+}
+
+fn section_10001(target: &TermCampusKey) -> SectionKey {
+    SectionKey::try_new(target.term().as_str(), target.campus().as_str(), "10001")
+        .expect("synthetic section")
+}
+
+/// The database file that `fixture()` opened. The existence check keeps a
+/// renamed file from letting a test open a new, empty database instead.
+fn fixture_database(fixture: &Fixture) -> PathBuf {
+    let database = fixture._directory.path().join("product-routes.sqlite");
+    assert!(
+        database.is_file(),
+        "fixture() database not found at {}",
+        database.display()
+    );
+    database
+}
+
+/// Rewrites stored rows through a second SQLite connection, as the storage
+/// tests do; the routes read the change in their next transaction.
+fn tamper(database: &Path, sql: &str) {
+    let connection = Connection::open(database).expect("tamper connection");
+    let changed = connection.execute(sql, []).expect("tamper statement");
+    assert!(changed > 0, "the tamper statement changed no row: {sql}");
+}
+
+fn poison_storage(storage: &Arc<Mutex<OperationalStorage>>) {
+    let storage = Arc::clone(storage);
+    let poisoned = std::thread::spawn(move || {
+        let _guard = storage.lock().expect("storage");
+        panic!("simulate a failed storage owner");
+    });
+    assert!(poisoned.join().is_err());
+}
+
+/// Publishes a Catalog and a successful Open pull for `target`, making its
+/// Section 10001 ready and OPEN whether or not discovery lists the target.
+fn publish_ready_target(
+    storage: &Arc<Mutex<OperationalStorage>>,
+    target: &TermCampusKey,
+    suffix: u8,
+) {
+    let mut storage = storage.lock().expect("storage lock");
+    let version = publish_catalog_subject(
+        &mut storage,
+        target,
+        "198",
+        "Computer Science",
+        suffix,
+        STARTED,
+        COMPLETED,
+    );
+    publish_open_with_suffix(
+        &mut storage,
+        target,
+        &section_10001(target),
+        version,
+        suffix + 1,
+        suffix + 2,
+    );
+}
+
+/// Publishes a selector whose terms carry their own `published` flag and
+/// whose targets may sit in any term with their own `enabled` flag.
+fn publish_discovery_targets(
+    storage: &mut OperationalStorage,
+    terms: &[(&str, bool)],
+    targets: &[(&str, &str, bool)],
+    suffix: u8,
+) {
+    let campuses = targets
+        .iter()
+        .map(|(_, campus, _)| *campus)
+        .collect::<BTreeSet<_>>();
+    let body = serde_json::to_vec(&serde_json::json!({
+      "sourceVersion": "synthetic-v1",
+      "terms": terms.iter().map(|(term, published)| serde_json::json!({
+        "termId": term,
+        "year": term[1..].parse::<u16>().expect("synthetic term year"),
+        "termCode": &term[..1],
+        "display": format!("Synthetic {term}"),
+        "published": published
+      })).collect::<Vec<_>>(),
+      "campuses": campuses.iter().map(|campus| serde_json::json!({
+        "campusCode": campus,
+        "display": format!("Synthetic {campus}"),
+        "enabled": true
+      })).collect::<Vec<_>>(),
+      "targets": targets.iter().map(|(term, campus, enabled)| serde_json::json!({
+        "termId": term,
+        "campusCode": campus,
+        "enabled": enabled
+      })).collect::<Vec<_>>(),
+      "subjects": []
+    }))
+    .expect("synthetic discovery JSON");
+    let snapshot = DiscoverySnapshot::try_from_bundle(vec![DiscoverySourceInput::selector(
+        decode_discovery_payload(&body).expect("synthetic discovery JSON"),
+        SourceProvenance::from_body("SYNTHETIC_DISCOVERY", STARTED, &body),
+    )])
+    .expect("synthetic discovery");
+    storage
+        .apply_discovery_refresh(
+            to_discovery_refresh_command(&snapshot, trace(suffix), STARTED, COMPLETED)
+                .expect("discovery command"),
+        )
+        .expect("publish discovery");
+}
+
+fn window_now() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(WINDOW_NOW_UNIX).expect("2026-07-17 timestamp")
+}
+
+/// A day the bundled term calendar does not cover. The Unix epoch precedes
+/// its first academic year, so adding later academic years keeps it uncovered.
+fn uncovered_calendar_now() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
+}
+
+fn fixed_public_policy() -> FixedRefreshPolicyProvider {
+    FixedRefreshPolicyProvider::new(
+        RefreshPolicy::try_new(Duration::from_secs(600), GeneralOpenInterval::public())
+            .expect("fixed public refresh policy"),
+    )
+}
+
+/// Routes at `now` over any storage access and refresh-policy provider, with
+/// their own Open runtime and service status registries.
+fn routes_at<P, S>(
+    storage: S,
+    now: OffsetDateTime,
+    policy: P,
+    runtime: ServiceRuntimeV1,
+) -> SharedProductRoutes<FixedClock, P, S>
+where
+    P: RefreshPolicyProvider + 'static,
+    S: ProductStorageAccess,
+{
+    SharedProductRoutes::with_storage_access(
+        storage,
+        SharedRuntimeContext::new(OpenCounterAudience::Public, FixedClock(now), policy),
+        Arc::new(OpenRuntimeSnapshotRegistry::default()),
+    )
+    .with_service_status(Arc::new(ServiceStatusRegistry::new(runtime)))
+}
+
+/// Public or Local routes over an existing fixture database with their own
+/// demand registry, so the demand of one request is observed on its own.
+fn routes_with_demand(
+    storage: &Arc<Mutex<OperationalStorage>>,
+    runtime: ServiceRuntimeV1,
+) -> (Routes, TargetRefreshDemand) {
+    routes_with_demand_at(storage, window_now(), runtime)
+}
+
+fn routes_with_demand_at(
+    storage: &Arc<Mutex<OperationalStorage>>,
+    now: OffsetDateTime,
+    runtime: ServiceRuntimeV1,
+) -> (Routes, TargetRefreshDemand) {
+    let demand = TargetRefreshDemand::default();
+    let routes = routes_at(Arc::clone(storage), now, fixed_public_policy(), runtime)
+        .with_target_refresh_demand(demand.clone());
+    (routes, demand)
+}
+
+/// The targets the selector projection of the published discovery lists.
+fn selectable_targets(storage: &Arc<Mutex<OperationalStorage>>) -> Vec<TermCampusKey> {
+    let published = storage
+        .lock()
+        .expect("storage lock")
+        .published_discovery_snapshot()
+        .expect("discovery read");
+    bcsp_catalog::to_catalog_discovery_response_v1(&published, &[], window_now())
+        .expect("selector projection")
+        .targets
+        .into_iter()
+        .map(|target| target.key)
+        .collect()
+}
+
+fn complete_snapshot_ready(
+    storage: &Arc<Mutex<OperationalStorage>>,
+    target: &TermCampusKey,
+) -> bool {
+    storage
+        .lock()
+        .expect("storage lock")
+        .complete_target_snapshot_state(target)
+        .expect("complete snapshot state")
+        .ready
+}
+
+fn demand_targets(demand: &TargetRefreshDemand) -> Vec<TermCampusKey> {
+    demand.snapshot().expect("demand snapshot")
+}
+
+fn scope_query(target: &TermCampusKey) -> String {
+    format!(
+        "activeTerm={}&activeCampus={}",
+        target.term().as_str(),
+        target.campus().as_str()
+    )
+}
+
+/// Sends the service status request with a raw query string and leaves the
+/// status code to the caller.
+fn scoped_status(routes: &impl RouteExtension, query: &str) -> ExtensionResponse {
+    routes.handle(ExtensionRequest::new(
+        RequestMethod::Get,
+        PRODUCT_SERVICE_STATUS_PATH,
+        Some(query.to_owned()),
+        Vec::new(),
+    ))
+}
+
+/// Posts one enveloped request and leaves the status code to the caller.
+fn open_request<Request>(
+    routes: &impl RouteExtension,
+    path: &'static str,
+    request: Request,
+) -> ExtensionResponse
+where
+    Request: Serialize,
+{
+    let body = serde_json::to_vec(&HttpRequestEnvelope::new(request)).expect("request envelope");
+    routes.handle(ExtensionRequest::new(RequestMethod::Post, path, None, body))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScopedRoute {
+    R1,
+    R2,
+    R3,
+    R4,
+}
+
+const SCOPED_ROUTES: [ScopedRoute; 4] = [
+    ScopedRoute::R1,
+    ScopedRoute::R2,
+    ScopedRoute::R3,
+    ScopedRoute::R4,
+];
+
+const OPEN_ROUTES: [ScopedRoute; 3] = [ScopedRoute::R2, ScopedRoute::R3, ScopedRoute::R4];
+
+/// Sends one of R1 to R4 for `target`; R3 and R4 name its Section 10001.
+fn scoped_route(
+    routes: &impl RouteExtension,
+    route: ScopedRoute,
+    target: &TermCampusKey,
+) -> ExtensionResponse {
+    let batch = OpenBatchKey::from(target.clone());
+    let section = section_10001(target);
+    match route {
+        ScopedRoute::R1 => scoped_status(routes, &scope_query(target)),
+        ScopedRoute::R2 => open_request(
+            routes,
+            PRODUCT_OPEN_STATUS_PATH,
+            OpenStatusRequestV1::new(batch),
+        ),
+        ScopedRoute::R3 => open_request(
+            routes,
+            PRODUCT_OPEN_BATCH_STATUS_PATH,
+            OpenBatchStatusRequestV1::new(batch, vec![section]),
+        ),
+        ScopedRoute::R4 => open_request(
+            routes,
+            PRODUCT_OPEN_SECTION_STATUS_PATH,
+            OpenSectionStatusRequestV1::new(section),
+        ),
+    }
+}
+
+/// Asserts the status, error code and details of an error envelope. The
+/// trace ID is generated per response and is not compared.
+fn assert_api_error(
+    response: &ExtensionResponse,
+    status: u16,
+    code: ApiErrorCode,
+    details: &[ApiErrorDetail],
+    case: &str,
+) {
+    assert_eq!(
+        response.status(),
+        status,
+        "{case}: {}",
+        String::from_utf8_lossy(response.body())
+    );
+    let error: ApiErrorEnvelope = serde_json::from_slice(response.body())
+        .unwrap_or_else(|error| panic!("{case}: error envelope: {error}"));
+    assert_eq!(error.error().code(), code, "{case}");
+    assert_eq!(error.error().details(), details, "{case}");
+}
+
+fn success_data<Response>(response: &ExtensionResponse, case: &str) -> Response
+where
+    Response: DeserializeOwned,
+{
+    assert_eq!(
+        response.status(),
+        200,
+        "{case}: {}",
+        String::from_utf8_lossy(response.body())
+    );
+    serde_json::from_slice::<HttpSuccessEnvelope<Response>>(response.body())
+        .unwrap_or_else(|error| panic!("{case}: success envelope: {error}"))
+        .into_data()
+}
+
+/// Asserts a 200 answer from one of R1 to R4 for a ready target whose
+/// Section 10001 was published OPEN.
+fn assert_scoped_success(
+    response: &ExtensionResponse,
+    route: ScopedRoute,
+    target: &TermCampusKey,
+    case: &str,
+) {
+    let section = section_10001(target);
+    match route {
+        ScopedRoute::R1 => {
+            let status: ServiceStatusV2 = success_data(response, case);
+            assert_eq!(status.contract_version, 2, "{case}");
+        }
+        ScopedRoute::R2 => {
+            let status: OpenRefreshStatusV1 = success_data(response, case);
+            assert_eq!(status.batch.target(), *target, "{case}");
+        }
+        ScopedRoute::R3 => {
+            let status: OpenBatchStatusV1 = success_data(response, case);
+            assert_eq!(
+                status
+                    .sections
+                    .iter()
+                    .map(|section| section.section_key.clone())
+                    .collect::<Vec<_>>(),
+                vec![section],
+                "{case}"
+            );
+        }
+        ScopedRoute::R4 => {
+            let status: OpenSectionStatusV1 = success_data(response, case);
+            assert_eq!(status.section_key, section, "{case}");
+            assert_eq!(status.state, OpenState::Open, "{case}");
+        }
+    }
+}
+
+/// Counts every operational-storage lock that the routes take.
+struct CountingStorageAccess {
+    storage: Arc<Mutex<OperationalStorage>>,
+    lock_calls: Arc<AtomicUsize>,
+}
+
+impl ProductStorageAccess for CountingStorageAccess {
+    type Guard<'a> = MutexGuard<'a, OperationalStorage>;
+
+    fn lock_operational(&self) -> Result<Self::Guard<'_>, ProductStorageLockError> {
+        self.lock_calls.fetch_add(1, Ordering::SeqCst);
+        self.storage.lock().map_err(|_| ProductStorageLockError)
+    }
+}
+
+thread_local! {
+    /// Phase counts of the request that `performance_phases` runs on this
+    /// thread; `None` on every other test thread.
+    static RECORDED_PHASES: RefCell<Option<BTreeMap<String, usize>>> =
+        const { RefCell::new(None) };
+}
+
+/// Keeps the global maximum level off until `PhaseRecorder` is the process
+/// default, so that no callsite is registered against the no-op default.
+static PHASE_RECORDER_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide recorder of `bcsp_performance` events. Tracing caches one
+/// interest per callsite for all threads; under a thread-local subscriber, a
+/// callsite first reached on another test thread would cache "never".
+///
+/// `performance_phases` installs it as the global default of this test
+/// binary. No other test here may install a global subscriber: whichever
+/// installation runs second fails, depending on the test order.
+struct PhaseRecorder;
+
+impl<S> Layer<S> for PhaseRecorder
+where
+    S: tracing::Subscriber,
+{
+    fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> Interest {
+        if metadata.target() == "bcsp_performance" {
+            Interest::always()
+        } else {
+            Interest::never()
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        if PHASE_RECORDER_ARMED.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(LevelFilter::OFF)
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+        if event.metadata().target() != "bcsp_performance" {
+            return;
+        }
+        RECORDED_PHASES.with(|recorded| {
+            let mut recorded = recorded.borrow_mut();
+            let Some(counts) = recorded.as_mut() else {
+                return;
+            };
+            let mut phase = PhaseField(None);
+            event.record(&mut phase);
+            if let Some(phase) = phase.0 {
+                *counts.entry(phase).or_default() += 1;
+            }
+        });
+    }
+}
+
+struct PhaseField(Option<String>);
+
+impl Visit for PhaseField {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "phase" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+}
+
+/// Runs `request` on this thread and returns the `bcsp_performance` events
+/// it emitted, counted by phase.
+fn performance_phases(request: impl FnOnce()) -> BTreeMap<String, usize> {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(PhaseRecorder))
+            .expect("no other global subscriber in this test binary");
+        PHASE_RECORDER_ARMED.store(true, Ordering::SeqCst);
+        // Recompute the maximum level and the cached callsite interest now
+        // that the armed recorder is the global default.
+        tracing::callsite::rebuild_interest_cache();
+    });
+    RECORDED_PHASES.with(|recorded| *recorded.borrow_mut() = Some(BTreeMap::new()));
+    request();
+    RECORDED_PHASES
+        .with(|recorded| recorded.borrow_mut().take())
+        .expect("phase counts of this thread")
+}
+
+/// The four phases `SharedRuntimeContext::catalog_discovery` records.
+const CATALOG_DISCOVERY_PHASES: [&str; 4] = [
+    "sqlite_discovery_snapshot_load",
+    "discovery_selector_projection",
+    "sqlite_discovery_catalog_load",
+    "discovery_full_projection",
+];
+
+fn catalog_discovery_phase_counts(phases: &BTreeMap<String, usize>) -> [usize; 4] {
+    CATALOG_DISCOVERY_PHASES.map(|phase| phases.get(phase).copied().unwrap_or(0))
+}
+
 #[test]
 fn shared_inventory_serves_real_sqlite_catalog_query_detail_and_open_projections() {
     let fixture = fixture();
@@ -914,6 +1400,82 @@ fn service_status_keeps_the_v1_error_payload_when_storage_is_unavailable() {
     assert!(status.targets.is_empty());
     assert_eq!(status.issues.len(), 1);
     assert_eq!(status.issues[0].code, "SERVICE_STATUS_STORAGE_UNAVAILABLE");
+}
+
+// ST-08
+#[test]
+fn scoped_and_open_status_routes_report_a_poisoned_storage_lock_before_validating_targets() {
+    // R1 keeps the V1 payload, the Open routes answer 500, and an invalid
+    // batch is still rejected before the lock.
+    let poisoned = fixture();
+    let demand = TargetRefreshDemand::default();
+    let storage = Arc::clone(&poisoned.storage);
+    let target = poisoned.target.clone();
+    let routes = poisoned.routes.with_target_refresh_demand(demand.clone());
+    poison_storage(&storage);
+
+    let status: ServiceStatusV1 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &target),
+        "R1 behind a poisoned storage lock",
+    );
+    assert_eq!(status.contract_version, 1);
+    assert_eq!(status.level, ServiceLevelV1::Error);
+    assert!(status.targets.is_empty());
+    assert_eq!(status.issues.len(), 1);
+    assert_eq!(status.issues[0].component, ServiceIssueComponentV1::Storage);
+    assert_eq!(status.issues[0].code, "SERVICE_STATUS_STORAGE_UNAVAILABLE");
+    for route in OPEN_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &target),
+            500,
+            ApiErrorCode::InternalError,
+            &[],
+            &format!("{route:?} behind a poisoned storage lock"),
+        );
+    }
+    assert_api_error(
+        &open_request(
+            &routes,
+            PRODUCT_OPEN_BATCH_STATUS_PATH,
+            OpenBatchStatusRequestV1::new(OpenBatchKey::from(target.clone()), Vec::new()),
+        ),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "R3 without Sections behind a poisoned storage lock",
+    );
+    assert!(demand_targets(&demand).is_empty());
+}
+
+// ST-08
+#[test]
+fn open_status_routes_report_an_unreadable_refresh_policy_that_scoped_status_does_not_read() {
+    // The Open routes read the policy before the lock; R1 never reads it.
+    let fixture = fixture();
+    let demand = TargetRefreshDemand::default();
+    let routes = routes_at(
+        Arc::clone(&fixture.storage),
+        window_now(),
+        || -> Result<RefreshPolicy, RefreshPolicyReadError> { Err(RefreshPolicyReadError) },
+        ServiceRuntimeV1::Public,
+    )
+    .with_target_refresh_demand(demand.clone());
+    for route in OPEN_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{route:?} with an unreadable refresh policy"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+    let status: ServiceStatusV2 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &fixture.target),
+        "R1 with an unreadable refresh policy",
+    );
+    assert_eq!(status.contract_version, 2);
+    assert_eq!(demand_targets(&demand), vec![fixture.target.clone()]);
 }
 
 #[test]
@@ -1715,6 +2277,69 @@ fn scoped_service_status_rejects_non_product_and_online_alias_campuses() {
     }
 }
 
+// ST-01
+#[test]
+fn scoped_service_status_rejects_malformed_scope_queries_before_taking_the_storage_lock() {
+    let fixture = fixture();
+    let demand = TargetRefreshDemand::default();
+    let storage = Arc::clone(&fixture.storage);
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for query in [
+        "activeTerm=72026",
+        "activeCampus=NB",
+        "activeTerm=72026&activeTerm=72026&activeCampus=NB",
+        "activeTerm=72026&activeCampus=NB&x=1",
+        "activeTerm=72026&activeCampus",
+        "activeTerm=&activeCampus=NB",
+        "activeTerm=72026&activeCampus=",
+        "activeTerm=72026&activeCampus=N%42",
+        "activeTerm=72026&activeCampus=N+B",
+        "activeTerm=72026&activeCampus=nb",
+    ] {
+        assert_api_error(
+            &scoped_status(&routes, query),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            query,
+        );
+        assert!(
+            demand_targets(&demand).is_empty(),
+            "{query} registered demand"
+        );
+    }
+
+    // Empty pairs are skipped: these queries are the unscoped request.
+    for query in ["", "&&"] {
+        let case = format!("query {query:?}");
+        let status: ServiceStatusV2 = success_data(&scoped_status(&routes, query), &case);
+        assert_eq!(status.contract_version, 2, "{case}");
+        assert!(
+            demand_targets(&demand).is_empty(),
+            "{case} registered demand"
+        );
+    }
+    let status: ServiceStatusV2 = success_data(
+        &scoped_status(&routes, "activeTerm=72026&activeCampus=NB&"),
+        "scope with a trailing separator",
+    );
+    assert_eq!(status.contract_version, 2);
+    assert_eq!(demand_targets(&demand), vec![target_key("72026", "NB")]);
+
+    // Parsing precedes the lock: a malformed scope stays 400 when the lock is
+    // poisoned instead of reaching the V1 storage fallback.
+    poison_storage(&storage);
+    assert_api_error(
+        &scoped_status(&routes, "activeTerm=72026"),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "malformed scope behind a poisoned storage lock",
+    );
+    assert_eq!(demand_targets(&demand), vec![target_key("72026", "NB")]);
+}
+
 #[test]
 fn ready_target_in_retry_wait_remains_queryable_from_its_last_complete_snapshot() {
     let fixture = fixture();
@@ -1840,5 +2465,1367 @@ fn open_runtime_registry_is_target_scoped_and_missing_targets_are_neutral() {
     assert_eq!(
         registry.snapshot(&first).unwrap(),
         OpenRuntimeSnapshot::default()
+    );
+}
+
+// ST-02
+#[test]
+fn scoped_service_status_serves_the_unscoped_payload_and_only_adds_demand() {
+    let fixture = fixture();
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    let unscoped = routes.handle(ExtensionRequest::new(
+        RequestMethod::Get,
+        PRODUCT_SERVICE_STATUS_PATH,
+        None,
+        Vec::new(),
+    ));
+    assert_eq!(
+        unscoped.status(),
+        200,
+        "{}",
+        String::from_utf8_lossy(unscoped.body())
+    );
+    assert!(demand_targets(&demand).is_empty());
+    let scoped = scoped_status(&routes, "activeTerm=72026&activeCampus=NB");
+    assert_eq!(
+        scoped.status(),
+        200,
+        "{}",
+        String::from_utf8_lossy(scoped.body())
+    );
+    assert_eq!(demand_targets(&demand), vec![fixture.target.clone()]);
+
+    let unscoped: serde_json::Value =
+        serde_json::from_slice(unscoped.body()).expect("unscoped status body");
+    let scoped: serde_json::Value =
+        serde_json::from_slice(scoped.body()).expect("scoped status body");
+    assert_eq!(unscoped["data"]["contractVersion"], 2);
+    assert_eq!(scoped, unscoped);
+}
+
+// ST-03
+#[test]
+fn scoped_service_status_registers_demand_only_after_every_requested_campus_passes() {
+    let fixture = fixture();
+    publish_discovery_campuses_with_suffix(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("NB", "New Brunswick"), ("NK", "Newark")],
+        9,
+    );
+    let new_brunswick = target_key("72026", "NB");
+    let newark = target_key("72026", "NK");
+
+    for (query, registered) in [
+        (
+            "activeTerm=72026&activeCampus=NB",
+            Some(vec![new_brunswick.clone()]),
+        ),
+        // Discovered without a Catalog: valid, registered, not usable.
+        (
+            "activeTerm=72026&activeCampus=NK",
+            Some(vec![newark.clone()]),
+        ),
+        // Inside the public window but neither discovered nor ready.
+        ("activeTerm=92026&activeCampus=NB", None),
+        // Outside the public window.
+        ("activeTerm=12026&activeCampus=NB", None),
+        // One undiscovered, unready Campus rejects the whole scope.
+        ("activeTerm=72026&activeCampus=NB&activeCampus=CM", None),
+        (
+            "activeTerm=72026&activeCampus=NB&activeCampus=NB",
+            Some(vec![new_brunswick.clone()]),
+        ),
+    ] {
+        let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+        let response = scoped_status(&routes, query);
+        match registered {
+            Some(registered) => {
+                let status: ServiceStatusV2 = success_data(&response, query);
+                assert_eq!(demand_targets(&demand), registered, "{query}");
+                for target in &registered {
+                    let state = status
+                        .targets
+                        .iter()
+                        .find(|state| &state.target == target)
+                        .unwrap_or_else(|| panic!("{query}: {target:?} status"));
+                    assert_eq!(state.usable, *target == new_brunswick, "{query}");
+                }
+            }
+            None => {
+                assert_api_error(&response, 400, ApiErrorCode::InvalidFilter, &[], query);
+                assert!(demand_targets(&demand).is_empty(), "{query}");
+            }
+        }
+    }
+}
+
+// ST-03
+#[test]
+fn scoped_routes_reject_a_selectable_target_outside_the_public_window_even_when_ready() {
+    let fixture = fixture();
+    let spring = target_key("12026", "NB");
+    publish_discovery_targets(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("12026", true), ("72026", true), ("92026", true)],
+        &[("12026", "NB", true), ("72026", "NB", true)],
+        9,
+    );
+    assert!(
+        selectable_targets(&fixture.storage).contains(&spring),
+        "12026/NB must be selectable, so only the window check can reject it"
+    );
+    let assert_rejected = |state: &str| {
+        for route in SCOPED_ROUTES {
+            let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+            let case = format!("{state}: {route:?} for 12026/NB");
+            assert_api_error(
+                &scoped_route(&routes, route, &spring),
+                400,
+                ApiErrorCode::InvalidFilter,
+                &[],
+                &case,
+            );
+            assert!(demand_targets(&demand).is_empty(), "{case}");
+        }
+    };
+
+    assert_rejected("selectable 12026/NB without a Catalog");
+    publish_ready_target(&fixture.storage, &spring, 23);
+    assert!(complete_snapshot_ready(&fixture.storage, &spring));
+    assert_rejected("selectable and ready 12026/NB");
+}
+
+// ST-04
+#[test]
+fn ready_undiscovered_target_passes_validation_without_loading_its_published_catalog() {
+    let fixture = fixture();
+    let database = fixture_database(&fixture);
+    let fall_new_brunswick = target_key("92026", "NB");
+    let fall_newark = target_key("92026", "NK");
+    // Ready, but the fixture discovery lists no 92026 target.
+    publish_ready_target(&fixture.storage, &fall_new_brunswick, 20);
+
+    let assert_ready_target_is_served = |state: &str| {
+        for route in SCOPED_ROUTES {
+            let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+            let case = format!("{state}: {route:?} for 92026/NB");
+            assert_scoped_success(
+                &scoped_route(&routes, route, &fall_new_brunswick),
+                route,
+                &fall_new_brunswick,
+                &case,
+            );
+            assert_eq!(
+                demand_targets(&demand),
+                vec![fall_new_brunswick.clone()],
+                "{case}"
+            );
+        }
+    };
+    assert_ready_target_is_served("undiscovered ready target");
+    for route in [ScopedRoute::R1, ScopedRoute::R2] {
+        let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+        let case = format!("{route:?} for undiscovered unready 92026/NK");
+        assert_api_error(
+            &scoped_route(&routes, route, &fall_newark),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            &case,
+        );
+        assert!(demand_targets(&demand).is_empty(), "{case}");
+    }
+
+    // The forged hash fails the Catalog reader, yet the routes still answer:
+    // catalog_discovery loads the published Catalog snapshot only for
+    // selector targets, and the other reads of this target (version
+    // pointers, status rows, the serving Section list) do not recompute the
+    // semantic hash.
+    tamper(
+        &database,
+        &format!(
+            "UPDATE catalog_targets SET accepted_semantic_hash = '{FORGED_SEMANTIC_HASH}' \
+             WHERE target_id = '92026/NB'"
+        ),
+    );
+    assert!(matches!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .published_catalog_snapshot(&fall_new_brunswick),
+        Err(StorageError::InvalidStoredProjection {
+            field: "accepted_semantic_hash",
+            ..
+        })
+    ));
+    assert_ready_target_is_served("undiscovered ready target with a forged Catalog hash");
+}
+
+// ST-05
+#[test]
+fn discovered_but_unselectable_targets_are_rejected_like_undiscovered_targets() {
+    let fixture = fixture();
+    let disabled_target = target_key("72026", "NK");
+    let unpublished_term_target = target_key("92026", "NB");
+    {
+        let mut storage = fixture.storage.lock().expect("storage lock");
+        publish_discovery_targets(
+            &mut storage,
+            &[("72026", true), ("92026", false)],
+            &[
+                ("72026", "NB", true),
+                ("72026", "NK", false),
+                ("92026", "NB", true),
+            ],
+            9,
+        );
+        let discovered = storage.discovered_targets().expect("discovered targets");
+        assert!(discovered.contains(&disabled_target));
+        assert!(discovered.contains(&unpublished_term_target));
+    }
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for target in [&disabled_target, &unpublished_term_target] {
+        for route in [ScopedRoute::R1, ScopedRoute::R2] {
+            assert_api_error(
+                &scoped_route(&routes, route, target),
+                400,
+                ApiErrorCode::InvalidFilter,
+                &[],
+                &format!("{route:?} for unselectable {target:?}"),
+            );
+        }
+    }
+    assert!(demand_targets(&demand).is_empty());
+}
+
+// ST-06
+#[test]
+fn open_status_routes_reject_invalid_targets_sections_and_envelopes() {
+    let fixture = fixture();
+    let demand = TargetRefreshDemand::default();
+    let batch = OpenBatchKey::from(fixture.target.clone());
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    // Non-product Campuses and a term outside the public window.
+    for target in [
+        target_key("72026", "NWK"),
+        target_key("72026", "ONLINE_NB"),
+        target_key("12026", "NB"),
+    ] {
+        for route in OPEN_ROUTES {
+            assert_api_error(
+                &scoped_route(&routes, route, &target),
+                400,
+                ApiErrorCode::InvalidFilter,
+                &[],
+                &format!("{route:?} for {target:?}"),
+            );
+        }
+    }
+    assert!(demand_targets(&demand).is_empty());
+
+    let missing = SectionKey::try_new("72026", "NB", "99999").expect("missing Section");
+    assert_api_error(
+        &open_request(
+            &routes,
+            PRODUCT_OPEN_SECTION_STATUS_PATH,
+            OpenSectionStatusRequestV1::new(missing.clone()),
+        ),
+        404,
+        ApiErrorCode::SectionNotFound,
+        &[],
+        "R4 for a missing Section",
+    );
+    let only_missing: OpenBatchStatusV1 = success_data(
+        &open_request(
+            &routes,
+            PRODUCT_OPEN_BATCH_STATUS_PATH,
+            OpenBatchStatusRequestV1::new(batch.clone(), vec![missing]),
+        ),
+        "R3 naming only a missing Section",
+    );
+    assert!(only_missing.sections.is_empty());
+
+    // One Section more than the contract allows.
+    let oversized = (0..=MAX_OPEN_BATCH_STATUS_SECTIONS)
+        .map(|offset| {
+            SectionKey::try_new("72026", "NB", &format!("{:05}", 20_000 + offset))
+                .expect("synthetic Section")
+        })
+        .collect::<Vec<_>>();
+    for (case, section_keys) in [
+        ("R3 without Sections", Vec::new()),
+        (
+            "R3 with a duplicate Section",
+            vec![fixture.section.clone(), fixture.section.clone()],
+        ),
+        (
+            "R3 with another target's Section",
+            vec![
+                fixture.section.clone(),
+                SectionKey::try_new("72026", "NK", "10001").expect("Newark Section"),
+            ],
+        ),
+        ("R3 with one Section above the limit", oversized),
+    ] {
+        assert_api_error(
+            &open_request(
+                &routes,
+                PRODUCT_OPEN_BATCH_STATUS_PATH,
+                OpenBatchStatusRequestV1::new(batch.clone(), section_keys),
+            ),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            case,
+        );
+    }
+
+    let bare = routes.handle(ExtensionRequest::new(
+        RequestMethod::Post,
+        PRODUCT_OPEN_STATUS_PATH,
+        None,
+        serde_json::to_vec(&OpenStatusRequestV1::new(batch)).expect("bare request"),
+    ));
+    assert_api_error(
+        &bare,
+        400,
+        ApiErrorCode::MalformedRequest,
+        &[],
+        "R2 without the HTTP envelope",
+    );
+}
+
+// ST-06
+#[test]
+fn open_status_routes_reject_a_selectable_non_product_campus_target_even_when_ready() {
+    let fixture = fixture();
+    let online = target_key("72026", "ONLINE_NB");
+    publish_discovery_targets(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("72026", true), ("92026", true)],
+        &[("72026", "NB", true), ("72026", "ONLINE_NB", true)],
+        9,
+    );
+    assert!(
+        selectable_targets(&fixture.storage).contains(&online),
+        "72026/ONLINE_NB must be selectable, so only the product Campus check can reject it"
+    );
+    let assert_rejected = |state: &str| {
+        for route in OPEN_ROUTES {
+            let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+            let case = format!("{state}: {route:?} for 72026/ONLINE_NB");
+            assert_api_error(
+                &scoped_route(&routes, route, &online),
+                400,
+                ApiErrorCode::InvalidFilter,
+                &[],
+                &case,
+            );
+            assert!(demand_targets(&demand).is_empty(), "{case}");
+        }
+    };
+
+    assert_rejected("selectable 72026/ONLINE_NB without a Catalog");
+    publish_ready_target(&fixture.storage, &online, 26);
+    assert!(complete_snapshot_ready(&fixture.storage, &online));
+    assert_rejected("selectable and ready 72026/ONLINE_NB");
+}
+
+// ST-07
+#[test]
+fn open_status_routes_register_demand_before_reporting_a_discovered_unready_target() {
+    let fixture = fixture();
+    publish_discovery_campuses_with_suffix(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("NB", "New Brunswick"), ("NK", "Newark")],
+        9,
+    );
+    let newark = target_key("72026", "NK");
+    let not_ready = [ApiErrorDetail::TargetNotReady {
+        target: newark.clone(),
+    }];
+    let assert_not_ready = |state: &str| {
+        for route in OPEN_ROUTES {
+            let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+            let case = format!("{state}: {route:?}");
+            assert_api_error(
+                &scoped_route(&routes, route, &newark),
+                503,
+                ApiErrorCode::SearchDataNotReady,
+                &not_ready,
+                &case,
+            );
+            assert_eq!(demand_targets(&demand), vec![newark.clone()], "{case}");
+        }
+    };
+
+    assert_not_ready("Newark without a Catalog");
+    publish_catalog_subject(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &newark,
+        "198",
+        "Computer Science",
+        7,
+        STARTED,
+        COMPLETED,
+    );
+    assert_not_ready("Newark Catalog without Open");
+}
+
+/// A statement that makes the published discovery unreadable.
+const UNREADABLE_DISCOVERY_SQL: &str =
+    "UPDATE catalog_discovery_source_versions SET source_identity = 'ATTACK'";
+
+fn assert_unscoped_status_reports_the_uncovered_term_calendar(routes: &Routes) {
+    let unscoped: ServiceStatusV1 = get(routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert_eq!(unscoped.contract_version, 1);
+    assert_eq!(unscoped.issues.len(), 1);
+    assert_eq!(
+        unscoped.issues[0].component,
+        ServiceIssueComponentV1::Scheduler
+    );
+    assert_eq!(unscoped.issues[0].code, "TERM_CALENDAR_UNAVAILABLE");
+}
+
+// ST-09
+#[test]
+fn scoped_routes_reject_targets_when_the_term_calendar_does_not_cover_the_clock() {
+    let fixture = fixture();
+    let (routes, demand) = routes_with_demand_at(
+        &fixture.storage,
+        uncovered_calendar_now(),
+        ServiceRuntimeV1::Public,
+    );
+
+    assert_api_error(
+        &scoped_route(&routes, ScopedRoute::R1, &fixture.target),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "R1 outside the term calendar",
+    );
+    assert!(demand_targets(&demand).is_empty());
+    assert_unscoped_status_reports_the_uncovered_term_calendar(&routes);
+    assert_api_error(
+        &scoped_route(&routes, ScopedRoute::R2, &fixture.target),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "R2 outside the term calendar",
+    );
+    assert!(demand_targets(&demand).is_empty());
+}
+
+// ST-09
+#[test]
+fn uncovered_term_calendar_rejects_scoped_routes_before_unreadable_discovery_is_read() {
+    let fixture = fixture();
+    tamper(&fixture_database(&fixture), UNREADABLE_DISCOVERY_SQL);
+    // Control: on a covered day the unreadable discovery answers 503.
+    let (covered, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&covered, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{route:?} with unreadable discovery on a covered day"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+
+    // The window is computed first, so the uncovered day answers 400.
+    let (routes, demand) = routes_with_demand_at(
+        &fixture.storage,
+        uncovered_calendar_now(),
+        ServiceRuntimeV1::Public,
+    );
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            &format!("{route:?} with unreadable discovery outside the term calendar"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+    assert_unscoped_status_reports_the_uncovered_term_calendar(&routes);
+}
+
+// ST-09 (with the phase counts of ST-21)
+#[test]
+fn uncovered_term_calendar_rejects_scoped_routes_without_loading_discovery() {
+    let fixture = fixture();
+    let (routes, demand) = routes_with_demand_at(
+        &fixture.storage,
+        uncovered_calendar_now(),
+        ServiceRuntimeV1::Public,
+    );
+    for route in SCOPED_ROUTES {
+        let phases = performance_phases(|| {
+            assert_api_error(
+                &scoped_route(&routes, route, &fixture.target),
+                400,
+                ApiErrorCode::InvalidFilter,
+                &[],
+                &format!("{route:?} outside the term calendar"),
+            );
+        });
+        // The storage lock wait is recorded, so the zeros are observations.
+        assert!(!phases.is_empty(), "{route:?} recorded no phase");
+        assert_eq!(
+            catalog_discovery_phase_counts(&phases),
+            [0, 0, 0, 0],
+            "{route:?}: {phases:?}"
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+}
+
+/// ST-10: discovery that `sql` makes unreadable or unprojectable fails R1 to
+/// R4, and R2 outside the window, with 503; the unscoped status falls back to
+/// V1 with `component` and `code`.
+fn assert_discovery_failure_answers_503(
+    sql: &str,
+    component: ServiceIssueComponentV1,
+    code: &str,
+    case: &str,
+) {
+    let fixture = fixture();
+    tamper(&fixture_database(&fixture), sql);
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{case}: {route:?}"),
+        );
+    }
+    // The failure precedes the per-target window check.
+    assert_api_error(
+        &scoped_route(&routes, ScopedRoute::R2, &target_key("12026", "NB")),
+        503,
+        ApiErrorCode::UpstreamUnavailable,
+        &[],
+        &format!("{case}: R2 outside the public window"),
+    );
+    assert!(demand_targets(&demand).is_empty(), "{case}");
+    let unscoped: ServiceStatusV1 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert_eq!(unscoped.contract_version, 1, "{case}");
+    assert_eq!(unscoped.issues.len(), 1, "{case}");
+    assert_eq!(unscoped.issues[0].component, component, "{case}");
+    assert_eq!(unscoped.issues[0].code, code, "{case}");
+}
+
+// ST-10
+#[test]
+fn scoped_routes_answer_503_when_discovery_cannot_be_read() {
+    assert_discovery_failure_answers_503(
+        UNREADABLE_DISCOVERY_SQL,
+        ServiceIssueComponentV1::Storage,
+        "SERVICE_STATUS_STORAGE_UNAVAILABLE",
+        "discovery storage read",
+    );
+}
+
+// ST-10
+#[test]
+fn scoped_routes_answer_503_when_the_discovery_selector_cannot_be_projected() {
+    assert_discovery_failure_answers_503(
+        "UPDATE catalog_campuses \
+         SET canonical_facts_json = json_set(canonical_facts_json, '$.schema', 'forged-v0') \
+         WHERE term_id = '72026' AND campus_code = 'NB'",
+        ServiceIssueComponentV1::Discovery,
+        "DISCOVERY_STATUS_PROJECTION_FAILED",
+        "selector projection",
+    );
+}
+
+// ST-11
+#[test]
+fn forged_requested_catalog_hash_fails_scoped_routes_but_not_unscoped_status_or_search() {
+    let fixture = fixture();
+    tamper(
+        &fixture_database(&fixture),
+        &format!(
+            "UPDATE catalog_targets SET accepted_semantic_hash = '{FORGED_SEMANTIC_HASH}' \
+             WHERE target_id = '72026/NB'"
+        ),
+    );
+    assert!(matches!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .published_catalog_snapshot(&fixture.target),
+        Err(StorageError::InvalidStoredProjection {
+            field: "accepted_semantic_hash",
+            ..
+        })
+    ));
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{route:?} with a forged Catalog hash"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+    let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert!(
+        unscoped
+            .targets
+            .iter()
+            .find(|state| state.target == fixture.target)
+            .expect("72026/NB status")
+            .usable
+    );
+    // The prepared generation was built before the tampering.
+    let courses: CourseQueryResponseV1 = post(
+        &routes,
+        PRODUCT_COURSE_SEARCH_PATH,
+        CourseQueryRequestV1 {
+            filters: search_filters(),
+            page: PageRequestV1::default(),
+            sort: CourseSortV1::default(),
+        },
+    );
+    assert_eq!(courses.page.total, 1);
+}
+
+/// ST-12: Section rows that `sql` makes disagree with the publication of the
+/// requested 72026/NB fail the Catalog reader with an error `reader_error`
+/// accepts and fail R1 to R4, while the unscoped status still reports
+/// 72026/NB usable.
+fn assert_requested_section_rows_mismatch_fails_scoped_routes(
+    sql: &str,
+    reader_error: fn(&StorageError) -> bool,
+    case: &str,
+) {
+    let fixture = fixture();
+    tamper(&fixture_database(&fixture), sql);
+    let error = fixture
+        .storage
+        .lock()
+        .expect("storage lock")
+        .published_catalog_snapshot(&fixture.target)
+        .expect_err("the Catalog reader rejects the rows");
+    assert!(reader_error(&error), "{case}: {error:?}");
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{case}: {route:?}"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty(), "{case}");
+    let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert!(
+        unscoped
+            .targets
+            .iter()
+            .find(|state| state.target == fixture.target)
+            .expect("72026/NB status")
+            .usable,
+        "{case}"
+    );
+}
+
+// ST-12
+#[test]
+fn requested_section_count_above_its_rows_fails_scoped_routes_but_not_unscoped_status() {
+    assert_requested_section_rows_mismatch_fails_scoped_routes(
+        "UPDATE catalog_targets SET section_count = section_count + 1 \
+         WHERE target_id = '72026/NB'",
+        |error| {
+            matches!(
+                error,
+                StorageError::InvalidStoredProjection {
+                    table: "catalog_targets",
+                    field: "entity counts",
+                    ..
+                }
+            )
+        },
+        "section_count one above the rows",
+    );
+}
+
+// ST-12
+#[test]
+fn requested_section_rows_on_another_version_fail_scoped_routes_but_not_unscoped_status() {
+    assert_requested_section_rows_mismatch_fails_scoped_routes(
+        "UPDATE catalog_sections SET content_version = 2 WHERE target_id = '72026/NB'",
+        |error| {
+            matches!(
+                error,
+                StorageError::InconsistentPublishedVersion {
+                    entity_kind: "section"
+                }
+            )
+        },
+        "Section rows on another content version",
+    );
+}
+
+// ST-13
+#[test]
+fn requested_target_catalog_that_reads_but_fails_the_full_projection_fails_scoped_routes() {
+    let fixture = fixture();
+    // The canonical facts keep subject 198; the semantic hash does not cover
+    // the stored column, so only the full discovery projection notices.
+    tamper(
+        &fixture_database(&fixture),
+        "UPDATE catalog_course_variants SET subject_code = '640' WHERE target_id = '72026/NB'",
+    );
+    assert!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .published_catalog_snapshot(&fixture.target)
+            .expect("the Catalog reader accepts the rows")
+            .is_some()
+    );
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{route:?} with a stored subject code outside the canonical facts"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+    let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert_eq!(unscoped.contract_version, 2);
+}
+
+/// ST-14 and ST-16: Newark joins discovery with its own published Catalog.
+fn publish_unrequested_newark_catalog(fixture: &Fixture) {
+    let mut storage = fixture.storage.lock().expect("storage lock");
+    publish_discovery_campuses_with_suffix(
+        &mut storage,
+        &[("NB", "New Brunswick"), ("NK", "Newark")],
+        9,
+    );
+    publish_catalog_subject(
+        &mut storage,
+        &target_key("72026", "NK"),
+        "198",
+        "Computer Science",
+        7,
+        STARTED,
+        COMPLETED,
+    );
+}
+
+fn forge_catalog_hash(database: &Path, target: &TermCampusKey) {
+    tamper(
+        database,
+        &format!(
+            "UPDATE catalog_targets SET accepted_semantic_hash = '{FORGED_SEMANTIC_HASH}' \
+             WHERE target_id = '{}/{}'",
+            target.term().as_str(),
+            target.campus().as_str()
+        ),
+    );
+}
+
+/// ST-14 and ST-16: forges the semantic hash of the unrequested Newark
+/// Catalog, which the Catalog reader then rejects.
+fn forge_newark_catalog_hash(fixture: &Fixture) {
+    let newark = target_key("72026", "NK");
+    forge_catalog_hash(&fixture_database(fixture), &newark);
+    assert!(matches!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .published_catalog_snapshot(&newark),
+        Err(StorageError::InvalidStoredProjection {
+            field: "accepted_semantic_hash",
+            ..
+        })
+    ));
+}
+
+/// ST-14 and ST-16: changes the stored subject code of the unrequested
+/// Newark Catalog. The canonical facts keep subject 198 and the semantic hash
+/// does not cover the column, so the Catalog reader still accepts the rows
+/// and only the full discovery projection rejects them.
+fn change_newark_subject_code(fixture: &Fixture) {
+    tamper(
+        &fixture_database(fixture),
+        "UPDATE catalog_course_variants SET subject_code = '640' WHERE target_id = '72026/NK'",
+    );
+    assert!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .published_catalog_snapshot(&target_key("72026", "NK"))
+            .expect("the Catalog reader accepts the Newark rows")
+            .is_some()
+    );
+}
+
+/// ST-14: 72026/NB answers R1 to R4 until `corrupt` damages the Catalog of
+/// the unrequested, selectable 72026/NK, and answers 503 without registering
+/// demand afterwards, while the unscoped status stays V2.
+fn assert_unrequested_newark_corruption_fails_scoped_routes(corrupt: fn(&Fixture), case: &str) {
+    let fixture = fixture();
+    publish_unrequested_newark_catalog(&fixture);
+    assert!(
+        selectable_targets(&fixture.storage).contains(&target_key("72026", "NK")),
+        "{case}: 72026/NK must be selectable"
+    );
+    for route in SCOPED_ROUTES {
+        assert_scoped_success(
+            &scoped_route(&fixture.routes, route, &fixture.target),
+            route,
+            &fixture.target,
+            &format!("{case}: {route:?} before the Newark Catalog is corrupted"),
+        );
+    }
+    corrupt(&fixture);
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+
+    for route in SCOPED_ROUTES {
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{case}: {route:?} for 72026/NB"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty(), "{case}");
+    let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert_eq!(unscoped.contract_version, 2, "{case}");
+}
+
+// ST-14
+#[test]
+fn unrequested_selectable_target_with_a_forged_catalog_hash_fails_scoped_routes() {
+    assert_unrequested_newark_corruption_fails_scoped_routes(
+        forge_newark_catalog_hash,
+        "forged Newark Catalog hash",
+    );
+}
+
+// ST-14
+#[test]
+fn unrequested_selectable_catalog_failing_only_the_full_projection_fails_scoped_routes() {
+    assert_unrequested_newark_corruption_fails_scoped_routes(
+        change_newark_subject_code,
+        "Newark subject code outside its canonical facts",
+    );
+}
+
+/// ST-15: 72026/NB answers R1 and R2 until the semantic hash of the
+/// unrequested, selectable `corrupt` Catalog is forged, and answers 503
+/// afterwards.
+fn assert_unrequested_catalog_corruption_fails_scoped_routes(
+    terms: &[(&str, bool)],
+    targets: &[(&str, &str, bool)],
+    corrupt: &TermCampusKey,
+    case: &str,
+) {
+    let fixture = fixture();
+    {
+        let mut storage = fixture.storage.lock().expect("storage lock");
+        publish_discovery_targets(&mut storage, terms, targets, 9);
+        publish_catalog_subject(
+            &mut storage,
+            corrupt,
+            "198",
+            "Computer Science",
+            7,
+            STARTED,
+            COMPLETED,
+        );
+    }
+    assert!(
+        selectable_targets(&fixture.storage).contains(corrupt),
+        "{case}: {corrupt:?} must be selectable"
+    );
+    for route in [ScopedRoute::R1, ScopedRoute::R2] {
+        assert_scoped_success(
+            &scoped_route(&fixture.routes, route, &fixture.target),
+            route,
+            &fixture.target,
+            &format!("{case}: {route:?} before the hash is forged"),
+        );
+    }
+    forge_catalog_hash(&fixture_database(&fixture), corrupt);
+    for route in [ScopedRoute::R1, ScopedRoute::R2] {
+        assert_api_error(
+            &scoped_route(&fixture.routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{case}: {route:?} for 72026/NB"),
+        );
+    }
+}
+
+// ST-15
+#[test]
+fn unrequested_out_of_window_catalog_corruption_fails_scoped_routes() {
+    assert_unrequested_catalog_corruption_fails_scoped_routes(
+        &[("12026", true), ("72026", true), ("92026", true)],
+        &[("12026", "NB", true), ("72026", "NB", true)],
+        &target_key("12026", "NB"),
+        "out-of-window term",
+    );
+}
+
+// ST-15
+#[test]
+fn unrequested_online_alias_catalog_corruption_fails_scoped_routes() {
+    assert_unrequested_catalog_corruption_fails_scoped_routes(
+        &[("72026", true), ("92026", true)],
+        &[("72026", "NB", true), ("72026", "ONLINE_NB", true)],
+        &target_key("72026", "ONLINE_NB"),
+        "online alias Campus",
+    );
+}
+
+/// ST-16: once `corrupt` damages the unrequested Newark Catalog, requests for
+/// invalid targets answer 503 as well; only R1 rejects a non-product Campus
+/// while parsing, before any storage read.
+fn assert_catalog_failure_precedes_target_rejection(corrupt: fn(&Fixture), case: &str) {
+    let fixture = fixture();
+    publish_unrequested_newark_catalog(&fixture);
+    corrupt(&fixture);
+
+    for (request, response) in [
+        (
+            "R1 outside the public window",
+            scoped_status(&fixture.routes, "activeTerm=12026&activeCampus=NB"),
+        ),
+        (
+            "R1 for undiscovered unready 92026/NK",
+            scoped_status(&fixture.routes, "activeTerm=92026&activeCampus=NK"),
+        ),
+        (
+            "R2 for a non-product Campus",
+            scoped_route(
+                &fixture.routes,
+                ScopedRoute::R2,
+                &target_key("72026", "NWK"),
+            ),
+        ),
+        (
+            "R2 outside the public window",
+            scoped_route(&fixture.routes, ScopedRoute::R2, &target_key("12026", "NB")),
+        ),
+    ] {
+        assert_api_error(
+            &response,
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &format!("{case}: {request}"),
+        );
+    }
+    assert_api_error(
+        &scoped_status(&fixture.routes, "activeTerm=72026&activeCampus=NWK"),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        &format!("{case}: R1 for a non-product Campus"),
+    );
+}
+
+// ST-16
+#[test]
+fn catalog_load_failure_takes_precedence_over_window_and_campus_rejection() {
+    assert_catalog_failure_precedes_target_rejection(
+        forge_newark_catalog_hash,
+        "forged Newark Catalog hash",
+    );
+}
+
+// ST-16
+#[test]
+fn full_projection_failure_takes_precedence_over_window_and_campus_rejection() {
+    assert_catalog_failure_precedes_target_rejection(
+        change_newark_subject_code,
+        "Newark subject code outside its canonical facts",
+    );
+}
+
+/// ST-17: makes the LKG pointer of `target` unreadable and asserts that the
+/// readiness read now fails.
+fn break_open_lkg_pointer(fixture: &Fixture, target: &TermCampusKey) {
+    tamper(
+        &fixture_database(fixture),
+        &format!(
+            "UPDATE open_batch_state SET lkg_attempt_id = 'not-a-trace-id' \
+             WHERE target_id = '{}/{}'",
+            target.term().as_str(),
+            target.campus().as_str()
+        ),
+    );
+    assert!(matches!(
+        fixture
+            .storage
+            .lock()
+            .expect("storage lock")
+            .complete_target_snapshot_state(target),
+        Err(StorageError::InvalidStoredTraceId {
+            table: "open_batch_state",
+            column: "lkg_attempt_id",
+        })
+    ));
+}
+
+// ST-17
+#[test]
+fn unreadable_open_lkg_pointer_of_an_undiscovered_target_is_swallowed_by_validation() {
+    // Validation consults snapshot readiness only for undiscovered targets
+    // and treats a read failure as "not ready".
+    let fixture = fixture();
+    let fall_new_brunswick = target_key("92026", "NB");
+    publish_ready_target(&fixture.storage, &fall_new_brunswick, 20);
+    // Before the tampering the readiness fallback admits the target.
+    let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+    assert_scoped_success(
+        &scoped_route(&routes, ScopedRoute::R1, &fall_new_brunswick),
+        ScopedRoute::R1,
+        &fall_new_brunswick,
+        "R1 for undiscovered ready 92026/NB before the tampering",
+    );
+    assert_eq!(demand_targets(&demand), vec![fall_new_brunswick.clone()]);
+
+    break_open_lkg_pointer(&fixture, &fall_new_brunswick);
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+    for route in [ScopedRoute::R1, ScopedRoute::R2] {
+        assert_api_error(
+            &scoped_route(&routes, route, &fall_new_brunswick),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            &format!("{route:?} for undiscovered 92026/NB with an unreadable LKG pointer"),
+        );
+    }
+    assert!(demand_targets(&demand).is_empty());
+}
+
+// ST-17
+#[test]
+fn unreadable_open_lkg_pointer_of_a_discovered_target_is_raised_after_demand_registration() {
+    // For a discovered target the same failure surfaces after demand is
+    // registered: R1 falls back to V1 and the Open routes answer 503.
+    let fixture = fixture();
+    break_open_lkg_pointer(&fixture, &fixture.target);
+    let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+    let status: ServiceStatusV1 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &fixture.target),
+        "R1 for discovered 72026/NB with an unreadable LKG pointer",
+    );
+    assert_eq!(status.contract_version, 1);
+    assert_eq!(status.issues.len(), 1);
+    assert_eq!(status.issues[0].code, "SERVICE_STATUS_STORAGE_UNAVAILABLE");
+    assert_eq!(demand_targets(&demand), vec![fixture.target.clone()]);
+    for route in OPEN_ROUTES {
+        let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Public);
+        let case = format!("{route:?} for discovered 72026/NB with an unreadable LKG pointer");
+        assert_api_error(
+            &scoped_route(&routes, route, &fixture.target),
+            503,
+            ApiErrorCode::UpstreamUnavailable,
+            &[],
+            &case,
+        );
+        assert_eq!(
+            demand_targets(&demand),
+            vec![fixture.target.clone()],
+            "{case}"
+        );
+    }
+}
+
+// ST-18
+#[test]
+fn local_manual_term_scope_registers_demand_only_when_requested_or_ready() {
+    let fixture = fixture();
+    let spring = target_key("12026", "NB");
+    publish_discovery_targets(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("12026", true), ("72026", true), ("92026", true)],
+        &[("12026", "NB", true), ("72026", "NB", true)],
+        9,
+    );
+
+    // 12026 is the Local window's offset -1 term: discovered, manual, unready.
+    let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Local);
+    let status: ServiceStatusV2 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &spring),
+        "R1 for an unrequested manual term",
+    );
+    assert_eq!(status.contract_version, 2);
+    assert!(demand_targets(&demand).is_empty());
+    assert_api_error(
+        &scoped_route(&routes, ScopedRoute::R2, &spring),
+        503,
+        ApiErrorCode::SearchDataNotReady,
+        &[ApiErrorDetail::TargetNotReady {
+            target: spring.clone(),
+        }],
+        "R2 for an unrequested manual term",
+    );
+    assert!(demand_targets(&demand).is_empty());
+
+    demand
+        .request_manual_term(TermId::try_from("12026").expect("manual term"))
+        .expect("manual term request");
+    let status: ServiceStatusV2 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &spring),
+        "R1 for a requested manual term",
+    );
+    assert_eq!(status.contract_version, 2);
+    assert_eq!(demand_targets(&demand), vec![spring.clone()]);
+
+    publish_ready_target(&fixture.storage, &spring, 23);
+    let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Local);
+    let status: ServiceStatusV2 = success_data(
+        &scoped_route(&routes, ScopedRoute::R1, &spring),
+        "R1 for a ready target in an unrequested manual term",
+    );
+    assert_eq!(status.contract_version, 2);
+    assert_eq!(demand_targets(&demand), vec![spring.clone()]);
+
+    // The readiness read behind that rule raises its storage failure.
+    tamper(
+        &fixture_database(&fixture),
+        "UPDATE open_batch_state SET lkg_attempt_id = 'not-a-trace-id' \
+         WHERE target_id = '12026/NB'",
+    );
+    let (routes, demand) = routes_with_demand(&fixture.storage, ServiceRuntimeV1::Local);
+    assert_api_error(
+        &scoped_route(&routes, ScopedRoute::R1, &spring),
+        503,
+        ApiErrorCode::UpstreamUnavailable,
+        &[],
+        "R1 for a manual term whose readiness cannot be read",
+    );
+    assert!(demand_targets(&demand).is_empty());
+}
+
+// ST-19
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_routes_answer_while_a_committed_open_publication_blocks_prepared_admission() {
+    let fixture = fixture();
+    // The worker rebuilds through a second connection to the same file, so
+    // holding that connection's mutex parks the rebuild while the routes keep
+    // their own operational lock.
+    let worker_storage = Arc::new(Mutex::new(
+        OperationalStorage::open(fixture_database(&fixture))
+            .expect("second operational connection"),
+    ));
+    let target = fixture.target.clone();
+    let routes = Arc::new(
+        fixture
+            .routes
+            .with_prepared_admission_wait(Duration::from_millis(50)),
+    );
+    let registry = routes.prepared_serving_registry();
+    let worker = spawn_prepared_worker(&worker_storage, &routes);
+    let demand = worker.demand();
+    let barrier = demand
+        .begin_open_publication(target.clone())
+        .expect("Open publication barrier");
+    let held = HeldMutex::hold(worker_storage.clone());
+    barrier.commit();
+    assert!(matches!(
+        registry.snapshot(),
+        Err(PreparedServingError::SnapshotRebuilding)
+    ));
+
+    for route in SCOPED_ROUTES {
+        let request_routes = Arc::clone(&routes);
+        let request_target = target.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            scoped_route(request_routes.as_ref(), route, &request_target)
+        })
+        .await
+        .expect("request task");
+        assert_scoped_success(
+            &response,
+            route,
+            &target,
+            &format!("{route:?} behind a committed Open publication barrier"),
+        );
+    }
+    assert_eq!(
+        registry.snapshot_wait_timeouts(),
+        0,
+        "R1 to R4 never wait for prepared admission"
+    );
+    assert!(
+        matches!(
+            registry.snapshot(),
+            Err(PreparedServingError::SnapshotRebuilding)
+        ),
+        "the barrier still blocks prepared admission after R1 to R4"
+    );
+
+    let (response, elapsed) = course_search_response(routes.clone()).await;
+    assert_api_error(
+        &response,
+        503,
+        ApiErrorCode::UpstreamUnavailable,
+        &[],
+        "course search behind a committed Open publication barrier",
+    );
+    assert!(elapsed >= Duration::from_millis(50), "elapsed {elapsed:?}");
+    assert_eq!(registry.snapshot_wait_timeouts(), 1);
+
+    held.release();
+    let waiting_registry = registry.clone();
+    tokio::task::spawn_blocking(move || waiting_registry.snapshot_within(Duration::from_secs(5)))
+        .await
+        .expect("waiting task")
+        .expect("the worker clears the ticket once it can rebuild");
+    worker.shutdown().await;
+}
+
+// ST-20
+#[test]
+fn scoped_and_open_status_requests_take_the_operational_lock_once_or_not_at_all() {
+    let fixture = fixture();
+    let lock_calls = Arc::new(AtomicUsize::new(0));
+    let routes = routes_at(
+        CountingStorageAccess {
+            storage: Arc::clone(&fixture.storage),
+            lock_calls: Arc::clone(&lock_calls),
+        },
+        window_now(),
+        fixed_public_policy(),
+        ServiceRuntimeV1::Public,
+    );
+    // Construction rebuilds the prepared generation through the same access.
+    lock_calls.store(0, Ordering::SeqCst);
+    let lock_count = || lock_calls.load(Ordering::SeqCst);
+
+    assert_scoped_success(
+        &scoped_route(&routes, ScopedRoute::R1, &fixture.target),
+        ScopedRoute::R1,
+        &fixture.target,
+        "R1",
+    );
+    assert_eq!(lock_count(), 1, "R1");
+    let status: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
+    assert_eq!(status.contract_version, 2);
+    assert_eq!(lock_count(), 2, "unscoped status");
+    for (taken, route) in (3..).zip(OPEN_ROUTES) {
+        assert_scoped_success(
+            &scoped_route(&routes, route, &fixture.target),
+            route,
+            &fixture.target,
+            &format!("{route:?}"),
+        );
+        assert_eq!(lock_count(), taken, "{route:?}");
+    }
+
+    assert_api_error(
+        &scoped_status(&routes, "activeTerm=72026"),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "R1 scope without a Campus",
+    );
+    assert_api_error(
+        &open_request(
+            &routes,
+            PRODUCT_OPEN_BATCH_STATUS_PATH,
+            OpenBatchStatusRequestV1::new(OpenBatchKey::from(fixture.target.clone()), Vec::new()),
+        ),
+        400,
+        ApiErrorCode::InvalidFilter,
+        &[],
+        "R3 without Sections",
+    );
+    assert_eq!(lock_count(), 5, "requests rejected before the lock");
+}
+
+// ST-21
+#[test]
+fn each_scoped_request_loads_and_projects_every_selectable_catalog_once() {
+    let fixture = fixture();
+    for route in SCOPED_ROUTES {
+        let phases = performance_phases(|| {
+            assert_scoped_success(
+                &scoped_route(&fixture.routes, route, &fixture.target),
+                route,
+                &fixture.target,
+                &format!("{route:?}"),
+            );
+        });
+        assert_eq!(
+            catalog_discovery_phase_counts(&phases),
+            [1, 1, 1, 1],
+            "{route:?}: {phases:?}"
+        );
+    }
+    let phases = performance_phases(|| {
+        let status: ServiceStatusV2 = get(&fixture.routes, PRODUCT_SERVICE_STATUS_PATH);
+        assert_eq!(status.contract_version, 2);
+    });
+    // The call's other phases were recorded, so the zeros are observations.
+    assert!(!phases.is_empty(), "unscoped status recorded no phase");
+    assert_eq!(
+        catalog_discovery_phase_counts(&phases),
+        [0, 0, 0, 0],
+        "unscoped status: {phases:?}"
+    );
+
+    // Newark becomes selectable without a Catalog and is still visited.
+    publish_discovery_campuses_with_suffix(
+        &mut fixture.storage.lock().expect("storage lock"),
+        &[("NB", "New Brunswick"), ("NK", "Newark")],
+        9,
+    );
+    let phases = performance_phases(|| {
+        assert_scoped_success(
+            &scoped_route(&fixture.routes, ScopedRoute::R1, &fixture.target),
+            ScopedRoute::R1,
+            &fixture.target,
+            "R1 with two selectable targets",
+        );
+    });
+    assert_eq!(
+        catalog_discovery_phase_counts(&phases),
+        [1, 1, 2, 1],
+        "R1 with two selectable targets: {phases:?}"
     );
 }

@@ -1,0 +1,14 @@
+{
+  "field": "INSTRUCTOR",
+  "items": [
+    {
+      "value": "Pat Smith",
+      "label": "Pat Smith"
+    },
+    {
+      "value": "Zoë Ñúñez",
+      "label": "Zoë Ñúñez"
+    }
+  ],
+  "moreAvailable": true
+}

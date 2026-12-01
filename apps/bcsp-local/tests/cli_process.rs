@@ -1,0 +1,614 @@
+//! RBCSP.exe as a process: the command line, and the headless instance it
+//! starts in the background.
+//!
+//! Every test copies the built binary into a package folder of its own under
+//! the system temporary directory, as RBCSP.exe, and runs it there with
+//! `BCSP_CI_NO_RUTGERS=1`, so an instance never reaches Rutgers, and
+//! `RBCSP_SKIP_BROWSER_LAUNCH=1`. An instance a test starts is stopped by a
+//! guard: `instance stop` first, and its process ID if that leaves a record
+//! behind -- the ID the test learnt, or else the one `instance status`
+//! reports.
+//!
+//! Output is read through pipes, and every read must reach the end of the
+//! pipe within 10 seconds of the command exiting. A background instance that
+//! inherited the command's pipe would hold it open for as long as it runs;
+//! that is the failure these tests exist to catch.
+
+use std::fs;
+use std::io::Read;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// How long after a command exits its output pipes must have closed.
+const PIPE_CLOSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a started instance is watched for an attempt to reach Rutgers.
+/// Without `BCSP_CI_NO_RUTGERS=1` an instance begins its first discovery of
+/// the Rutgers catalog as it starts, and that request ends within 20 s
+/// (DISCOVERY_TOTAL_TIMEOUT in bcsp-rutgers-client), answered or failed;
+/// either way the attempt shows as discovery.latestAttempt.
+const NO_UPSTREAM_OBSERVATION: Duration = Duration::from_secs(21);
+
+/// A package folder holding a copy of the binary as RBCSP.exe.
+struct Package {
+    directory: PathBuf,
+    root: PathBuf,
+    executable: PathBuf,
+}
+
+impl Package {
+    fn new(label: &str) -> Self {
+        // A space in the path, as under Program Files.
+        Self::in_folder(label, "RBCSP package")
+    }
+
+    /// A package in `folder`, under a directory of its own.
+    fn in_folder(label: &str, folder: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "rbcsp-cli-process-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        Self::at(directory, folder)
+    }
+
+    /// Another package in `folder`, beside `other` under the same directory.
+    fn beside(other: &Self, folder: &str) -> Self {
+        Self::at(other.directory.clone(), folder)
+    }
+
+    fn at(directory: PathBuf, folder: &str) -> Self {
+        let root = directory.join(folder);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("RBCSP.exe");
+        fs::copy(env!("CARGO_BIN_EXE_bcsp-local"), &executable).unwrap();
+        Self {
+            directory,
+            root,
+            executable,
+        }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.data().join("rbcsp.instance.lock")
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(&self.executable);
+        command
+            .args(arguments)
+            .current_dir(&self.root)
+            .env("BCSP_CI_NO_RUTGERS", "1")
+            .env("RBCSP_SKIP_BROWSER_LAUNCH", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, arguments: &[&str]) -> Child {
+        self.command(arguments).spawn().expect("RBCSP.exe starts")
+    }
+
+    fn run(&self, arguments: &[&str]) -> Ran {
+        finish(self.spawn(arguments), arguments)
+    }
+}
+
+impl Drop for Package {
+    fn drop(&mut self) {
+        // Windows may hold the files of a process that just exited for a
+        // moment longer.
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.directory).is_ok() || !self.directory.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// What one command wrote, its exit code, and how long its pipes stayed open
+/// after it exited.
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    pipes_closed_after: Duration,
+}
+
+impl Ran {
+    fn document(&self) -> Value {
+        assert!(self.stdout.ends_with('\n'), "{}", self.stdout);
+        assert_eq!(self.stdout.matches('\n').count(), 1, "{}", self.stdout);
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", self.stdout))
+    }
+
+    fn ok(&self, arguments: &[&str]) -> Value {
+        assert_eq!(
+            self.code,
+            Some(0),
+            "{arguments:?}: {}\n{}",
+            self.stdout,
+            self.stderr
+        );
+        assert!(self.stderr.is_empty(), "{arguments:?}: {}", self.stderr);
+        let document = self.document();
+        assert_eq!(document["ok"], true, "{arguments:?}");
+        document
+    }
+}
+
+/// Waits for `child` to exit, then for both of its output pipes to reach
+/// their end.
+///
+/// # Panics
+///
+/// When a pipe is still open [`PIPE_CLOSE_LIMIT`] after the exit: some other
+/// process holds its writing end.
+fn finish(mut child: Child, arguments: &[&str]) -> Ran {
+    let (sender, receiver) = mpsc::channel();
+    for (name, mut pipe) in [
+        (
+            "stdout",
+            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        ),
+        (
+            "stderr",
+            Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>,
+        ),
+    ] {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = sender.send((name, bytes, Instant::now()));
+        });
+    }
+    let status = child.wait().expect("RBCSP.exe exits");
+    let exited = Instant::now();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut closed = exited;
+    for _ in 0..2 {
+        let left = PIPE_CLOSE_LIMIT.saturating_sub(exited.elapsed());
+        let (name, bytes, at) = receiver.recv_timeout(left).unwrap_or_else(|_| {
+            panic!(
+                "{arguments:?}: an output pipe was still open {} s after RBCSP.exe exited; \
+                 a process it started holds it",
+                PIPE_CLOSE_LIMIT.as_secs()
+            )
+        });
+        closed = closed.max(at);
+        if name == "stdout" {
+            stdout = bytes;
+        } else {
+            stderr = bytes;
+        }
+    }
+    Ran {
+        code: status.code(),
+        stdout: String::from_utf8(stdout).expect("stdout is UTF-8"),
+        stderr: String::from_utf8(stderr).expect("stderr is UTF-8"),
+        pipes_closed_after: closed.saturating_duration_since(exited),
+    }
+}
+
+/// Stops the instance of a package when dropped, however the test ended.
+struct InstanceGuard<'a> {
+    package: &'a Package,
+    /// The instance's process, when the test knows it.
+    pid: Option<u64>,
+}
+
+impl<'a> InstanceGuard<'a> {
+    const fn new(package: &'a Package) -> Self {
+        Self { package, pid: None }
+    }
+}
+
+impl Drop for InstanceGuard<'_> {
+    fn drop(&mut self) {
+        let stopped = self
+            .package
+            .command(&[
+                "instance",
+                "stop",
+                "--force",
+                "--wait",
+                "20s",
+                "--timeout",
+                "30s",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if stopped && !self.package.lock().exists() {
+            return;
+        }
+        // A record is still there: a process holds it, or held it until it
+        // was ended. The test's own ID first, since an instance that never
+        // answered reports none.
+        if let Some(pid) = self.pid.or_else(|| reported_pid(self.package)) {
+            kill(pid);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while process_running(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// The process ID `instance status` reports for the package's instance.
+fn reported_pid(package: &Package) -> Option<u64> {
+    let output = package
+        .command(&["instance", "status", "--timeout", "10s"])
+        .output()
+        .ok()?;
+    let document: Value = serde_json::from_slice(&output.stdout).ok()?;
+    document["data"]["pid"].as_u64()
+}
+
+#[cfg(windows)]
+fn kill(pid: u64) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill(pid: u64) {
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Whether process `pid` is running. The CSV row of a running process holds
+/// its ID in quotes; the message for none is localized, so it is not read.
+#[cfg(windows)]
+fn process_running(pid: u64) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
+}
+
+#[cfg(not(windows))]
+fn process_running(pid: u64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A host-only GET to the instance at `origin`, read to the end.
+fn get(origin: &str, path: &str) -> Value {
+    let authority = origin.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(authority).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    std::io::Write::write_all(
+        &mut stream,
+        format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    serde_json::from_str::<Value>(body).unwrap()["data"].clone()
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// (a) help, describe and version answer with exit 0 and start nothing.
+#[test]
+fn help_describe_and_version_answer_without_an_instance() {
+    let package = Package::new("no-instance");
+
+    let help = package.run(&["help"]);
+    assert_eq!(help.code, Some(0));
+    assert!(help.stderr.is_empty());
+    assert!(
+        help.stdout
+            .starts_with("Running RBCSP.exe with no arguments")
+    );
+
+    let describe = package.run(&["describe"]).ok(&["describe"]);
+    let commands: Vec<&str> = describe["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["path"].as_str().unwrap())
+        .collect();
+    assert!(commands.contains(&"instance start") && commands.contains(&"serve"));
+
+    for arguments in [&["version"][..], &["--version"][..]] {
+        let version = package.run(arguments).ok(arguments);
+        assert_eq!(version["data"]["release"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(version["data"]["cliContract"], 1);
+    }
+
+    let status = package
+        .run(&["instance", "status"])
+        .ok(&["instance", "status"]);
+    assert_eq!(status["data"]["running"], false);
+    assert_eq!(status["data"]["lockRecord"], "ABSENT");
+
+    assert!(
+        !package.data().exists(),
+        "help, describe, version and status create no data folder and no lock"
+    );
+}
+
+/// (b) A command line that names nothing exits 2 with one document and an
+/// empty stderr.
+#[test]
+fn an_unknown_command_exits_2_with_one_document_and_no_stderr() {
+    let package = Package::new("unknown");
+    for (arguments, code) in [
+        (&["nosuchcommand"][..], "UNKNOWN_COMMAND"),
+        (&["instance", "launch"][..], "UNKNOWN_COMMAND"),
+        (&["--bogus"][..], "USAGE_ERROR"),
+        (&["serve"][..], "USAGE_ERROR"),
+        (
+            &["instance", "start", "--idle-exit", "2s"][..],
+            "USAGE_ERROR",
+        ),
+    ] {
+        let ran = package.run(arguments);
+        assert_eq!(ran.code, Some(2), "{arguments:?}: {}", ran.stdout);
+        assert!(ran.stderr.is_empty(), "{arguments:?}: {}", ran.stderr);
+        let document = ran.document();
+        assert_eq!(document["ok"], false);
+        assert_eq!(document["error"]["code"], code, "{arguments:?}");
+    }
+    assert!(!package.data().exists(), "nothing was started");
+}
+
+/// (c) `instance start` returns, and its pipes close, while the instance it
+/// started keeps running; (d) the instance is headless, got the idle period
+/// asked for, and runs without reaching Rutgers; (g) `instance stop` ends it
+/// and its record goes.
+#[test]
+fn a_started_instance_outlives_the_command_and_stops_on_request() {
+    let package = Package::new("lifecycle");
+    let mut guard = InstanceGuard::new(&package);
+
+    let arguments = ["instance", "start", "--idle-exit", "300s"];
+    let started = package.run(&arguments);
+    let start_returned = Instant::now();
+    let start = started.ok(&arguments);
+    let data = &start["data"];
+    guard.pid = data["pid"].as_u64();
+    assert!(
+        started.pipes_closed_after < PIPE_CLOSE_LIMIT,
+        "the pipes closed {:?} after the command exited",
+        started.pipes_closed_after
+    );
+    assert_eq!(data["launchedByThisCall"], true);
+    assert_eq!(data["mode"], "HEADLESS");
+    assert_eq!(data["lifecycle"], "RUNNING");
+    assert!(data["waitedMilliseconds"].as_u64().is_some());
+    assert_eq!(start["meta"]["instance"]["launchedByThisCall"], true);
+    let pid = guard.pid.expect("a process ID");
+    assert_ne!(pid, u64::from(std::process::id()));
+    assert!(process_running(pid));
+
+    // Still there after the command has gone, as the same process.
+    let asked = package.run(&["instance", "status"]);
+    assert!(!asked.stdout.contains("sessionNonce"));
+    let status = asked.ok(&["instance", "status"]);
+    let report = &status["data"];
+    assert_eq!(report["running"], true);
+    assert_eq!(report["pid"], pid);
+    assert_eq!(report["mode"], "HEADLESS");
+    assert_eq!(report["idleExit"]["afterSeconds"], 300);
+    assert!(report["idleExit"]["dueAt"].is_string());
+
+    // A second serve --headless defers to it: exit 0, nothing written.
+    let deferred = package.run(&["serve", "--headless"]);
+    assert_eq!(deferred.code, Some(0), "{}", deferred.stderr);
+    assert!(deferred.stdout.is_empty() && deferred.stderr.is_empty());
+
+    // The instance runs with the environment of the command that started
+    // it: BCSP_CI_NO_RUTGERS=1 leaves its refresh stopped. Watched for
+    // longer than a first discovery of the Rutgers catalog can take, no
+    // attempt shows, no work is under way and nothing is reported failing.
+    let origin = report["origin"].as_str().unwrap();
+    loop {
+        let service = get(origin, "/api/v1/service/status");
+        assert!(
+            service["discovery"]["latestAttempt"].is_null(),
+            "{}",
+            service["discovery"]
+        );
+        assert_eq!(service["operations"], serde_json::json!([]), "{service}");
+        assert_eq!(service["issues"], serde_json::json!([]), "{service}");
+        if start_returned.elapsed() >= NO_UPSTREAM_OBSERVATION {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    let stop = package.run(&["instance", "stop"]).ok(&["instance", "stop"]);
+    assert_eq!(stop["data"]["stopped"], true);
+    assert!(!package.lock().exists(), "the instance removed its record");
+    assert!(
+        wait_until(Duration::from_secs(10), || !process_running(pid)),
+        "the instance process ended"
+    );
+    let status = package
+        .run(&["instance", "status"])
+        .ok(&["instance", "status"]);
+    assert_eq!(status["data"]["running"], false);
+    assert_eq!(status["data"]["lockRecord"], "ABSENT");
+}
+
+/// (e) Three starts at once end with one instance, which all three report.
+#[test]
+fn concurrent_starts_share_one_instance() {
+    let package = Package::new("concurrent");
+    let mut guard = InstanceGuard::new(&package);
+    let arguments = ["instance", "start"];
+    let children: Vec<Child> = (0..3).map(|_| package.spawn(&arguments)).collect();
+    let documents: Vec<Value> = children
+        .into_iter()
+        .map(|child| finish(child, &arguments).ok(&arguments))
+        .collect();
+    let pids: Vec<u64> = documents
+        .iter()
+        .map(|document| document["data"]["pid"].as_u64().unwrap())
+        .collect();
+    guard.pid = Some(pids[0]);
+    assert!(pids.iter().all(|pid| *pid == pids[0]), "{pids:?}");
+    assert!(
+        documents
+            .iter()
+            .any(|document| document["data"]["launchedByThisCall"] == true),
+        "one of them started it"
+    );
+}
+
+/// A package folder with brackets in its name, beside a folder those
+/// brackets would match as a wildcard and that holds another copy: the
+/// instance starts from its own folder, and the other package is left alone.
+#[test]
+fn a_package_folder_named_with_brackets_starts_its_own_instance() {
+    let package = Package::in_folder("brackets", "RBCSP [1]");
+    let sibling = Package::beside(&package, "RBCSP 1");
+    let mut guard = InstanceGuard::new(&package);
+    let _sibling_guard = InstanceGuard::new(&sibling);
+    let arguments = [
+        "instance",
+        "start",
+        "--idle-exit",
+        "60s",
+        "--start-timeout",
+        "30s",
+    ];
+    let start = package.run(&arguments).ok(&arguments);
+    guard.pid = start["data"]["pid"].as_u64();
+    assert_eq!(start["data"]["launchedByThisCall"], true);
+    assert_eq!(start["data"]["mode"], "HEADLESS");
+    assert!(package.lock().exists(), "the instance took its own package");
+    assert!(
+        !sibling.data().exists(),
+        "the other package was not started"
+    );
+
+    let stop = package.run(&["instance", "stop"]).ok(&["instance", "stop"]);
+    assert_eq!(stop["data"]["stopped"], true);
+    assert!(!package.lock().exists());
+}
+
+/// (f) A headless instance nobody uses exits by itself after its idle
+/// period, through the ordered shutdown that removes its record.
+#[test]
+fn a_headless_instance_exits_by_itself_after_its_idle_period() {
+    let package = Package::new("idle");
+    let mut guard = InstanceGuard::new(&package);
+    let arguments = ["instance", "start", "--idle-exit", "5s"];
+    let start = package.run(&arguments).ok(&arguments);
+    let pid = start["data"]["pid"].as_u64().unwrap();
+    guard.pid = Some(pid);
+    assert_eq!(start["data"]["idleExit"]["afterSeconds"], 5);
+    assert!(package.lock().exists());
+
+    // Watched through the file system only: asking the instance would be a
+    // request, and a request starts the idle period again.
+    let began = Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(60), || !package.lock().exists()),
+        "the record was still there after 60 s"
+    );
+    assert!(
+        began.elapsed() >= Duration::from_secs(4),
+        "the instance exited after {:?}, before its idle period",
+        began.elapsed()
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || !process_running(pid)),
+        "the instance process ended"
+    );
+    let status = package
+        .run(&["instance", "status"])
+        .ok(&["instance", "status"]);
+    assert_eq!(status["data"]["lockRecord"], "ABSENT");
+}
+
+/// With no arguments RBCSP.exe is still the program a person starts: the
+/// browser runtime, which `instance stop` can end like any other.
+#[test]
+fn no_arguments_still_starts_the_browser_runtime() {
+    let package = Package::new("browser");
+    let mut guard = InstanceGuard::new(&package);
+    let mut program = package
+        .command(&[])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("RBCSP.exe starts");
+    // Known at once: a browser runtime never exits by itself, so the guard
+    // must be able to end it even if it never answers.
+    guard.pid = Some(u64::from(program.id()));
+    let mut report = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            let ran = package.run(&["instance", "status"]);
+            report = ran.document()["data"].clone();
+            report["running"] == true
+        }),
+        "the runtime never answered: {report}"
+    );
+    assert_eq!(report["pid"], program.id());
+    assert_eq!(report["mode"], "BROWSER");
+    assert!(report["idleExit"].is_null());
+
+    let stop = package.run(&["instance", "stop"]).ok(&["instance", "stop"]);
+    assert_eq!(stop["data"]["stopped"], true);
+    let exited = wait_until(Duration::from_secs(15), || {
+        program.try_wait().is_ok_and(|status| status.is_some())
+    });
+    assert!(exited, "the runtime exited after the stop");
+    assert_eq!(program.wait().unwrap().code(), Some(0));
+}

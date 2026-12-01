@@ -1,0 +1,90 @@
+{
+  "first": {
+    "term": "92026",
+    "campuses": [
+      "NB",
+      "NK"
+    ],
+    "items": [
+      {
+        "code": "QQ",
+        "description": "Quantitative and formal reasoning",
+        "campuses": [
+          "NB",
+          "NK"
+        ],
+        "unknownFields": []
+      },
+      {
+        "code": "WC",
+        "description": "Writing and communication",
+        "campuses": [
+          "NB"
+        ],
+        "unknownFields": []
+      },
+      {
+        "code": "AH",
+        "description": null,
+        "campuses": [
+          "NB"
+        ],
+        "unknownFields": [
+          "description"
+        ]
+      },
+      {
+        "code": "WC",
+        "description": "Writing",
+        "campuses": [
+          "NK"
+        ],
+        "unknownFields": []
+      }
+    ],
+    "moreAvailable": false
+  },
+  "second": {
+    "term": "92026",
+    "campuses": [
+      "NB",
+      "NK"
+    ],
+    "items": [
+      {
+        "code": "WC",
+        "description": "Writing and communication",
+        "campuses": [
+          "NB"
+        ],
+        "unknownFields": []
+      },
+      {
+        "code": "WC",
+        "description": "Writing",
+        "campuses": [
+          "NK"
+        ],
+        "unknownFields": []
+      }
+    ],
+    "moreAvailable": false
+  },
+  "third": {
+    "term": "92026",
+    "campuses": [
+      "NK"
+    ],
+    "items": [
+      {
+        "code": "QQ",
+        "description": "Quantitative and formal reasoning",
+        "campuses": [
+          "NK"
+        ],
+        "unknownFields": []
+      }
+    ],
+    "moreAvailable": true
+  }
+}

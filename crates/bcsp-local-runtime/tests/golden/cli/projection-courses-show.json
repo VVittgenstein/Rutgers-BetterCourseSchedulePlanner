@@ -1,0 +1,127 @@
+{
+  "course": "92026/NB/01:198:111",
+  "code": "01:198:111",
+  "variants": [
+    {
+      "title": "Intro to Computer Science",
+      "credits": "4",
+      "level": "U",
+      "prerequisite": "HAS",
+      "coreCodes": [
+        "QQ",
+        "QR"
+      ],
+      "sections": [
+        {
+          "section": "92026/NB/09223",
+          "sectionNumber": "01",
+          "instructors": [
+            "Zoë Ñúñez",
+            "Pat Smith"
+          ],
+          "modality": "ON_CAMPUS_OR_IN_PERSON",
+          "synchronicity": "SYNC",
+          "meetings": [
+            {
+              "days": [
+                "MON",
+                "THU"
+              ],
+              "start": "10:00",
+              "end": "11:20",
+              "kind": "SCHEDULED",
+              "modality": "ON_CAMPUS_OR_IN_PERSON",
+              "campus": "CAC",
+              "building": "HH",
+              "room": "A1",
+              "unknownFields": []
+            }
+          ],
+          "open": {
+            "state": "OPEN",
+            "observedAt": "2026-11-20T14:59:30Z",
+            "freshUntil": "2026-11-20T15:00:30Z",
+            "uncertainty": null,
+            "freshAtEvaluation": true,
+            "source": "QUERY"
+          },
+          "unknownFields": []
+        },
+        {
+          "section": "92026/NB/09224",
+          "sectionNumber": null,
+          "instructors": [
+            "Zoë Ñúñez",
+            "Pat Smith"
+          ],
+          "modality": "ON_CAMPUS_OR_IN_PERSON",
+          "synchronicity": "SYNC",
+          "meetings": [
+            {
+              "days": null,
+              "start": null,
+              "end": null,
+              "kind": "SCHEDULED",
+              "modality": "ON_CAMPUS_OR_IN_PERSON",
+              "campus": "CAC",
+              "building": null,
+              "room": null,
+              "unknownFields": [
+                "days",
+                "start",
+                "end"
+              ]
+            }
+          ],
+          "open": {
+            "state": "CLOSED",
+            "observedAt": "2026-11-20T14:50:00Z",
+            "freshUntil": "2026-11-20T14:51:00Z",
+            "uncertainty": "SOURCE_UNAVAILABLE",
+            "freshAtEvaluation": false,
+            "source": "QUERY"
+          },
+          "unknownFields": [
+            "sectionNumber"
+          ]
+        }
+      ],
+      "unknownFields": []
+    },
+    {
+      "title": "Topics: Data",
+      "credits": "1.5",
+      "level": null,
+      "prerequisite": "UNKNOWN",
+      "coreCodes": null,
+      "sections": [
+        {
+          "section": "92026/NB/09226",
+          "sectionNumber": "01",
+          "instructors": null,
+          "modality": "ON_CAMPUS_OR_IN_PERSON",
+          "synchronicity": "SYNC",
+          "meetings": null,
+          "open": {
+            "state": "UNKNOWN",
+            "observedAt": null,
+            "freshUntil": null,
+            "uncertainty": "MISSING_RELIABLE_DATA",
+            "freshAtEvaluation": false,
+            "source": "QUERY"
+          },
+          "unknownFields": [
+            "instructors",
+            "meetings",
+            "open.observedAt",
+            "open.freshUntil"
+          ]
+        }
+      ],
+      "unknownFields": [
+        "level",
+        "coreCodes"
+      ]
+    }
+  ]
+}

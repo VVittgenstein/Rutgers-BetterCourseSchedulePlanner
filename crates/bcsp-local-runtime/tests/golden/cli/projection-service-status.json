@@ -1,0 +1,89 @@
+{
+  "observedAt": "2026-11-20T15:00:00Z",
+  "level": "PARTIALLY_READY",
+  "discovery": {
+    "availability": "CURRENT",
+    "lastSuccessAt": "2026-11-20T14:00:00Z",
+    "errorCode": null
+  },
+  "termWindow": {
+    "currentTerm": "92026",
+    "nextTerm": "02027",
+    "visibleTerms": [
+      {
+        "term": "72026",
+        "label": "Summer 2026",
+        "relativeOffset": -1,
+        "publication": "PUBLISHED",
+        "autoManaged": false,
+        "manualPullAllowed": true,
+        "watchable": false,
+        "unknownFields": []
+      },
+      {
+        "term": "92026",
+        "label": "Fall 2026",
+        "relativeOffset": 0,
+        "publication": "PUBLISHED",
+        "autoManaged": true,
+        "manualPullAllowed": false,
+        "watchable": true,
+        "unknownFields": []
+      },
+      {
+        "term": "02027",
+        "label": "Winter 2027",
+        "relativeOffset": 1,
+        "publication": "UNKNOWN",
+        "autoManaged": true,
+        "manualPullAllowed": false,
+        "watchable": true,
+        "unknownFields": []
+      },
+      {
+        "term": "T2026F",
+        "label": null,
+        "relativeOffset": 2,
+        "publication": "UNPUBLISHED",
+        "autoManaged": false,
+        "manualPullAllowed": true,
+        "watchable": false,
+        "unknownFields": [
+          "label"
+        ]
+      }
+    ]
+  },
+  "targets": [
+    {
+      "target": "92026/NB",
+      "usable": true,
+      "snapshotAvailability": "READY",
+      "workState": "IDLE",
+      "stage": null,
+      "lastCompleteAt": "2026-11-20T14:58:00Z",
+      "nextRetryAt": null,
+      "errorCode": null
+    },
+    {
+      "target": "02027/NB",
+      "usable": false,
+      "snapshotAvailability": "NO_COMPLETE_SNAPSHOT",
+      "workState": "RETRY_WAIT",
+      "stage": "CATALOG_FETCH",
+      "lastCompleteAt": null,
+      "nextRetryAt": "2026-11-20T15:01:00Z",
+      "errorCode": "CATALOG_HTTP_STATUS"
+    }
+  ],
+  "issues": [
+    {
+      "component": "CATALOG",
+      "target": "02027/NB",
+      "code": "CATALOG_FETCH_FAILED",
+      "severity": "DEGRADED",
+      "recovery": "AUTOMATIC_RETRY",
+      "retryAt": "2026-11-20T15:01:00Z"
+    }
+  ]
+}

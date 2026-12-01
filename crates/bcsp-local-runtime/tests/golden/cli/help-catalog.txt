@@ -1,0 +1,9 @@
+RBCSP.exe catalog <subjects|core-codes> [options]
+
+Commands:
+  catalog subjects    List the subject codes and names of a term, for
+                      --subject.
+  catalog core-codes  List the core curriculum codes of a term and what they
+                      stand for, for --core.
+
+RBCSP.exe help catalog <command> prints the options of one command.

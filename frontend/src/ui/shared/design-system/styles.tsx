@@ -177,6 +177,11 @@ export const BCSP_DESIGN_SYSTEM_CSS = String.raw`
   box-sizing: border-box;
 }
 
+/* The hidden attribute wins over any module display rule. */
+[hidden] {
+  display: none !important;
+}
+
 html {
   min-width: 20rem;
   background: var(--bcsp-paper);

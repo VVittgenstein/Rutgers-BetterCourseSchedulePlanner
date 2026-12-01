@@ -50,6 +50,11 @@ tools/architecture/ Product-boundary and public-surface checks
 .github/workflows/  Continuous-integration workflow
 ```
 
+The command line of the Windows local application (`RBCSP.exe help`) is the
+`cli` module of the local runtime crate, `crates/bcsp-local-runtime/src/cli/`.
+`apps/bcsp-local` passes its arguments there and starts the browser
+application only when it has none.
+
 ## Prerequisites
 
 The pinned development toolchains are:
@@ -89,6 +94,21 @@ cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
+
+Run the command-line tests of the Windows local application on their own:
+
+```bash
+cargo test -p bcsp-local-runtime --lib cli::
+cargo test -p bcsp-local-runtime --test cli_client
+cargo test -p bcsp-local --test cli_process
+```
+
+The first two compare help text, `describe` output, request bodies and summary
+projections with the files in `crates/bcsp-local-runtime/tests/golden/cli/`.
+After a deliberate change, run them with `BCSP_CLI_GOLDEN_UPDATE=1` set to
+rewrite those files, and review the difference. `cli_process` copies the built
+`bcsp-local` binary into a temporary folder and runs it there, including
+starting and stopping headless instances.
 
 The Rust release binaries embed the corresponding frontend build:
 

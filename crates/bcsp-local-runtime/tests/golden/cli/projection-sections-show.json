@@ -1,0 +1,53 @@
+{
+  "section": "92026/NB/09224",
+  "course": "92026/NB/01:198:111",
+  "title": "Intro to Computer Science",
+  "sectionNumber": "01",
+  "subtitle": null,
+  "credits": "BA",
+  "instructors": [
+    "Zoë Ñúñez",
+    "Pat Smith"
+  ],
+  "modality": "ON_CAMPUS_OR_IN_PERSON",
+  "synchronicity": "SYNC",
+  "meetings": [
+    {
+      "days": [
+        "MON",
+        "THU"
+      ],
+      "start": "10:00",
+      "end": "11:20",
+      "kind": "SCHEDULED",
+      "modality": "ON_CAMPUS_OR_IN_PERSON",
+      "campus": "CAC",
+      "building": "HH",
+      "room": "A1",
+      "unknownFields": []
+    }
+  ],
+  "examCode": "A",
+  "sessionDates": null,
+  "notes": "Meets with 01:198:112.",
+  "comments": null,
+  "permission": {
+    "addCode": "P",
+    "addDescription": "Department permission",
+    "dropCode": null,
+    "dropDescription": null
+  },
+  "open": {
+    "state": "CLOSED",
+    "observedAt": "2026-11-20T14:50:00Z",
+    "freshUntil": "2026-11-20T14:51:00Z",
+    "uncertainty": "SOURCE_UNAVAILABLE",
+    "freshAtEvaluation": false,
+    "source": "QUERY"
+  },
+  "unknownFields": [
+    "subtitle",
+    "comments",
+    "permission.dropDescription"
+  ]
+}

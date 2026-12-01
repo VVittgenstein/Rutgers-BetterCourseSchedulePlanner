@@ -2728,6 +2728,168 @@ fn catalog_reader_rejects_corrupt_timestamp_version_and_enum() {
     ));
 }
 
+/// Publishes the one-Section fixture Catalog in its own file database, runs
+/// one tampering statement through a second connection, and reopens it.
+fn tampered_catalog_database(
+    label: &str,
+    scope: &TermCampusKey,
+    sql: &str,
+) -> (TempDir, OperationalStorage) {
+    let temp = TempDir::new().expect("temp dir");
+    let path = db_path(&temp);
+    let mut storage = OperationalStorage::open(&path).expect("storage");
+    storage
+        .apply_catalog_refresh(
+            refresh_command(
+                label,
+                scope,
+                snapshot(scope, "00001", "Reader Detection"),
+                b"reader-detection",
+            ),
+            EmptySnapshotDecision::AcceptNonEmptyOrUnchangedEmpty,
+            1,
+        )
+        .expect("publish fixture");
+    drop(storage);
+    let connection = Connection::open(&path).expect("tamper connection");
+    assert_eq!(
+        connection.execute(sql, []).expect("tamper statement"),
+        1,
+        "{label}"
+    );
+    drop(connection);
+    let storage = OperationalStorage::open(&path).expect("reopen tampered database");
+    (temp, storage)
+}
+
+/// ST-23: the target and the one Section that `tampered_catalog_database`
+/// publishes in the tests below.
+fn corrupt_readers_target() -> (TermCampusKey, SectionKey) {
+    (
+        target("FALL_2026", "CORRUPT_READERS"),
+        SectionKey::try_new("FALL_2026", "CORRUPT_READERS", "00001").expect("section key"),
+    )
+}
+
+// ST-23
+#[test]
+fn forged_semantic_hash_fails_the_catalog_reader_but_not_the_serving_open_reader() {
+    let (scope, section) = corrupt_readers_target();
+
+    // Another canonical hash: only the Catalog reader recomputes it.
+    let (_hash_temp, mut storage) = tampered_catalog_database(
+        "corrupt.readers.hash",
+        &scope,
+        &format!(
+            "UPDATE catalog_targets SET accepted_semantic_hash = '{HASH_C}' \
+             WHERE target_id = 'FALL_2026/CORRUPT_READERS'"
+        ),
+    );
+    assert!(matches!(
+        storage.published_catalog_snapshot(&scope),
+        Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "accepted_semantic_hash",
+            ..
+        })
+    ));
+    let serving = storage
+        .serving_open_catalog_snapshot(&scope)
+        .expect("serving Catalog read")
+        .expect("serving Catalog");
+    assert_eq!(serving.content_version, 1);
+    assert_eq!(serving.sections, vec![section]);
+}
+
+// ST-23
+#[test]
+fn section_count_above_the_rows_fails_both_catalog_readers() {
+    let (scope, _) = corrupt_readers_target();
+
+    // A section count above the rows: both readers compare it.
+    let (_count_temp, mut storage) = tampered_catalog_database(
+        "corrupt.readers.count",
+        &scope,
+        "UPDATE catalog_targets SET section_count = section_count + 1 \
+         WHERE target_id = 'FALL_2026/CORRUPT_READERS'",
+    );
+    assert!(matches!(
+        storage.published_catalog_snapshot(&scope),
+        Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "entity counts",
+            ..
+        })
+    ));
+    assert!(matches!(
+        storage.serving_open_catalog_snapshot(&scope),
+        Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "section_count",
+            ..
+        })
+    ));
+}
+
+// ST-23
+#[test]
+fn stored_subject_code_outside_the_semantic_hash_passes_both_catalog_readers() {
+    let (scope, section) = corrupt_readers_target();
+
+    // A stored subject code outside the semantic hash: neither reader checks it.
+    let (_subject_temp, mut storage) = tampered_catalog_database(
+        "corrupt.readers.subject",
+        &scope,
+        "UPDATE catalog_course_variants SET subject_code = 'OTHER' \
+         WHERE target_id = 'FALL_2026/CORRUPT_READERS'",
+    );
+    let published = storage
+        .published_catalog_snapshot(&scope)
+        .expect("Catalog read")
+        .expect("Catalog publication");
+    assert_eq!(
+        published.snapshot.course_variants[0]
+            .subject_code
+            .as_deref(),
+        Some("OTHER")
+    );
+    let serving = storage
+        .serving_open_catalog_snapshot(&scope)
+        .expect("serving Catalog read")
+        .expect("serving Catalog");
+    assert_eq!(serving.sections, vec![section]);
+}
+
+// ST-23
+#[test]
+fn section_rows_on_another_content_version_fail_both_catalog_readers_differently() {
+    let (scope, _) = corrupt_readers_target();
+
+    // Section rows off the current version: the Catalog reader reports the
+    // version mismatch, and the serving Open reader finds no current row and
+    // reports the section count.
+    let (_version_temp, mut storage) = tampered_catalog_database(
+        "corrupt.readers.version",
+        &scope,
+        "UPDATE catalog_sections SET content_version = 2 \
+         WHERE target_id = 'FALL_2026/CORRUPT_READERS'",
+    );
+    assert!(matches!(
+        storage.published_catalog_snapshot(&scope),
+        Err(StorageError::InconsistentPublishedVersion {
+            entity_kind: "section"
+        })
+    ));
+    assert!(matches!(
+        storage.serving_open_catalog_snapshot(&scope),
+        Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "section_count",
+            ..
+        })
+    ));
+}
+
 #[test]
 fn discovery_content_v1_domain_golden_is_stable() {
     assert_eq!(

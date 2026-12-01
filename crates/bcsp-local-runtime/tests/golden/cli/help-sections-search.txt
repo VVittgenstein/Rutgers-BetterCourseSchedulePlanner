@@ -1,0 +1,309 @@
+RBCSP.exe sections search --term TERM [options]
+
+Search sections by filters, each with its course, meetings, instructors and
+open status.
+
+Sends the filters of the course search page and lists sections rather than
+courses. The values of one option are alternatives, and every option given must
+hold. Without --campus the instance searches every campus it offers for the
+term.
+
+match is MATCH when the section meets every filter, or UNCERTAIN when it stays
+in only because some of its data is not known, with those filters in
+uncertainFilters.
+
+Options:
+  --term TERM                   The term: a term ID such as 92026, current or
+                                next as the instance's term window names them,
+                                or a season and year such as fall-2026. The
+                                instance prepares the course data of the
+                                current and the next term by itself; another
+                                term of its window has data only once it is
+                                pulled in the page (TERM_NOT_PULLED until
+                                then). Required. Filter FLT-C01.
+  --campus CAMPUS               A campus to search: NB, NK or CM, in any case.
+                                Without --campus the instance searches every
+                                campus it offers for the term. Repeatable.
+                                Filter FLT-C02.
+  --subject CODE                A subject code such as 198, as RBCSP.exe
+                                catalog subjects lists them. Repeatable. Filter
+                                FLT-C03.
+  --keyword WORD                A keyword: a whole word from the keyword list
+                                of the term and campus, as RBCSP.exe filters
+                                options keyword lists it, or a course code such
+                                as 01:198:111; the case of the letters A to Z
+                                does not matter. The instance refuses any other
+                                word, a part of a listed word included, with
+                                INVALID_FILTER_OPTION. A course must contain
+                                every keyword given; a value with spaces is one
+                                keyword per word, and 32 keywords at most.
+                                Repeatable. Filter FLT-C04.
+  --course-number-band N        The hundreds of the course number, a multiple
+                                of 100: 300 for courses numbered 300 to 399.
+                                Repeatable. Filter FLT-C05.
+  --level LEVEL                 A course level, as RBCSP.exe filters options
+                                course-level lists the levels, in any case.
+                                Repeatable. Filter FLT-C06.
+  --credits MIN..MAX            Credits from MIN to MAX, both included: 3..4,
+                                ..3 or 3..; a bound may have two decimals, such
+                                as 1.5. Filter FLT-C07.
+  --core CODE                   A core curriculum code, as RBCSP.exe catalog
+                                core-codes lists them, in any case. --core-mode
+                                says whether a course needs any of them or all.
+                                Repeatable. Filter FLT-C08.
+  --core-mode any|all           Whether a course needs any of the --core codes
+                                or all of them. One of any, all. Default any.
+  --prerequisite any|has|none-reported
+      has keeps the courses that state a prerequisite, none-reported those that
+      state none, and any does not filter. A course whose prerequisite is not
+      known is left out unless --include-incomplete prerequisite is given. One
+      of any, has, none-reported. Also accepted: NONE_REPORTED for
+      none-reported. Default any. Filter FLT-C09.
+  --index INDEX                 A section index: five digits, such as 09223.
+                                Repeatable. Filter FLT-S01.
+  --open-status open|closed|unknown
+      Keep the sections whose open status is one of these values. Only fresh,
+      certain evidence decides: a section whose evidence is past its
+      freshUntil, UNKNOWN or uncertain stays in the results with match
+      UNCERTAIN and FLT-S03 in uncertainFilters, unless unknown is among the
+      values, which is the value of exactly those sections and makes them
+      match. So a section kept for open has open seats by the instance's
+      evidence only when its match.outcome is MATCH. One of open, closed,
+      unknown. Repeatable. Filter FLT-S03.
+  --modality in-person|online|hybrid
+      How a section is taught. A section whose modality is not known is left
+      out unless --include-incomplete modality is given. One of in-person,
+      online, hybrid. Also accepted: ON_CAMPUS_OR_IN_PERSON for in-person.
+      Repeatable. Filter FLT-S04a.
+  --sync sync|async|mixed       Whether a section meets at set times (sync),
+                                never at set times (async), or both (mixed). A
+                                section whose synchronicity is not known is
+                                left out unless --include-incomplete
+                                synchronicity is given. One of sync, async,
+                                mixed. Repeatable. Filter FLT-S04b.
+  --instructor NAME             An instructor's name as RBCSP.exe filters
+                                options instructor lists it. Repeatable. Filter
+                                FLT-S05.
+  --available DAY@HH:MM-HH:MM   A time the student is free, such as
+                                TUE@12:00-18:00; DAY is MON to SUN and 24:00
+                                may end a day. Every meeting with a day and
+                                times must fit inside one window on each of its
+                                days, start and end included, or the section is
+                                left out. Windows are not joined: 09:00-10:00
+                                and 10:00-11:00 do not hold a meeting from
+                                09:30 to 10:30. When all such meetings fit and
+                                another meeting has no usable times (TBA), the
+                                section stays in the results with match
+                                UNCERTAIN. A section with no meetings matches
+                                when it is asynchronous and otherwise stays
+                                with match UNCERTAIN; an asynchronous meeting
+                                always fits, and one marked optional is
+                                ignored. At most 64 windows. Repeatable. Filter
+                                FLT-S06.
+  --location LOCATION           A meeting location, as RBCSP.exe filters
+                                options meeting-location lists them, in any
+                                case. Every meeting a student travels to must
+                                be at one of the locations given, or the
+                                section is left out; online and remote meetings
+                                do not count, and one marked optional is
+                                ignored. A section with no meeting elsewhere
+                                stays in the results with match UNCERTAIN when
+                                a meeting has no location data, or it is not
+                                known whether it is attended in person. A
+                                section with no meetings matches when it is
+                                taught online and otherwise stays with match
+                                UNCERTAIN. Repeatable. Filter FLT-S07.
+  --exam CODE                   An exam code, as RBCSP.exe filters options
+                                exam-code lists them, in any case. Repeatable.
+                                Filter FLT-S09.
+  --permission any|required|not-required
+      required keeps the sections that need a special permission number to add,
+      not-required those that do not, and any does not filter. One of any,
+      required, not-required. Also accepted: NOT_REQUIRED for not-required.
+      Default any. Filter FLT-S10.
+  --include-incomplete FILTERS  Keep, with match UNCERTAIN, the results whose
+                                prerequisite, modality or synchronicity is not
+                                known instead of leaving them out, for the
+                                filters named, separated by commas. One or more
+                                of prerequisite, modality, synchronicity,
+                                separated by commas. Repeatable.
+  --sort FIELD[:asc|desc]       The order: the section index, the section
+                                number, the course code, or the open status,
+                                ascending (asc) or descending (desc). open:desc
+                                lists OPEN sections first and CLOSED ones last.
+                                Without a direction, open and OPEN_STATUS sort
+                                descending and the others ascending. Sections
+                                that match every filter come first. One of
+                                index:asc, index:desc, number:asc, number:desc,
+                                course:asc, course:desc, open:desc, open:asc.
+                                Also accepted: index for index:asc,
+                                SECTION_INDEX for index:asc,
+                                SECTION_INDEX:ASCENDING for index:asc,
+                                SECTION_INDEX:DESCENDING for index:desc, number
+                                for number:asc, SECTION_NUMBER for number:asc,
+                                SECTION_NUMBER:ASCENDING for number:asc,
+                                SECTION_NUMBER:DESCENDING for number:desc,
+                                course for course:asc, COURSE_IDENTIFIER for
+                                course:asc, COURSE_IDENTIFIER:ASCENDING for
+                                course:asc, COURSE_IDENTIFIER:DESCENDING for
+                                course:desc, open for open:desc, OPEN_STATUS
+                                for open:desc, OPEN_STATUS:DESCENDING for
+                                open:desc, OPEN_STATUS:ASCENDING for open:asc.
+                                Default index:asc.
+  --page N                      The page of results to return, from 1. Default
+                                1. From 1 to 1000000.
+  --page-size N                 How many results a page holds; the instance
+                                accepts 1 to 200. Default 20. From 1 to 200.
+
+Global options:
+  --view summary|full       summary keeps the fields a caller needs, every
+                            open-status time included; full prints the
+                            instance's data unchanged. One of summary, full.
+                            Default summary.
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --no-start                Fail with INSTANCE_NOT_RUNNING instead of starting
+                            an instance when none is running.
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --wait-ready DURATION     How long to keep asking, every 2 seconds, while the
+                            instance is still listing the terms and campuses
+                            Rutgers offers or preparing the course data a
+                            command needs. A term the instance prepares only
+                            once it is pulled in the page is not waited for.
+                            --timeout still bounds the whole command. Default
+                            30s. From 0s to 24h.
+  --max-bytes N             The largest JSON document the command writes. A
+                            longer list loses whole items from its end and says
+                            so in truncated; any other longer result fails with
+                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
+                            67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  Summary: data {page: {page, pageSize, total, totalPages}, items: [{section,
+  course, title, sectionNumber, credits, instructors, modality, synchronicity,
+  meetings: [{days, start, end, kind, modality, campus, building, room,
+  unknownFields}], open, match: {outcome, uncertainFilters}, unknownFields}]},
+  and truncated when --max-bytes left items out. credits is written in decimal
+  as the browser page shows it, 4 for the course data's 4_0 and 1.5 for 1_5,
+  and a value of another form, such as BA, as the course data has it. Full: the
+  instance's SectionQueryResponseV1 unchanged, with credits in the course
+  data's form, such as 4_0.
+
+Maps to:
+  - POST /api/v1/query/sections
+  - GET /api/v1/service/status first when TERM is current or next, and after an
+    answer that the term, a campus or its data is not ready, to tell whether
+    waiting can help
+
+Examples:
+  RBCSP.exe sections search --term current --subject 198 --open-status open
+  RBCSP.exe sections search --term 92026 --available TUE@12:00-18:00
+
+Error codes:
+  USAGE_ERROR                     Exit 2. Correct the argument named in details
+                                  and repeat the command; RBCSP.exe help
+                                  <command> lists every option.
+  INSTANCE_NOT_RUNNING            Exit 3. No instance is running and --no-start
+                                  was given; run RBCSP.exe instance start, or
+                                  repeat the command without --no-start.
+  INSTANCE_START_FAILED           Exit 3. The headless instance could not be
+                                  launched through powershell.exe; start
+                                  RBCSP.exe yourself, or run RBCSP.exe serve
+                                  --headless as a background job, then repeat
+                                  the command.
+  INSTANCE_START_TIMEOUT          Exit 3. The instance did not answer before
+                                  the start timeout and may still be starting;
+                                  run RBCSP.exe instance status after
+                                  retryAfterSeconds, or repeat the command with
+                                  a longer --start-timeout.
+  INSTANCE_UNREACHABLE            Exit 3. The instance stopped answering; run
+                                  RBCSP.exe instance status, then repeat the
+                                  command.
+  INSTANCE_EXITED                 Exit 3. The instance exited while the command
+                                  ran; repeat the command, which starts a new
+                                  instance unless --no-start is given.
+  MALFORMED_REQUEST (shared)      Exit 4. The instance refused the request
+                                  itself; with httpStatus 403 or 421 the
+                                  instance changed while the command ran and
+                                  repeating it can succeed; otherwise compare
+                                  RBCSP.exe version with RBCSP.exe instance
+                                  status and run RBCSP.exe instance stop when
+                                  the releases differ.
+  INVALID_FILTER (shared)         Exit 4. The request was refused as given: the
+                                  term must be one RBCSP.exe service status
+                                  lists in termWindow.visibleTerms with
+                                  publication PUBLISHED, the campus NB, NK or
+                                  CM and one Rutgers lists for that term, and
+                                  every filter value in a form RBCSP.exe help
+                                  <command> describes; correct it and repeat
+                                  the command.
+  INVALID_FILTER_OPTION (shared)  Exit 4. A filter value is not offered in that
+                                  term and campus; look it up with RBCSP.exe
+                                  filters options, or RBCSP.exe catalog
+                                  subjects or catalog core-codes, and repeat
+                                  the command with a value they list.
+  TERM_NOT_OFFERED                Exit 4. The instance's listing of terms and
+                                  campuses has no campus for the term: it is
+                                  outside the term window, or Rutgers has not
+                                  published it. Repeat the command with a term
+                                  RBCSP.exe service status lists in
+                                  termWindow.visibleTerms with publication
+                                  PUBLISHED.
+  TERM_NOT_PULLED                 Exit 4. The term in details is one the
+                                  instance prepares only once it is pulled
+                                  (autoManaged false in RBCSP.exe service
+                                  status), and nothing is downloading its data,
+                                  so waiting does not help. Ask the person to
+                                  pull it with the Pull button of the term in
+                                  the RBCSP page and repeat the command once
+                                  service status reports its targets usable, or
+                                  choose the current or the next term.
+  CATALOG_NOT_READY (shared)      Exit 6. Course data for the term is not
+                                  downloaded yet; RBCSP.exe service status
+                                  shows its progress. Wait retryAfterSeconds
+                                  and repeat the command.
+  SEARCH_DATA_NOT_READY (shared)  Exit 6. Search data for the targets in
+                                  details is still being prepared; RBCSP.exe
+                                  service status shows its progress. Wait
+                                  retryAfterSeconds, repeat the command with a
+                                  longer --wait-ready, or name with --campus
+                                  only campuses whose targets service status
+                                  reports usable.
+  DISCOVERY_NOT_READY             Exit 6. The instance has not yet listed the
+                                  terms and campuses Rutgers offers, as only
+                                  happens in a data folder that has never had
+                                  such a listing, and serves no term until it
+                                  has; RBCSP.exe service status shows
+                                  discovery.availability. Wait
+                                  retryAfterSeconds, or repeat the command with
+                                  a longer --wait-ready; while
+                                  discovery.errorCode is set, its attempts to
+                                  list them are failing.
+  UPSTREAM_UNAVAILABLE (shared)   Exit 6. The instance could not serve the data
+                                  right now, for example while it rebuilds its
+                                  search snapshot; wait retryAfterSeconds and
+                                  repeat the command.
+  INTERNAL_ERROR (shared)         Exit 1. The instance failed while answering;
+                                  repeat the command once, and report the
+                                  traceId if it fails again.
+  OUTPUT_TOO_LARGE                Exit 4. The result is larger than
+                                  --max-bytes; repeat the command with a larger
+                                  --max-bytes, or ask for less: a smaller
+                                  --page-size or --limit, or the summary view.
+  RESPONSE_MALFORMED              Exit 1. The instance answered in a form this
+                                  RBCSP.exe cannot decode, which happens when
+                                  RBCSP.exe was replaced while an older
+                                  instance kept running; run RBCSP.exe instance
+                                  stop, or end the RBCSP process if that fails
+                                  too, then repeat the command.
+  INTERNAL                        Exit 1. The command line failed unexpectedly;
+                                  report message together with the output of
+                                  RBCSP.exe version.

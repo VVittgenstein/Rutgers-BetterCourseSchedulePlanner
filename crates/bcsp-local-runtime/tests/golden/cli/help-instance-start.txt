@@ -1,0 +1,80 @@
+RBCSP.exe instance start [options]
+
+Make sure an instance is running, starting a headless one if none is.
+
+Uses the instance that is already running, whatever its mode. When none is,
+starts RBCSP.exe serve --headless in the background without opening a browser,
+then asks every 100 ms until it answers or the start timeout passes. One call
+starts at most one instance, and none once the start timeout has passed; when
+several calls start at once, one instance wins and every call reports it.
+
+A headless instance exits by itself once it has had no page, no watch
+connection and no API request (a request to a path under /api/) for its idle
+period. Every command that reaches it, instance status included, is an API
+request and starts that period again.
+
+Options:
+  --idle-exit DURATION  The idle period of an instance this call starts. An
+                        instance that is already running keeps its own. Default
+                        10m. From 5s to 24h.
+
+Global options:
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --max-bytes N             The largest JSON document the command writes. A
+                            longer list loses whole items from its end and says
+                            so in truncated; any other longer result fails with
+                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
+                            67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  data: the fields of instance status for the running instance, plus
+  launchedByThisCall and waitedMilliseconds. When the start timeout passes
+  first: INSTANCE_START_TIMEOUT, exit 3, with data {launchedByThisCall}; an
+  instance this call launched may still finish starting.
+
+Maps to:
+  - The discovery of instance status
+  - Windows: powershell.exe -NoProfile -NonInteractive -Command Start-Process
+    RBCSP.exe serve --headless -WindowStyle Hidden
+  - Other systems: RBCSP.exe serve --headless in a new process group with null
+    standard streams
+  - GET /api/v1/local/instance until lifecycle is RUNNING
+
+Examples:
+  RBCSP.exe instance start
+  RBCSP.exe instance start --idle-exit 30m --start-timeout 90s
+
+Error codes:
+  USAGE_ERROR             Exit 2. Correct the argument named in details and
+                          repeat the command; RBCSP.exe help <command> lists
+                          every option.
+  INSTANCE_START_FAILED   Exit 3. The headless instance could not be launched
+                          through powershell.exe; start RBCSP.exe yourself, or
+                          run RBCSP.exe serve --headless as a background job,
+                          then repeat the command.
+  INSTANCE_START_TIMEOUT  Exit 3. The instance did not answer before the start
+                          timeout and may still be starting; run RBCSP.exe
+                          instance status after retryAfterSeconds, or repeat
+                          the command with a longer --start-timeout.
+  RESPONSE_MALFORMED      Exit 1. The instance answered in a form this
+                          RBCSP.exe cannot decode, which happens when RBCSP.exe
+                          was replaced while an older instance kept running;
+                          run RBCSP.exe instance stop, or end the RBCSP process
+                          if that fails too, then repeat the command.
+  OUTPUT_TOO_LARGE        Exit 4. The result is larger than --max-bytes; repeat
+                          the command with a larger --max-bytes, or ask for
+                          less: a smaller --page-size or --limit, or the
+                          summary view.
+  INTERNAL                Exit 1. The command line failed unexpectedly; report
+                          message together with the output of RBCSP.exe
+                          version.

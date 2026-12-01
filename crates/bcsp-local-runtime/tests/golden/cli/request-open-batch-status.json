@@ -1,0 +1,35 @@
+[
+  {
+    "contractVersion": 1,
+    "batch": {
+      "term": "92026",
+      "campus": "NB"
+    },
+    "sectionKeys": [
+      {
+        "term": "92026",
+        "campus": "NB",
+        "index": "09223"
+      },
+      {
+        "term": "92026",
+        "campus": "NB",
+        "index": "09224"
+      }
+    ]
+  },
+  {
+    "contractVersion": 1,
+    "batch": {
+      "term": "92026",
+      "campus": "NK"
+    },
+    "sectionKeys": [
+      {
+        "term": "92026",
+        "campus": "NK",
+        "index": "00010"
+      }
+    ]
+  }
+]

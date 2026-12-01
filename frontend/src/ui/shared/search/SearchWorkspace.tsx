@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
 import { ActionButton, StatePanel } from '../design-system';
-import { isMessageKey } from '../i18n/contract';
+import { isMessageKey, type MessageKey } from '../i18n/contract';
 import { filterSerializationIssueMessageKeys } from '../i18n/presenter';
 import { useBcspI18n } from '../i18n/runtime';
 import {
@@ -14,9 +23,11 @@ import {
   isSearchDataReady,
   serializeFilterRequestV1,
   toFilterRequestV1,
+  type ApiErrorCode,
   type ApiErrorDetail,
   type CourseDetailResponseV1,
   type CourseGroupKey,
+  type CourseQueryRequestV1,
   type DynamicFilterInvalidValueV3,
   type FilterFieldId,
   type FilterSerializationIssue,
@@ -68,19 +79,44 @@ type QueryState =
     readonly kind: 'INVALID_OPTION';
     readonly invalidValues: readonly DynamicFilterInvalidValueV3[];
   }
-  | { readonly kind: 'ERROR' }
+  | {
+    readonly kind: 'ERROR';
+    readonly failure: RequestFailure;
+    /** Null only when the failure came before a request existed. */
+    readonly retry: SearchRetry | null;
+  }
   | { readonly kind: 'NOT_READY' }
   | { readonly kind: 'COURSES' };
+
+/** What a failed product request lets a panel say and when it may be retried. */
+interface RequestFailure {
+  /** The API error code, when the response carried an error envelope. */
+  readonly code: ApiErrorCode | null;
+  /** The envelope's message key, kept only when the shared catalog has it. */
+  readonly messageKey: MessageKey | null;
+  /**
+   * monotonicNow() milliseconds before which Retry stays disabled (RATE_LIMITED with
+   * RETRY_AFTER_SECONDS). Setting the wall clock back cannot stretch the wait.
+   */
+  readonly retryAt: number | null;
+}
+
+/** The submitted request that failed and the definition it was built from. */
+interface SearchRetry {
+  readonly definition: FilterStateV1;
+  readonly request: CourseQueryRequestV1;
+}
 
 type CourseDetailState =
   | { readonly kind: 'CLOSED' }
   | { readonly kind: 'LOADING' }
-  | { readonly kind: 'ERROR' }
+  | { readonly kind: 'ERROR'; readonly failure: RequestFailure; readonly key: CourseGroupKey }
   | { readonly kind: 'READY'; readonly response: CourseDetailResponseV1 };
 
 type SectionDetailState =
   | { readonly kind: 'LOADING' }
-  | { readonly kind: 'ERROR' }
+  /** `failure` is null when the address itself is malformed and no request was made. */
+  | { readonly kind: 'ERROR'; readonly failure: RequestFailure | null }
   | { readonly kind: 'READY'; readonly response: SectionDetailResponseV1 };
 
 interface CourseDetailReturnTarget {
@@ -294,12 +330,100 @@ function parseSectionRoute(pathname: string): SectionKey | null | 'INVALID' {
   }
 }
 
+/** The wait a RETRY_AFTER_SECONDS detail names, in whole seconds (0 when none). */
+function retryAfterSeconds(details: readonly ApiErrorDetail[]): number {
+  for (const detail of details) {
+    // The envelope check guarantees an array, not the shape of each entry.
+    if (typeof detail !== 'object' || detail === null) continue;
+    if (detail.kind === 'RETRY_AFTER_SECONDS' && Number.isFinite(detail.seconds) && detail.seconds > 0) {
+      return Math.ceil(detail.seconds);
+    }
+  }
+  return 0;
+}
+
+/** Milliseconds on the page's monotonic clock, which the wall clock cannot set back. */
+function monotonicNow(): number {
+  return globalThis.performance.now();
+}
+
+function requestFailure(error: unknown): RequestFailure {
+  const body = error instanceof ProductClientError ? error.apiError?.error : undefined;
+  if (body === undefined) return { code: null, messageKey: null, retryAt: null };
+  const waitSeconds = body.code === 'RATE_LIMITED' ? retryAfterSeconds(body.details) : 0;
+  return {
+    code: body.code,
+    messageKey: isMessageKey(body.messageKey) ? body.messageKey : null,
+    retryAt: waitSeconds > 0 ? monotonicNow() + waitSeconds * 1000 : null,
+  };
+}
+
+/**
+ * Section route failure text. Only a malformed address (`failure` null: no request
+ * was made) says the address is invalid. A failed request names the two Section
+ * identity codes, else its catalog message key, else the generic error.internal.
+ */
+function sectionFailureMessageKey(failure: RequestFailure | null): MessageKey {
+  if (failure === null) return 'search.direct_route_error';
+  if (failure.code === 'SECTION_NOT_FOUND') return 'error.section_not_found';
+  if (failure.code === 'INVALID_SECTION_KEY') return 'error.invalid_section_key';
+  return failure.messageKey ?? 'error.internal';
+}
+
+/** Whole seconds left until `deadline` (monotonicNow() milliseconds), recounted every second. */
+function useSecondsUntil(deadline: number | null): number {
+  const [now, setNow] = useState(monotonicNow);
+  useEffect(() => {
+    if (deadline === null) return undefined;
+    const timer = setInterval(() => {
+      const current = monotonicNow();
+      setNow(current);
+      if (current >= deadline) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [deadline]);
+  return deadline === null ? 0 : Math.max(0, Math.ceil((deadline - now) / 1000));
+}
+
+/**
+ * Retry for a failed request. While a RATE_LIMITED wait runs the button is
+ * disabled and shows the seconds left; that count is aria-hidden because it
+ * changes every second inside an alert, which would otherwise be re-announced.
+ */
+function RetryAction({
+  onRetry,
+  retryAt,
+}: {
+  readonly onRetry: () => void;
+  readonly retryAt: number | null;
+}) {
+  const i18n = useBcspI18n();
+  const remaining = useSecondsUntil(retryAt);
+  return (
+    <ActionButton disabled={remaining > 0} onClick={onRetry} tone="accent">
+      {i18n.t('action.retry')}
+      {remaining > 0 ? (
+        <span aria-hidden="true">
+          {i18n.t('search.retry_wait', { seconds: i18n.formatNumber(remaining) })}
+        </span>
+      ) : null}
+    </ActionButton>
+  );
+}
+
 function SearchState({
+  failure,
   kind,
   message,
+  onBack,
+  onRetry,
 }: {
+  readonly failure?: RequestFailure | undefined;
   readonly kind: QueryState['kind'];
   readonly message?: string | undefined;
+  /** Shown for a failed course detail: back to the result list it was opened from. */
+  readonly onBack?: (() => void) | undefined;
+  readonly onRetry?: (() => void) | undefined;
 }) {
   const { t } = useBcspI18n();
   if (kind === 'COURSES') return null;
@@ -312,7 +436,12 @@ function SearchState({
       />
     );
   }
-  const compact = (state: 'loading' | 'empty' | 'error', heading: string, detail: string) => (
+  const compact = (
+    state: 'loading' | 'empty' | 'error',
+    heading: string,
+    detail: string,
+    actions?: ReactNode,
+  ) => (
     <section
       aria-busy={state === 'loading' || undefined}
       aria-live={state === 'error' ? 'assertive' : 'polite'}
@@ -327,6 +456,7 @@ function SearchState({
         <h4>{heading}</h4>
         <span>{detail}</span>
       </span>
+      {actions === undefined ? null : <div className="bcsp-search-state__actions">{actions}</div>}
     </section>
   );
   if (kind === 'LOADING') {
@@ -336,7 +466,21 @@ function SearchState({
     return compact('error', t('search.validation_title'), message ?? t('search.validation_body'));
   }
   if (kind === 'ERROR') {
-    return compact('error', t('search.error_title'), t('search.error_body'));
+    return compact(
+      'error',
+      t('search.error_title'),
+      t(failure?.messageKey ?? 'search.error_body'),
+      onBack === undefined && onRetry === undefined ? undefined : (
+        <>
+          {onBack === undefined ? null : (
+            <ActionButton onClick={onBack}>{t('search.back_to_results')}</ActionButton>
+          )}
+          {onRetry === undefined ? null : (
+            <RetryAction onRetry={onRetry} retryAt={failure?.retryAt ?? null} />
+          )}
+        </>
+      ),
+    );
   }
   if (kind === 'NOT_READY') {
     return compact('loading', t('app.loading_title'), t('service.search_not_ready'));
@@ -364,18 +508,26 @@ function DirectSectionRoute({
   readonly runtime: ProductRuntimePort;
   readonly sectionKey: SectionKey | 'INVALID';
 }) {
-  const { t } = useBcspI18n();
-  const { navigate } = useAppRouter();
+  const i18n = useBcspI18n();
+  const { t } = i18n;
+  const { navigate, returnTo } = useAppRouter();
   const [state, setState] = useState<SectionDetailState>(() =>
-    sectionKey === 'INVALID' ? { kind: 'ERROR' } : { kind: 'LOADING' },
+    sectionKey === 'INVALID' ? { kind: 'ERROR', failure: null } : { kind: 'LOADING' },
   );
+  // Retry re-runs the request effect for the same Section.
+  const [attempt, setAttempt] = useState(0);
+  // Retry's own panel gives way to the loading panel, which drops keyboard focus to
+  // <body>. Once the retried request settles, focus that is still lost moves to this
+  // route's heading; a control the user moved to in the meantime keeps it.
+  const focusAfterRetry = useRef(false);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   const identity = sectionKey === 'INVALID'
     ? sectionKey
     : `${sectionKey.term}\u0000${sectionKey.campus}\u0000${sectionKey.index}`;
 
   useEffect(() => {
     if (sectionKey === 'INVALID') {
-      setState({ kind: 'ERROR' });
+      setState({ kind: 'ERROR', failure: null });
       return undefined;
     }
     const abort = new AbortController();
@@ -384,23 +536,46 @@ function DirectSectionRoute({
       { contractVersion: 3, key: sectionKey },
       abort.signal,
     ).then((response) => {
-      setState({ kind: 'READY', response });
-    }).catch(() => {
-      if (!abort.signal.aborted) setState({ kind: 'ERROR' });
+      if (!abort.signal.aborted) setState({ kind: 'READY', response });
+    }).catch((error: unknown) => {
+      if (!abort.signal.aborted) setState({ kind: 'ERROR', failure: requestFailure(error) });
     });
     return () => abort.abort();
-  }, [identity, runtime]);
+  }, [attempt, identity, runtime]);
+
+  useEffect(() => {
+    // Another Section address is not the request that was retried.
+    focusAfterRetry.current = false;
+  }, [identity]);
+
+  useEffect(() => {
+    if (state.kind === 'LOADING' || !focusAfterRetry.current) return;
+    focusAfterRetry.current = false;
+    const active = globalThis.document?.activeElement ?? null;
+    if (active !== null && active !== globalThis.document?.body && active.isConnected) return;
+    headingRef.current?.focus({ preventScroll: true });
+  }, [state.kind]);
 
   return (
     <div className="bcsp-search-workspace" data-detail-route="true">
       <SearchWorkspaceStyles />
       <section className="bcsp-search-workspace__results">
         <div className="bcsp-search-workspace__detail-actions">
-          <RouterLink className="bcsp-search-workspace__back" to="/">
+          {/* Entered from the course results, this steps back to them (no new entry,
+              scroll restored); opened directly, it navigates to /. */}
+          <RouterLink className="bcsp-search-workspace__back" returning to="/">
             <span aria-hidden="true">←</span> {t('search.back_to_courses')}
           </RouterLink>
-          <p className="bcsp-search-workspace__route-meta">/sections/term/campus/index</p>
+          {sectionKey === 'INVALID' ? null : (
+            <p className="bcsp-search-workspace__route-meta">
+              {`${deterministicTermLabel(sectionKey.term, i18n)} · ${sectionKey.campus} · ${sectionKey.index}`}
+            </p>
+          )}
         </div>
+        {/* Focus target after Retry, like #bcsp-search-results-title in the Course workspace. */}
+        <h3 className="bcsp-visually-hidden" ref={headingRef} tabIndex={-1}>
+          {t('search.section_detail_title')}
+        </h3>
         {state.kind === 'LOADING' ? (
           <div className="bcsp-search-workspace__state">
             <StatePanel detail={t('search.loading_body')} heading={t('search.section_detail_title')} kind="loading" />
@@ -408,8 +583,28 @@ function DirectSectionRoute({
         ) : state.kind === 'ERROR' ? (
           <div className="bcsp-search-workspace__state">
             <StatePanel
-              action={<ActionButton onClick={() => navigate('/')} tone="accent">{t('action.back')}</ActionButton>}
-              detail={t('search.direct_route_error')}
+              action={(
+                <>
+                  {/* One primary action per panel: Retry when a request failed,
+                      Back when the address itself is malformed. */}
+                  <ActionButton
+                    onClick={() => returnTo('/')}
+                    tone={state.failure === null ? 'accent' : 'default'}
+                  >
+                    {t('action.back')}
+                  </ActionButton>
+                  {state.failure === null ? null : (
+                    <RetryAction
+                      onRetry={() => {
+                        focusAfterRetry.current = true;
+                        setAttempt((count) => count + 1);
+                      }}
+                      retryAt={state.failure.retryAt}
+                    />
+                  )}
+                </>
+              )}
+              detail={t(sectionFailureMessageKey(state.failure))}
               heading={t('search.section_detail_title')}
               kind="error"
             />
@@ -587,15 +782,12 @@ function SearchWorkspaceController({
     results.scrollIntoView?.({ behavior: 'auto', block: 'start' });
   }, [courseDetail.kind, query.kind]);
 
-  const runSearch = useCallback(async (
-    page = 1,
-    fromSuccessfulRequest = false,
-    overrideFilters?: FilterStateV1,
+  /** Submits one Course query. `buildRequest` runs inside the try so a filter
+   * serialization failure lands in the same validation path as before. */
+  const executeSearch = useCallback(async (
+    buildRequest: () => CourseQueryRequestV1,
+    definition: FilterStateV1,
   ) => {
-    if (!searchDataReady || (!fromSuccessfulRequest && !searchAvailable)) {
-      setQuery({ kind: 'NOT_READY' });
-      return;
-    }
     searchAbort.current?.abort();
     detailAbort.current?.abort();
     const abort = new AbortController();
@@ -603,18 +795,9 @@ function SearchWorkspaceController({
     pendingFocus.current = 'OUTPUT';
     setCourseDetail({ kind: 'CLOSED' });
     setQuery({ kind: 'LOADING' });
-    // The `filters` closure is stale right after setDraftFilters, so a
-    // relaxation passes the definition it just dispatched.
-    const definition = overrideFilters ?? filters;
+    let request: CourseQueryRequestV1 | null = null;
     try {
-      const successfulRequest = session.state.lastSuccessfulRequest;
-      const request = fromSuccessfulRequest && successfulRequest !== null
-        ? {
-          ...successfulRequest,
-          page: { ...successfulRequest.page, page },
-          sort: { ...successfulRequest.sort },
-        }
-        : createCourseQueryRequestV1(definition, { page, pageSize: 25 });
+      request = buildRequest();
       session.recordSubmission(request);
       const response = await runtime.product.searchCourses(request, abort.signal);
       if (!abort.signal.aborted && searchAbort.current === abort) {
@@ -633,22 +816,69 @@ function SearchWorkspaceController({
               kind: 'INVALID_OPTION',
               invalidValues: invalidOptionValues(error.apiError?.error.details ?? [], definition),
             }
-            : { kind: 'ERROR' });
+            : {
+              kind: 'ERROR',
+              failure: requestFailure(error),
+              retry: request === null ? null : { definition, request },
+            });
     }
+  }, [runtime, session.recordSubmission, session.recordSuccess]);
+
+  const runSearch = useCallback(async (
+    page = 1,
+    fromSuccessfulRequest = false,
+    overrideFilters?: FilterStateV1,
+  ) => {
+    if (!searchDataReady || (!fromSuccessfulRequest && !searchAvailable)) {
+      setQuery({ kind: 'NOT_READY' });
+      return;
+    }
+    // The `filters` closure is stale right after setDraftFilters, so a
+    // relaxation passes the definition it just dispatched.
+    const definition = overrideFilters ?? filters;
+    const successfulRequest = session.state.lastSuccessfulRequest;
+    await executeSearch(() => (fromSuccessfulRequest && successfulRequest !== null
+      ? {
+        ...successfulRequest,
+        page: { ...successfulRequest.page, page },
+        sort: { ...successfulRequest.sort },
+      }
+      : createCourseQueryRequestV1(definition, { page, pageSize: 25 })), definition);
   }, [
+    executeSearch,
     filters,
-    runtime,
     searchAvailable,
     searchDataReady,
-    session.recordSubmission,
-    session.recordSuccess,
     session.state.lastSuccessfulRequest,
   ]);
 
-  const openCourseDetail = useCallback((key: CourseGroupKey) => {
+  /** Retry from the failure panel: the same request that failed, submitted again. */
+  const retryFailedSearch = useCallback((retry: SearchRetry) => {
+    if (!searchDataReady) {
+      setQuery({ kind: 'NOT_READY' });
+      return;
+    }
+    void executeSearch(() => retry.request, retry.definition);
+  }, [executeSearch, searchDataReady]);
+
+  /** Fetches course detail for `key`; the return target is left as it is. */
+  const loadCourseDetail = useCallback((key: CourseGroupKey) => {
     detailAbort.current?.abort();
     const abort = new AbortController();
     detailAbort.current = abort;
+    pendingFocus.current = 'OUTPUT';
+    setCourseDetail({ kind: 'LOADING' });
+    void runtime.product.courseDetail(
+      { contractVersion: 3, key },
+      abort.signal,
+    ).then((response) => {
+      if (!abort.signal.aborted) setCourseDetail({ kind: 'READY', response });
+    }).catch((error: unknown) => {
+      if (!abort.signal.aborted) setCourseDetail({ kind: 'ERROR', failure: requestFailure(error), key });
+    });
+  }, [runtime]);
+
+  const openCourseDetail = useCallback((key: CourseGroupKey) => {
     const results = resultsRef.current;
     const activeElement = globalThis.document?.activeElement;
     const resultButtons = results === null
@@ -662,17 +892,14 @@ function SearchWorkspaceController({
       element: trigger,
       key,
     };
-    pendingFocus.current = 'OUTPUT';
-    setCourseDetail({ kind: 'LOADING' });
-    void runtime.product.courseDetail(
-      { contractVersion: 3, key },
-      abort.signal,
-    ).then((response) => {
-      if (!abort.signal.aborted) setCourseDetail({ kind: 'READY', response });
-    }).catch(() => {
-      if (!abort.signal.aborted) setCourseDetail({ kind: 'ERROR' });
-    });
-  }, [runtime]);
+    loadCourseDetail(key);
+  }, [loadCourseDetail]);
+
+  /** Back to the result list; focus returns to the control that opened the detail. */
+  const closeCourseDetail = useCallback(() => {
+    pendingFocus.current = 'COURSE_TRIGGER';
+    setCourseDetail({ kind: 'CLOSED' });
+  }, []);
 
   const loadFilterOptions = useCallback((
     field: FilterOptionsFieldV2,
@@ -793,26 +1020,41 @@ function SearchWorkspaceController({
     setCourseDetail({ kind: 'CLOSED' });
     void runSearch(1, false, next);
   }, [filters, onFiltersChange, runSearch, session.setDraftFilters]);
+  const searchFailure = query.kind === 'ERROR' ? query.failure : undefined;
+  const failedSearch = query.kind === 'ERROR' ? query.retry : null;
+  const searchFeedback = (
+    <SearchState
+      failure={searchFailure}
+      kind={query.kind}
+      message={queryMessage}
+      onRetry={failedSearch === null ? undefined : () => retryFailedSearch(failedSearch)}
+    />
+  );
   const retainedFeedback = query.kind === 'ERROR'
     || query.kind === 'NOT_READY'
     || query.kind === 'VALIDATION_ERROR'
     || query.kind === 'INVALID_OPTION'
-    ? <SearchState kind={query.kind} message={queryMessage} />
+    ? searchFeedback
     : null;
 
   let results;
   if (courseDetail.kind === 'LOADING') {
     results = <SearchState kind="LOADING" />;
   } else if (courseDetail.kind === 'ERROR') {
-    results = <SearchState kind="ERROR" />;
+    const failedCourse = courseDetail.key;
+    results = (
+      <SearchState
+        failure={courseDetail.failure}
+        kind="ERROR"
+        onBack={closeCourseDetail}
+        onRetry={() => loadCourseDetail(failedCourse)}
+      />
+    );
   } else if (courseDetail.kind === 'READY') {
     results = (
       <>
         <div className="bcsp-search-workspace__detail-actions">
-          <ActionButton onClick={() => {
-            pendingFocus.current = 'COURSE_TRIGGER';
-            setCourseDetail({ kind: 'CLOSED' });
-          }} tone="quiet">
+          <ActionButton onClick={closeCourseDetail} tone="quiet">
             <span aria-hidden="true">←</span> {i18n.t('action.back')}
           </ActionButton>
           <p className="bcsp-search-workspace__route-meta">{i18n.t('search.course_detail_title')}</p>
@@ -827,7 +1069,7 @@ function SearchWorkspaceController({
       </>
     );
   } else if (retainedResponse === null) {
-    results = <SearchState kind={query.kind} message={queryMessage} />;
+    results = searchFeedback;
   } else if (empty) {
     results = (
       <>
@@ -860,10 +1102,15 @@ function SearchWorkspaceController({
   return (
     <>
     {directSection === null ? null : <DirectSectionRoute runtime={runtime} sectionKey={directSection} />}
+    {/*
+      The Course workspace stays mounted under a Section route so the rail scroll,
+      results page, and Section disclosures survive the round trip. `hidden` sits on
+      this unclassed wrapper because .bcsp-search-workspace sets its own display.
+    */}
+    <div hidden={directSection !== null}>
     <div
       className="bcsp-search-workspace"
       data-search-mode="courses"
-      hidden={directSection !== null}
     >
       <SearchWorkspaceStyles />
       <section
@@ -993,6 +1240,7 @@ function SearchWorkspaceController({
         </div>
       </section>
       <SearchControlMotionStyles />
+    </div>
     </div>
     </>
   );
