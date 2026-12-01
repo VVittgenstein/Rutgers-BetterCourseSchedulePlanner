@@ -2,6 +2,7 @@
 .gitignore
 .githooks/
 .github/
+!.github/workflows/s3-verify.yml
 .node-version
 Cargo.lock
 Cargo.toml
@@ -9,9 +10,9 @@ LICENSE
 README.md
 apps/
 crates/
-deny.toml
 deploy/
 frontend/
 packaging/
 rust-toolchain.toml
 tools/
+!tools/s3/

@@ -121,15 +121,13 @@ cargo build --release --locked --bin bcsp-server
 
 The source tree above shows where each area lives. Tests sit next to the code
 they cover: Rust tests in the crates' `src/` and `tests/` folders, frontend
-tests in `frontend/tests/`, and tool, deployment and packaging tests in
-`tools/s3/test/`, `deploy/public/tests/` and `packaging/tests/`. Guard
-self-tests are the `*.test.mjs` files under `frontend/tools/` and
-`tools/architecture/`.
+tests in `frontend/tests/`, and deployment and packaging tests in
+`deploy/public/tests/` and `packaging/tests/`. Guard self-tests are the
+`*.test.mjs` files under `frontend/tools/` and `tools/architecture/`.
 
 Source changes run product tests, type checks, both frontend builds, and Rust
-boundary checks on Linux and Windows in `product-verify.yml`. Offline S3 analyzer
-changes run their own suite in `s3-verify.yml`; packaging and deployment checks
-remain in `public-ops.yml`.
+boundary checks on Linux and Windows in `product-verify.yml`; packaging and
+deployment checks remain in `public-ops.yml`.
 
 Start either frontend target with Vite:
 
