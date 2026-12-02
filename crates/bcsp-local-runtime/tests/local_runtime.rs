@@ -97,9 +97,12 @@ impl TestDirectory {
     }
 }
 
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        cleanup::remove_directory(&self.0);
     }
 }
 
@@ -249,6 +252,7 @@ fn local_manual_term_pull_is_window_bounded_idempotent_and_excludes_online_alias
             )
             .unwrap(),
         ),
+        prepared.prepared_serving_registry(),
     )
     .with_target_refresh_demand(demand.clone())
     .with_service_status(service_status.clone());
@@ -347,6 +351,7 @@ fn local_selection_retains_legacy_out_of_range_rows_but_rejects_new_ones() {
             )
             .unwrap(),
         ),
+        prepared.prepared_serving_registry(),
     );
     let remove = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
         "expectedUserStateRevision": 1,
@@ -396,6 +401,7 @@ fn local_selection_retains_legacy_unsupported_campus_rows_but_rejects_new_ones()
             )
             .unwrap(),
         ),
+        prepared.prepared_serving_registry(),
     );
 
     let retain = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
@@ -850,7 +856,10 @@ async fn bootstrap_during_committed_open_ticket_waits_instead_of_returning_500()
     let temp = TestDirectory::new("bootstrap-admission-wait");
     let (_root, executable) = package(&temp);
     let prepared = PreparedLocalRuntime::from_executable(executable).unwrap();
-    seed_ready_query_scope(&prepared, &["92026"]);
+    let window =
+        RutgersTermWindow::at(prepared.core().now(), RutgersTermWindowScope::Local).unwrap();
+    let term = window.current_term().as_str();
+    seed_ready_query_scope(&prepared, &[term]);
     let registry = prepared.prepared_serving_registry();
     let refresh_storage = prepared.operational().refresh_storage();
     let database = prepared.operational().database();
@@ -863,7 +872,7 @@ async fn bootstrap_during_committed_open_ticket_waits_instead_of_returning_500()
         &registry,
     )
     .expect("prepared generation over the seeded scope");
-    let target = TermCampusKey::try_new("92026", support::FIXTURE_CAMPUS).unwrap();
+    let target = TermCampusKey::try_new(term, support::FIXTURE_CAMPUS).unwrap();
     let old = Arc::clone(registry.snapshot().unwrap().generation());
 
     // The real worker, wired the way the runtime wires it: refresh-side
@@ -967,7 +976,10 @@ async fn bootstrap_reports_retryable_status_after_admission_timeout() {
     let temp = TestDirectory::new("bootstrap-admission-timeout");
     let (_root, executable) = package(&temp);
     let prepared = PreparedLocalRuntime::from_executable(executable).unwrap();
-    seed_ready_query_scope(&prepared, &["92026"]);
+    let window =
+        RutgersTermWindow::at(prepared.core().now(), RutgersTermWindowScope::Local).unwrap();
+    let term = window.current_term().as_str();
+    seed_ready_query_scope(&prepared, &[term]);
     let registry = prepared.prepared_serving_registry();
     let refresh_storage = prepared.operational().refresh_storage();
     let worker = PreparedServingRebuildRuntime::spawn(
@@ -984,16 +996,20 @@ async fn bootstrap_reports_retryable_status_after_admission_timeout() {
     let watch =
         Arc::new(SharedWatchSocket::try_new(admission, Arc::new(NoopWatchDispatchSink)).unwrap());
     let mutation_store = PersonalStateStore::open(prepared.paths().database()).unwrap();
-    let surface = PersonalSurface::new(prepared.operational().database(), mutation_store, watch)
-        .with_prepared_serving(registry.clone())
-        .with_prepared_admission_wait(Duration::from_millis(50));
+    let surface = PersonalSurface::new(
+        prepared.operational().database(),
+        mutation_store,
+        watch,
+        registry.clone(),
+    )
+    .with_prepared_admission_wait(Duration::from_millis(50));
     let routes = Arc::new(LocalRouteExtension::new(
         SessionNonce::generate(),
         Box::new(surface),
         || {},
     ));
 
-    let target = TermCampusKey::try_new("92026", support::FIXTURE_CAMPUS).unwrap();
+    let target = TermCampusKey::try_new(term, support::FIXTURE_CAMPUS).unwrap();
     let barrier = demand.begin_open_publication(target).unwrap();
     // The worker never gets its storage lock: the ticket is never cleared.
     let worker_hold = HeldMutex::hold(refresh_storage.clone());
@@ -1064,13 +1080,52 @@ fn database_symlink_cannot_escape_the_package() {
     fs::create_dir_all(paths.data_directory()).unwrap();
     let outside = temp.path().join("outside.sqlite");
     fs::write(&outside, b"").unwrap();
-    if create_file_symlink(&outside, paths.database()).is_err() {
-        return;
+    let link = create_file_symlink(&outside, paths.database());
+    #[cfg(unix)]
+    link.as_ref().unwrap();
+    if link.is_ok() {
+        assert!(matches!(
+            PreparedLocalRuntime::open(paths.clone()),
+            Err(LocalRuntimeError::Bootstrap(
+                bcsp_local_runtime::LocalBootstrapError::InvalidDatabaseTarget(_)
+            ))
+        ));
+        fs::remove_file(paths.database()).unwrap();
     }
-    assert!(matches!(
-        PreparedLocalRuntime::open(paths),
-        Err(LocalRuntimeError::Bootstrap(_))
-    ));
+    #[cfg(windows)]
+    {
+        if let Err(error) = link {
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        }
+        let outside_dir = temp.path().join("outside directory");
+        fs::create_dir(&outside_dir).unwrap();
+        let junction = |path: &Path| {
+            // Use the system API through PowerShell to preserve literal Unicode paths.
+            let status = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:RBCSP_TEST_LINK -Target $env:RBCSP_TEST_TARGET | Out-Null"])
+                .env("RBCSP_TEST_LINK", path).env("RBCSP_TEST_TARGET", &outside_dir)
+                .status().unwrap();
+            assert!(status.success());
+        };
+        junction(paths.database());
+        assert!(matches!(
+            PreparedLocalRuntime::open(paths.clone()),
+            Err(LocalRuntimeError::Bootstrap(
+                bcsp_local_runtime::LocalBootstrapError::InvalidDatabaseTarget(_)
+            ))
+        ));
+        fs::remove_dir(paths.database()).unwrap();
+        fs::remove_dir(paths.data_directory()).unwrap();
+        junction(paths.data_directory());
+        assert!(matches!(
+            PreparedLocalRuntime::open(paths.clone()),
+            Err(LocalRuntimeError::Bootstrap(
+                bcsp_local_runtime::LocalBootstrapError::DataDirectoryEscapesPackageRoot { .. }
+            ))
+        ));
+        fs::remove_dir(paths.data_directory()).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1079,6 +1134,7 @@ async fn loopback_server_exposes_the_local_surface_and_method_boundaries() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1086,6 +1142,14 @@ async fn loopback_server_exposes_the_local_surface_and_method_boundaries() {
     let authority = origin.strip_prefix("http://").unwrap();
     let nonce = running.nonce().as_str();
 
+    let registry = running.prepared().service_status_for_test();
+    let snapshot = registry.snapshot().unwrap();
+    assert!(!snapshot.scheduler_running);
+    assert_eq!(
+        snapshot.operation.phase,
+        bcsp_contracts::ServiceOperationPhaseV1::Stopped
+    );
+    drop(registry);
     for path in [
         "/",
         "/runtime.txt",
@@ -1192,6 +1256,7 @@ async fn every_desired_watch_outcome_is_reported_with_the_status_it_earned() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1354,6 +1419,7 @@ fn desired_watch_batch_route_is_atomic_bounded_and_replayable() {
         prepared.operational().database(),
         PersonalStateStore::open(&database_path).unwrap(),
         watch.clone(),
+        prepared.prepared_serving_registry(),
     )
     .with_desired_watch(coordinator);
     let routes = LocalRouteExtension::new(SessionNonce::generate(), Box::new(surface), || {});
@@ -1514,6 +1580,7 @@ async fn the_desired_watch_cap_refuses_the_256th_section_with_the_maximum() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1614,6 +1681,7 @@ async fn desired_intent_survives_a_restart_and_a_full_reset_clears_it() {
     // First lifetime: commit intent.
     let running = PreparedLocalRuntime::from_executable(executable.clone())
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1652,6 +1720,7 @@ async fn desired_intent_survives_a_restart_and_a_full_reset_clears_it() {
     // and nothing is armed until a page attaches.
     let running = PreparedLocalRuntime::from_executable(executable.clone())
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1772,6 +1841,7 @@ async fn desired_intent_survives_a_restart_and_a_full_reset_clears_it() {
     // Third lifetime: still empty, and still at the raised generation.
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1808,6 +1878,7 @@ async fn the_presence_path_is_a_websocket_route_and_only_that() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1864,6 +1935,7 @@ async fn the_last_page_leaving_ends_in_an_ordered_shutdown() {
     let mut running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
         .with_presence_countdown(Duration::from_millis(400))
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1924,6 +1996,7 @@ async fn a_page_returning_inside_the_window_cancels_the_exit() {
     let mut running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
         .with_presence_countdown(Duration::from_millis(500))
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -1968,6 +2041,7 @@ async fn a_presence_socket_that_never_identifies_itself_is_not_a_page() {
     let mut running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
         .with_presence_countdown(Duration::from_millis(300))
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2017,6 +2091,7 @@ async fn the_desired_watch_path_reads_over_http_and_never_upgrades() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2066,6 +2141,7 @@ async fn loopback_server_serves_the_embedded_vite_local_application() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2142,6 +2218,7 @@ async fn local_application_reloads_serve_only_the_safe_spa_shell_routes() {
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2217,6 +2294,7 @@ async fn local_host_composes_shared_product_routes_without_replacing_local_route
     let (_root, executable) = package(&temp);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2271,6 +2349,7 @@ async fn only_an_authenticated_ui_exit_request_signals_ordered_shutdown() {
     let (_root, executable) = package(&temp);
     let mut running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();
@@ -2324,20 +2403,44 @@ async fn only_an_authenticated_ui_exit_request_signals_ordered_shutdown() {
     running.shutdown().await.unwrap();
 }
 
+fn february_2027() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_801_483_200).unwrap() // 2027-02-01 12:00 UTC
+}
+
+fn open_at_calendar_date(executable: &Path, clock: fn() -> OffsetDateTime) -> PreparedLocalRuntime {
+    PreparedLocalRuntime::open_with_clock(
+        LocalRuntimePaths::from_executable(executable).unwrap(),
+        clock,
+    )
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_view_http_routes_cover_crud_dirty_state_cas_and_no_url_restore() {
+    for clock in [february_2027 as fn() -> OffsetDateTime, || {
+        OffsetDateTime::from_unix_timestamp(1_784_289_600).unwrap()
+    }] {
+        assert_saved_view_crud_at(clock).await;
+    }
+}
+
+async fn assert_saved_view_crud_at(clock: fn() -> OffsetDateTime) {
     let temp = TestDirectory::new("saved-view-http");
     let (_root, executable) = package(&temp);
-    let prepared = PreparedLocalRuntime::from_executable(&executable).unwrap();
-    seed_ready_query_scope(&prepared, &["72026", "92026"]);
+    let prepared = open_at_calendar_date(&executable, clock);
+    let window =
+        RutgersTermWindow::at(prepared.core().now(), RutgersTermWindowScope::Local).unwrap();
+    let first = window.current_term().as_str();
+    let second = window.next_term().as_str();
+    seed_ready_query_scope(&prepared, &[first, second]);
     drop(prepared);
-    let prepared = PreparedLocalRuntime::from_executable(&executable).unwrap();
-    let running = prepared.start().await.unwrap();
+    let prepared = open_at_calendar_date(&executable, clock);
+    let running = prepared.without_upstream_refresh().start().await.unwrap();
     let origin = running.origin().to_owned();
     let authority = origin.strip_prefix("http://").unwrap();
     let nonce = running.nonce().as_str();
-    let filters_a = serde_json::to_value(filter_request_with_nb("72026")).unwrap();
-    let filters_b = serde_json::to_value(filter_request_with_nb("92026")).unwrap();
+    let filters_a = serde_json::to_value(filter_request_with_nb(first)).unwrap();
+    let filters_b = serde_json::to_value(filter_request_with_nb(second)).unwrap();
 
     let initial_response = request(
         authority,
@@ -2617,16 +2720,19 @@ async fn saved_view_http_routes_cover_crud_dirty_state_cas_and_no_url_restore() 
 async fn reset_http_routes_keep_three_scopes_distinct_and_guard_the_destructive_reset() {
     let temp = TestDirectory::new("reset-scopes");
     let (_root, executable) = package(&temp);
-    let prepared = PreparedLocalRuntime::from_executable(&executable).unwrap();
-    seed_ready_query_scope(&prepared, &["72026"]);
+    let prepared = open_at_calendar_date(&executable, february_2027);
+    let window =
+        RutgersTermWindow::at(prepared.core().now(), RutgersTermWindowScope::Local).unwrap();
+    let term = window.current_term().as_str();
+    seed_ready_query_scope(&prepared, &[term]);
     drop(prepared);
-    let prepared = PreparedLocalRuntime::from_executable(&executable).unwrap();
-    let running = prepared.start().await.unwrap();
+    let prepared = open_at_calendar_date(&executable, february_2027);
+    let running = prepared.without_upstream_refresh().start().await.unwrap();
     let origin = running.origin().to_owned();
     let authority = origin.strip_prefix("http://").unwrap();
     let nonce = running.nonce().as_str();
     let database_path = running.prepared().paths().database().to_path_buf();
-    let filters = serde_json::to_value(filter_request_with_nb("72026")).unwrap();
+    let filters = serde_json::to_value(filter_request_with_nb(term)).unwrap();
 
     let connection = Connection::open(&database_path).unwrap();
     connection
@@ -2749,11 +2855,9 @@ async fn reset_http_routes_keep_three_scopes_distinct_and_guard_the_destructive_
         )),
         200
     );
-    let window = RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Local)
-        .expect("test execution date is covered by the bundled calendar");
     let selection = serde_json::json!({
         "expectedUserStateRevision": 1,
-        "sections": [{"term": window.current_term().as_str(), "campus": "NB", "index": "12345"}],
+        "sections": [{"term": term, "campus": "NB", "index": "12345"}],
     });
     let selection = post_api(
         authority,
@@ -2956,7 +3060,12 @@ fn confirmed_reset_stops_active_watches_before_attempting_the_personal_transacti
     assert_eq!(watch.total_active_watch_count(), 1);
 
     let mutation_store = PersonalStateStore::open(prepared.paths().database()).unwrap();
-    let surface = PersonalSurface::new(database.clone(), mutation_store, watch.clone());
+    let surface = PersonalSurface::new(
+        database.clone(),
+        mutation_store,
+        watch.clone(),
+        prepared.prepared_serving_registry(),
+    );
     let prepare = serde_json::json!({
         "protocolVersion": 1,
         "payload": {"expectedUserStateRevision": 1},
@@ -3035,6 +3144,7 @@ fn confirmed_reset_serializes_a_later_filter_mutation_until_reset_commits() {
         database,
         mutation_store,
         watch.clone(),
+        prepared.prepared_serving_registry(),
     ));
     let prepare = serde_json::json!({
         "protocolVersion": 1,
@@ -3161,6 +3271,7 @@ fn a_full_reset_blocked_in_sqlite_leaves_no_orphan_watch() {
             database,
             PersonalStateStore::open(prepared.paths().database()).unwrap(),
             watch.clone(),
+            prepared.prepared_serving_registry(),
         )
         .with_desired_watch(coordinator.clone()),
     );
@@ -3379,6 +3490,7 @@ fn a_reset_that_cannot_commit_lowers_its_barrier_and_materializes_again() {
         database,
         PersonalStateStore::open(prepared.paths().database()).unwrap(),
         watch.clone(),
+        prepared.prepared_serving_registry(),
     )
     .with_desired_watch(coordinator.clone());
 
@@ -3493,6 +3605,7 @@ fn a_full_reset_that_cannot_stop_a_watch_reports_a_retryable_failure() {
         database,
         PersonalStateStore::open(prepared.paths().database()).unwrap(),
         watch.clone(),
+        prepared.prepared_serving_registry(),
     )
     .with_desired_watch(coordinator.clone());
 
@@ -3639,6 +3752,7 @@ async fn the_first_page_load_leaves_no_connection_pinning_the_wal() {
     drop(seeding);
     let running = PreparedLocalRuntime::from_executable(executable)
         .unwrap()
+        .without_upstream_refresh()
         .start()
         .await
         .unwrap();

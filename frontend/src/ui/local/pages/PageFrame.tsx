@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react';
 
 import { ActionButton } from '../../shared/design-system';
+import { isMessageKey } from '../../shared/i18n/contract';
+import { isLocalMessageKey } from '../i18n/catalog';
 import { useBcspI18n } from '../../shared/i18n/runtime';
 import { useLocalI18n } from '../i18n/runtime';
 import { LocalPersonalStyles } from '../personal/styles';
@@ -16,30 +18,30 @@ const LOCAL_PAGE_CSS = String.raw`
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--bcsp-space-2);
-  padding: var(--bcsp-space-2) var(--bcsp-space-3);
+  padding: 0.5rem 0.75rem;
   border: 1px solid var(--bcsp-info-line);
-  border-radius: 0.5rem;
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink);
   background: var(--bcsp-info-tint);
   font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-body);
+  font-size: var(--bcsp-text-meta);
   font-weight: 400;
-  letter-spacing: 0;
-  line-height: var(--bcsp-lh-body);
-  text-transform: none;
+  line-height: 1.6;
+  --bcsp-ink-muted: var(--bcsp-ink-2);
 }
 .local-page__system-state::before {
   content: '';
-  width: 1rem;
-  height: 1rem;
-  border-radius: var(--bcsp-radius-pill);
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: var(--bcsp-radius-1);
   background: var(--bcsp-info);
 }
 .local-page__system-state[role='alert'] {
   border-color: var(--bcsp-danger-line);
   background: var(--bcsp-danger-tint);
+  color: var(--bcsp-danger);
 }
-.local-page__system-state[role='alert']::before { background: var(--bcsp-danger); }
+.local-page__system-state[role='alert']::before { background: var(--bcsp-danger-mark); }
 .local-page__system-state p { margin: 0; }
 .local-page__system-state > div { min-width: 0; }
 .local-page__system-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--bcsp-space-1); }
@@ -47,7 +49,7 @@ const LOCAL_PAGE_CSS = String.raw`
   display: grid;
   gap: var(--bcsp-space-2);
   padding: var(--bcsp-space-3);
-  border-radius: 0.5rem;
+  border-radius: var(--bcsp-radius-3);
   background: var(--bcsp-paper-raised);
   color: var(--bcsp-ink);
   font-size: var(--bcsp-text-body);
@@ -56,6 +58,7 @@ const LOCAL_PAGE_CSS = String.raw`
 .local-page__inline-panel--danger {
   border: 1px solid var(--bcsp-danger-line);
   background: var(--bcsp-danger-tint);
+  --bcsp-ink-muted: var(--bcsp-ink-2);
 }
 .local-page__inline-panel p { margin: 0; }
 .local-page__inline-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--bcsp-space-2); align-items: end; }
@@ -65,22 +68,21 @@ const LOCAL_PAGE_CSS = String.raw`
   min-width: 0;
   height: var(--bcsp-control-h);
   min-height: var(--bcsp-control-h);
-  padding: 0 var(--bcsp-space-2);
+  padding: 0 0.5rem;
   border: 1px solid var(--bcsp-line-strong);
   border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink);
-  background: var(--bcsp-paper-raised);
+  background: var(--bcsp-field);
   font: inherit;
-  font-size: var(--bcsp-text-body);
+  font-size: var(--bcsp-text-input);
 }
 .local-page__technical {
   display: block;
   margin-top: 0.125rem;
   overflow-wrap: anywhere;
   color: var(--bcsp-ink-muted);
-  font-family: var(--bcsp-font-mono);
+  font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
 }
 .local-page__success {
@@ -88,24 +90,25 @@ const LOCAL_PAGE_CSS = String.raw`
   align-items: center;
   gap: var(--bcsp-space-2);
   margin: 0;
-  padding: var(--bcsp-space-2) var(--bcsp-space-3);
+  padding: 0.5rem 0.75rem;
   border: 1px solid var(--bcsp-ok-line);
-  border-radius: 0.5rem;
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink);
   background: var(--bcsp-ok-tint);
   font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-body);
+  font-size: var(--bcsp-text-meta);
   font-weight: 400;
-  letter-spacing: 0;
-  text-transform: none;
+  --bcsp-ink-muted: var(--bcsp-ink-2);
+  --bcsp-focus: var(--bcsp-accent-text);
+  line-height: 1.6;
 }
 .local-page__success::before {
   content: '';
   flex: none;
-  width: 1rem;
-  height: 1rem;
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-ok);
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: var(--bcsp-radius-1);
+  background: var(--bcsp-ok-mark);
 }
 .local-page__range-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--bcsp-space-3); min-height: var(--bcsp-control-h); }
 .local-page__range-row output {
@@ -125,7 +128,7 @@ const LOCAL_PAGE_CSS = String.raw`
   align-items: center;
   justify-content: space-between;
   gap: var(--bcsp-space-3);
-  margin: var(--bcsp-space-3) calc(-1 * var(--bcsp-space-4)) calc(-1 * var(--bcsp-space-4));
+  margin: var(--bcsp-space-3) -1rem -1rem;
   padding: var(--bcsp-space-3) var(--bcsp-space-4);
   border-top: 1px solid var(--bcsp-line-soft);
   border-radius: 0 0 var(--bcsp-radius-3) var(--bcsp-radius-3);
@@ -136,7 +139,7 @@ const LOCAL_PAGE_CSS = String.raw`
 .local-page__settings-actions .local-personal__meta[data-state='INVALID'],
 .local-page__settings-actions .local-personal__meta[data-state='FAILED'] { color: var(--bcsp-danger); }
 .local-page__reset-scope { padding: var(--bcsp-space-4) var(--bcsp-space-3); }
-.local-page__reset-scope[data-scope='ALL'] { border: 1px solid var(--bcsp-danger-line); background: var(--bcsp-danger-tint); }
+.local-page__reset-scope[data-scope='ALL'] { border: 1px solid var(--bcsp-danger-line); background: var(--bcsp-danger-tint); --bcsp-ink-muted: var(--bcsp-ink-2); }
 .local-page__reset-scope h4 { max-width: 20rem; }
 .local-page__reset-scope > .bcsp-action { width: 100%; margin-top: auto; }
 .local-page__reset-scope .local-page__inline-panel { margin-top: auto; }
@@ -148,7 +151,6 @@ const LOCAL_PAGE_CSS = String.raw`
 @media (max-width: 47.999rem) {
   .local-page__system-state { grid-template-columns: auto minmax(0, 1fr); }
   .local-page__system-actions { grid-column: 1 / -1; justify-content: flex-start; }
-  .local-page__settings-actions { margin: var(--bcsp-space-3) calc(-1 * var(--bcsp-space-3)) calc(-1 * var(--bcsp-space-3)); padding: var(--bcsp-space-2) var(--bcsp-space-3); }
 }
 @media (max-width: 31.999rem) {
   .local-page__inline-form { grid-template-columns: minmax(0, 1fr); }
@@ -156,6 +158,15 @@ const LOCAL_PAGE_CSS = String.raw`
   .local-page__settings-actions > .bcsp-action { width: 100%; }
 }
 `;
+
+export function LocalRevisionTag({ revision }: { readonly revision: number }) {
+  const local = useLocalI18n();
+  return (
+    <span className="local-personal__tag" data-state="REVISION">
+      {local.t('local.saved.revision_label')} <samp>{local.formatNumber(revision)}</samp>
+    </span>
+  );
+}
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -192,29 +203,35 @@ export function LocalPageFrame({
 }: LocalPageFrameProps) {
   const local = useLocalI18n();
   const shared = useBcspI18n();
-  const errorDetail = error instanceof Error ? error.message : error;
+  const errorHeadline = local.t(localFailureMessageKey(notice));
+  const rawDetail = (error instanceof Error ? error.message : error)?.trim() ?? '';
+  const translatedDetail = isMessageKey(rawDetail) ? shared.t(rawDetail)
+    : isLocalMessageKey(rawDetail) ? local.t(rawDetail)
+    : /^[a-z][\w-]*(?:\.[\w-]+)+$/iu.test(rawDetail) ? '' : rawDetail;
+  const errorDetail = rawDetail === 'error.internal' || translatedDetail === errorHeadline
+    || translatedDetail.includes('{{') ? '' : translatedDetail;
   const offersPageReload = notice?.phase === 'FAILED' && notice.reason === 'STATE_RESET';
 
   return (
     <div className="local-personal">
       <LocalPersonalStyles />
-      <style data-bcsp-local-page="">{LOCAL_PAGE_CSS}</style>
+      <style data-bcsp-local-page="" href="bcsp-local-page" precedence="bcsp">{LOCAL_PAGE_CSS}</style>
       {pending ? (
         <div aria-live="polite" className="local-page__system-state" role="status">
           <p>{local.t('local.status.busy')}</p>
         </div>
       ) : null}
-      {errorDetail === null ? null : (
+      {error === null ? null : (
         <div className="local-page__system-state" role="alert">
           <div>
-            <p>{local.t(localFailureMessageKey(notice))}</p>
+            <p>{errorHeadline}</p>
             {errorDetail.length === 0 ? null : (
-              <samp className="local-page__technical">{errorDetail}</samp>
+              <span className="local-page__technical">{errorDetail}</span>
             )}
           </div>
           <div className="local-page__system-actions">
             {offersPageReload ? (
-              <ActionButton onClick={() => globalThis.location?.reload()} tone="accent">
+              <ActionButton onClick={() => globalThis.location?.reload()}>
                 {local.t('local.action.reload_page')}
               </ActionButton>
             ) : null}

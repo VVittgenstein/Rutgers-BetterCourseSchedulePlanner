@@ -73,11 +73,11 @@ pub fn create_public_product_routes(
         SystemApplicationClock,
         FixedRefreshPolicyProvider::new(fixed_public_refresh_policy()?),
     );
-    Ok(
-        SharedProductRoutes::new(serving_storage, runtime, open_runtime)
-            .with_service_status(Arc::new(ServiceStatusRegistry::new(
-                ServiceRuntimeV1::Public,
-            )))
-            .with_prepared_admission_wait(PUBLIC_PREPARED_ADMISSION_WAIT),
+    Ok(SharedProductRoutes::new_with_service_status(
+        serving_storage,
+        runtime,
+        open_runtime,
+        Arc::new(ServiceStatusRegistry::new(ServiceRuntimeV1::Public)),
     )
+    .with_prepared_admission_wait(PUBLIC_PREPARED_ADMISSION_WAIT))
 }

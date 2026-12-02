@@ -10,7 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-bcsp-contracts = { version = "=0.1.5", path = "../bcsp-contracts" }
+bcsp-contracts = { version = "=0.2.0", path = "../bcsp-contracts" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -18,5 +18,5 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bcsp-operational-storage = { version = "=0.1.5", path = "../bcsp-operational-storage" }
+bcsp-operational-storage = { version = "=0.2.0", path = "../bcsp-operational-storage" }
 tempfile.workspace = true

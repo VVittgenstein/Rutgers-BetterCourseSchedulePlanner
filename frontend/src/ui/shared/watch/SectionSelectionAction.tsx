@@ -22,6 +22,7 @@ export function SectionSelectionAction({ sectionKey }: { readonly sectionKey: Se
   // button that trusted it would quietly remove the row that carries the only
   // STOP control. When the intent could not be read at all the answer is "not
   // now": guessing here is the one thing that hides a running watch.
+  const intentText = watch.intentText ?? (() => i18n.t('common.unknown'));
   const intentEnabled = watch.intentStatus !== 'DISABLED';
   const removable = watch.isRemovable(sectionKey);
   const blocked = selected && !removable;
@@ -34,40 +35,52 @@ export function SectionSelectionAction({ sectionKey }: { readonly sectionKey: Se
   // a green light, on the one screen where a user decides whether they still
   // need to do something about a Section.
   const intentState = intentEnabled ? watch.intentStateFor(sectionKey) : null;
+  const readingIntent = intentEnabled && (watch.intentStatus === 'FAILED' || watch.intentStatus === 'LOADING');
   const label = intentEnabled && watch.intentStatus === 'FAILED'
-    ? i18n.t('watch.intent.unavailable')
+    ? intentText('unavailable')
     : intentEnabled && watch.intentStatus === 'LOADING'
-      ? i18n.t('watch.intent.loading')
+      ? intentText('loading')
       : intentState !== null && intentState !== 'NOT_WATCHING'
-        ? i18n.t(intentStateMessageKeys[intentState])
+        ? intentText(intentStateMessageKeys[intentState])
         : active
           ? i18n.t('watch.state.watching')
           : pending
             ? i18n.t('watch.state.starting')
-            : !watchable && !selected
+            : !watchable
               ? i18n.t('watch.term_out_of_range')
               : selected
                 ? i18n.t('watch.state.selected')
                 : i18n.t('watch.selection.action');
+  const atLimit = !selected && watch.selected.length >= watch.maximumSelectedSections;
+  const specificState = readingIntent || (intentState !== null && intentState !== 'NOT_WATCHING');
+  const unavailable = active || pending || blocked || (!selected && !watchable) || (atLimit && specificState);
+  const full = atLimit && !unavailable;
+  const state = intentEnabled && watch.intentStatus === 'FAILED' ? 'ATTENTION'
+    : intentEnabled && watch.intentStatus === 'LOADING' ? 'PREPARING'
+    : intentState !== null && intentState !== 'NOT_WATCHING' ? intentState
+    : active ? 'WATCHING' : pending ? 'PREPARING' : !watchable ? 'OUT_OF_RANGE' : 'SELECTED';
   return (
     <div className="watch-selection-control">
-      <button
-        aria-label={i18n.t(selected ? 'watch.selection_remove_label' : 'watch.selection_add_label', {
-          index: sectionKey.index,
-        })}
-        aria-pressed={selected}
-        className="watch-selection-action"
-        disabled={active || pending || blocked || (!selected && !watchable)}
-        onClick={() => selected ? watch.remove(sectionKey) : watch.select(sectionKey)}
-        type="button"
-      >
-        {label}
-      </button>
-      {blocked || (intentState !== null && intentState !== 'NOT_WATCHING') ? (
-        <RouterLink className="watch-selection-control__link" to="/watch">
-          {i18n.t('watch.selection.go_to_desk')}
-        </RouterLink>
-      ) : selected && !active && !pending ? (
+      {unavailable ? null : (
+        <button
+          aria-pressed={selected}
+          className="watch-selection-action"
+          disabled={full}
+          onClick={() => selected ? watch.remove(sectionKey) : watch.select(sectionKey)}
+          type="button"
+        >
+          <span>{i18n.t(selected ? 'watch.action.remove' : 'watch.action.add')}</span>{' '}
+          <span className="bcsp-visually-hidden">{i18n.t('watch.section_identifier', { index: sectionKey.index })}</span>
+        </button>
+      )}
+      {full ? (
+        <span className="watch-workspace__badge" data-state="ATTENTION">
+          {i18n.t('watch.selection.full', { count: watch.selected.length, max: watch.maximumSelectedSections })}
+        </span>
+      ) : readingIntent || unavailable || selected || (intentState !== null && intentState !== 'NOT_WATCHING') ? (
+        <span className="watch-workspace__badge" data-state={state}>{label}</span>
+      ) : null}
+      {full || selected || unavailable || (intentState !== null && intentState !== 'NOT_WATCHING') ? (
         <RouterLink className="watch-selection-control__link" to="/watch">
           {i18n.t('watch.selection.go_to_desk')}
         </RouterLink>

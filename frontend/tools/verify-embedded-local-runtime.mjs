@@ -17,7 +17,7 @@ const browser = await chromium.launch({
 });
 
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: 'en-US' });
   const browserErrors = [];
   const failedRequests = [];
   const nonSuccessfulResponses = [];
@@ -100,6 +100,18 @@ try {
       ?.getAttribute('data-bcsp-product-state') !== 'LOADING'
   ));
   assert.equal(new URL(page.url()).pathname, '/settings');
+  assert.equal(await application.getAttribute('data-bcsp-product-state'), 'READY');
+  const preferences = page.getByRole('region', { name: 'Preferences', exact: true });
+  await preferences.getByRole('heading', { name: 'Preferences', exact: true }).waitFor({ state: 'visible' });
+  const interval = preferences.getByRole('spinbutton', { name: 'Catalog refresh interval (minutes)' });
+  await interval.waitFor({ state: 'visible' });
+  const originalInterval = await interval.inputValue();
+  const editedInterval = originalInterval === '90' ? '91' : '90';
+  await interval.fill(editedInterval);
+  assert.equal(await interval.inputValue(), editedInterval);
+  assert.equal(await preferences.getByRole('button', { name: 'Save settings' }).isEnabled(), true);
+  await interval.fill(originalInterval);
+  assert.equal(await preferences.getByRole('button', { name: 'Save settings' }).isDisabled(), true);
   const scriptPaths = await page.locator('script[src]').evaluateAll((scripts) => (
     scripts.map((script) => new URL(script.src).pathname)
   ));

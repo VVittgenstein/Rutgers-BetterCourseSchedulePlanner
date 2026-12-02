@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { StrictMode } from 'react';
+import { Profiler, StrictMode } from 'react';
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -22,7 +22,12 @@ import type {
   WatchServerEventV1,
   WsServerEnvelope,
 } from '../src/ui/shared/product';
-import { ProductClientError } from '../src/ui/shared/product';
+import { readFileSync } from 'node:fs';
+import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
+import { AppRouterProvider } from '../src/ui/shared/routing';
+import { SearchWorkspace } from '../src/ui/shared/search';
+import type { ShellDataState } from '../src/ui/shared/shell';
+import { createProductRuntimePort, ProductClientError } from '../src/ui/shared/product';
 import {
   BATCH_STATUS_COALESCE_MILLISECONDS,
   DEFAULT_WATCH_POLICY,
@@ -210,7 +215,7 @@ function refreshStatus(batch: { readonly term: string; readonly campus: string }
       runCounts: COUNTS,
       todayCounts: COUNTS,
       rutgersDay: '2030-01-01',
-      dayTimezone: 'America/New_York',
+      dayTimezone: 'America/New_York' as const,
     },
   };
 }
@@ -234,7 +239,7 @@ function sectionStatus(sectionKey: SectionKey): OpenSectionStatusV1 {
       runCounts: COUNTS,
       todayCounts: COUNTS,
       rutgersDay: '2030-01-01',
-      dayTimezone: 'America/New_York',
+      dayTimezone: 'America/New_York' as const,
     },
   };
 }
@@ -297,10 +302,13 @@ function createHarness(
     catalogDiscovery: unexpected,
     courseDetail: unexpected,
     filterSchema: unexpected,
+    filterOptions: unexpected,
+    validateDynamicFilters: unexpected,
+    serviceStatus: unexpected,
     openSectionStatus: vi.fn(async ({ sectionKey }) => sectionStatus(sectionKey)),
     openStatus: vi.fn(async ({ batch }) => refreshStatus(batch)),
     searchCourses: unexpected,
-    searchSections: unexpected,
+
     sectionDetail: unexpected,
     ...productOverrides,
   };
@@ -363,10 +371,13 @@ function createPersistedHarness(
     catalogDiscovery: unexpected,
     courseDetail: unexpected,
     filterSchema: unexpected,
+    filterOptions: unexpected,
+    validateDynamicFilters: unexpected,
+    serviceStatus: unexpected,
     openSectionStatus: vi.fn(async ({ sectionKey }) => sectionStatus(sectionKey)),
     openStatus: vi.fn(async ({ batch }) => refreshStatus(batch)),
     searchCourses: unexpected,
-    searchSections: unexpected,
+
     sectionDetail: unexpected,
     ...productOverrides,
   };
@@ -471,7 +482,7 @@ function observationEvent(
           runCounts: COUNTS,
           todayCounts: COUNTS,
           rutgersDay: '2030-01-01',
-          dayTimezone: 'America/New_York',
+          dayTimezone: 'America/New_York' as const,
         },
       },
     },
@@ -553,10 +564,7 @@ describe('LiveWatchProvider', () => {
     await act(async () => publicSections.forEach((section) => publicDesk.value().select(section)));
     expect(publicDesk.value().maximumSelectedSections).toBe(9);
     expect(publicDesk.value().selected).toHaveLength(9);
-    expect(publicDesk.value().notices).toContainEqual(expect.objectContaining({
-      code: 'SELECTION_LIMIT',
-      detail: '9',
-    }));
+    expect(publicDesk.value().notices.some((notice) => notice.code === 'SELECTION_LIMIT')).toBe(false);
 
     cleanup();
     const localDesk = createHarness('OPEN', false, {}, 70, {
@@ -566,10 +574,7 @@ describe('LiveWatchProvider', () => {
     await act(async () => localSections.forEach((section) => localDesk.value().select(section)));
     expect(localDesk.value().maximumSelectedSections).toBe(255);
     expect(localDesk.value().selected).toHaveLength(255);
-    expect(localDesk.value().notices).toContainEqual(expect.objectContaining({
-      code: 'SELECTION_LIMIT',
-      detail: '255',
-    }));
+    expect(localDesk.value().notices.some((notice) => notice.code === 'SELECTION_LIMIT')).toBe(false);
   });
 
   it('coalesces selection persistence and rolls back to the last confirmed snapshot on failure', async () => {
@@ -788,7 +793,7 @@ describe('LiveWatchProvider', () => {
       async ({ sectionKeys }, signal) => {
         signals.push(signal);
         if (signals.length === 1) {
-          signal?.addEventListener('abort', () => first.reject(new ProductClientError(null, null)));
+          signal?.addEventListener('abort', () => first.reject(new DOMException('Aborted', 'AbortError')));
           return first.promise;
         }
         return batchStatus(sectionKeys);
@@ -1378,8 +1383,8 @@ describe('LiveWatchProvider', () => {
       signal: AbortSignal | undefined,
     ) => {
       if (signal === undefined) return call.promise;
-      if (signal.aborted) call.reject(new ProductClientError(null, null));
-      signal.addEventListener('abort', () => call.reject(new ProductClientError(null, null)));
+      if (signal.aborted) call.reject(new DOMException('Aborted', 'AbortError'));
+      signal.addEventListener('abort', () => call.reject(new DOMException('Aborted', 'AbortError')));
       return call.promise;
     };
     const sectionCalls: ReturnType<typeof deferred<OpenSectionStatusV1>>[] = [];
@@ -1486,14 +1491,14 @@ describe('LiveWatchProvider', () => {
     const openSectionStatus = vi.fn<ProductApiPort['openSectionStatus']>(async (_request, signal) => {
       const call = deferred<OpenSectionStatusV1>();
       sectionCalls.push(call);
-      signal?.addEventListener('abort', () => call.reject(new ProductClientError(null, null)));
+      signal?.addEventListener('abort', () => call.reject(new DOMException('Aborted', 'AbortError')));
       return call.promise;
     });
     const batchCalls: ReturnType<typeof deferred<OpenRefreshStatusV1>>[] = [];
     const openStatus = vi.fn<ProductApiPort['openStatus']>(async (_request, signal) => {
       const call = deferred<OpenRefreshStatusV1>();
       batchCalls.push(call);
-      signal?.addEventListener('abort', () => call.reject(new ProductClientError(null, null)));
+      signal?.addEventListener('abort', () => call.reject(new DOMException('Aborted', 'AbortError')));
       return call.promise;
     });
     const harness = createHarness('OPEN', false, { openSectionStatus, openStatus });
@@ -1597,7 +1602,7 @@ describe('LiveWatchProvider', () => {
     expect(harness.value().notices).toContainEqual(expect.objectContaining({
       code: 'AUDIO_CAP_REACHED',
       sectionKey: SECTION_A,
-      detail: '3/3',
+      audible: { count: 3, limit: 3 },
     }));
 
     await act(async () => harness.value().stop(harness.value().active[0]!));
@@ -1795,7 +1800,7 @@ describe('LiveWatchProvider', () => {
             runCounts: COUNTS,
             todayCounts: COUNTS,
             rutgersDay: '2030-01-01',
-            dayTimezone: 'America/New_York',
+            dayTimezone: 'America/New_York' as const,
           },
         },
       },
@@ -1880,12 +1885,12 @@ describe('LiveWatchProvider', () => {
       type: 'START_RESULT',
       result: {
         contractVersion: 1,
+        activeWatchCount: 1,
         items: [{
           sectionKey: SECTION_A,
           status: 'ACTIVE',
           activeWatchId: ACTIVE_A,
           startedAt: AT,
-          reason: null,
         }],
       },
     });
@@ -1903,4 +1908,43 @@ describe('LiveWatchProvider', () => {
     // the connection comes back.
     expect(harness.watch.commands.filter(({ type }) => type === 'START_WATCH')).toHaveLength(1);
   });
+});
+
+it.each([false, true])('keeps the workspace and main context stable on fresh PING (active=%s)', async (active) => {
+  const watch = new FakeWatch();
+  let clock = Date.now();
+  watch.lastContactAt = clock;
+  const real = createProductRuntimePort({ session: () => null, fetch: async () => Response.json({
+    protocolVersion: 1, data: { contractVersion: 1, batch: SECTION_A, refresh: refreshStatus(SECTION_A), sections: [sectionStatus(SECTION_A)] },
+  }) });
+  const runtime: ProductRuntimePort = { ...real, watch };
+  const golden = (name: string) => JSON.parse(readFileSync(process.cwd() + '/../crates/bcsp-contracts/tests/golden/' + name + '.json', 'utf8'));
+  const state: Extract<ShellDataState, { status: 'READY' }> = { status: 'READY', discoveryState: 'CURRENT', filterCount: 18,
+    discovery: golden('catalog-discovery-v1'), filterSchema: golden('filter-schema-v1') };
+  const commit = vi.fn();
+  const values: LiveWatchValue[] = [];
+  function SearchConsumer() {
+    values.push(useLiveWatch());
+    return <Profiler id="search" onRender={commit}><SearchWorkspace runtime={runtime} shellState={state} /></Profiler>;
+  }
+  const tree = render(<BcspI18nProvider initialLocale="en-US"><AppRouterProvider initialPath="/">
+    <LiveWatchProvider audio={new FakeAudio() as unknown as WatchAudioController} clock={() => clock} runtime={runtime}><SearchConsumer /></LiveWatchProvider>
+  </AppRouterProvider></BcspI18nProvider>);
+  await act(async () => { await Promise.resolve(); });
+  if (active) {
+    await act(async () => { values.at(-1)!.select(SECTION_A); });
+    await act(async () => { await values.at(-1)!.startSelected(DEFAULT_WATCH_POLICY); });
+    act(() => watch.emit({ type: 'START_RESULT', result: { contractVersion: 1, activeWatchCount: 1,
+      items: [{ status: 'ACTIVE', activeWatchId: ACTIVE_A, startedAt: AT, sectionKey: SECTION_A }] } }));
+    expect(values.at(-1)!.active).toHaveLength(1);
+    expect(values.at(-1)!.readiness.rings.CONNECTION).toBe(true);
+  }
+  const initial = values.at(-1);
+  commit.mockClear();
+  const reads = values.length;
+  act(() => { clock += 10_000; watch.contact(clock); watch.emit({ type: 'PING', sequence: 1 }); });
+  expect(values).toHaveLength(reads);
+  expect(values.at(-1)).toBe(initial);
+  expect(commit).not.toHaveBeenCalled();
+  tree.unmount(); real.dispose();
 });

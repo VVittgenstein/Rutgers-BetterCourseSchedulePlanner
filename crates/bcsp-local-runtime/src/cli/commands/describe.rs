@@ -17,7 +17,17 @@ pub(crate) struct Description {
     global_options: Vec<ArgumentDoc>,
     commands: Vec<CommandDoc>,
     exit_codes: Vec<ExitCodeDoc>,
+    desired_watch_outcomes: Vec<MutationOutcomeDoc>,
     error_codes: Vec<ErrorCodeDoc>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MutationOutcomeDoc {
+    outcome: crate::DesiredWatchOutcomeV1,
+    http_status: u16,
+    exit_code: u8,
+    next_action: &'static str,
 }
 
 #[derive(Serialize)]
@@ -79,6 +89,8 @@ fn aliases_doc(kind: ValueKind) -> Option<AliasesDoc> {
 #[serde(rename_all = "camelCase")]
 struct CommandDoc {
     path: String,
+    #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+    constraints: &'static [&'static str],
     phase: &'static str,
     summary: &'static str,
     description: &'static [&'static str],
@@ -135,7 +147,7 @@ const INVOCATION: InvocationDoc = InvocationDoc {
            TERM/CAMPUS/COURSE, such as 92026/NB/01:198:111.",
     help: "RBCSP.exe help [COMMAND...] prints text help; -h or --help after a command prints the \
            help of that command.",
-    stdout: "A command writes exactly one JSON document and a line feed: {cliContract, ok: \
+    stdout: "watch events and watch wait --stream emit JSON Lines ending with the usual envelope. Other JSON commands write one document and a line feed: {cliContract, ok: \
              true, command, data, meta} on success, {cliContract, ok: false, command, error, \
              data?, meta} on failure. ok is true exactly when the exit code is 0. Two commands \
              succeed with other output: help writes text, and serve writes the console text of \
@@ -157,10 +169,7 @@ const INVOCATION: InvocationDoc = InvocationDoc {
     encoding: "Characters outside ASCII are written as \\uXXXX escapes unless --utf8 is given. \
                Lines end with a line feed. Times are RFC 3339 in UTC.",
     instance: "Commands that need the instance read data\\rbcsp.instance.lock next to RBCSP.exe, \
-               the record of this package, and use the instance at the address it names. That \
-               instance is not checked further to belong to this package: a record left by an \
-               instance that was ended abnormally can name a port another RBCSP package's \
-               instance took later.",
+               the record of this package, and use the instance at the address it names. A reported installation digest must match the canonical package directory. Legacy instances without the digest allow compatible reads and report INSTANCE_RELEASE_MISMATCH.",
 };
 
 pub(super) fn run() -> Response {
@@ -174,6 +183,33 @@ pub(crate) fn description() -> Description {
         invocation: INVOCATION,
         global_options: spec::accepted_global_options().map(option_doc).collect(),
         commands: spec::commands().iter().map(command_doc).collect(),
+        desired_watch_outcomes: {
+            use crate::DesiredWatchOutcomeV1::*;
+            [
+                (Committed, 0, "Use the committed state."),
+                (
+                    StaleGeneration,
+                    6,
+                    "Read the authority again before retrying.",
+                ),
+                (StaleRevision, 6, "Read the row again before retrying."),
+                (AuthorityFull, 6, "Retry the same mutation ID."),
+                (LimitExceeded, 4, "Reduce the watch list."),
+                (
+                    MutationIdConflict,
+                    4,
+                    "Read the authority before another mutation.",
+                ),
+            ]
+            .into_iter()
+            .map(|(outcome, exit_code, next_action)| MutationOutcomeDoc {
+                outcome,
+                http_status: outcome.http_status(),
+                exit_code,
+                next_action,
+            })
+            .collect()
+        },
         exit_codes: ExitStatus::ALL
             .iter()
             .map(|exit| ExitCodeDoc {
@@ -236,6 +272,7 @@ fn positional_doc(positional: &'static PositionalSpec) -> ArgumentDoc {
 fn command_doc(command: &'static CommandSpec) -> CommandDoc {
     CommandDoc {
         path: command.path(),
+        constraints: command.constraints(),
         phase: command.phase,
         summary: command.summary,
         description: command.description,

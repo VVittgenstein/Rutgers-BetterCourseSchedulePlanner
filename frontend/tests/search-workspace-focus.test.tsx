@@ -24,13 +24,15 @@ import type {
   CourseDetailViewProps,
   CourseResultsViewProps,
   SectionDetailViewProps,
-  SectionResultsViewProps,
 } from '../src/ui/shared/search/results';
 import { SearchSessionProvider, SearchWorkspace } from '../src/ui/shared/search';
 import type { ShellDataState } from '../src/ui/shared/shell';
 
 vi.mock('../src/ui/shared/search/results', () => ({
-  CourseDetailView: (_props: CourseDetailViewProps) => <h2>Resolved course detail</h2>,
+  CourseDetailView: ({ onSectionNavigate }: CourseDetailViewProps) => <>
+    <h2>Resolved course detail</h2>
+    <button type="button" onClick={() => onSectionNavigate?.({ term: TERM, campus: 'NB', index: '12345' })}>Inspect Section</button>
+  </>,
   CourseResultsView: ({
     expandedSectionDisclosures,
     onCourseDetail,
@@ -43,11 +45,15 @@ vi.mock('../src/ui/shared/search/results', () => ({
       <p>Course results page {response.page.page}</p>
       <button
         className="search-results__button"
+        data-course-key={JSON.stringify(['72026', 'NB', '01:198:211'])}
         onClick={() => onCourseDetail({ campus: 'NB', courseString: '01:198:211', term: '72026' })}
         type="button"
       >
         Open course detail
       </button>
+      {response.items.some(({ group }) => group.key.campus === 'NK') && <button
+        className="search-results__button" data-course-key={JSON.stringify([TERM, 'NK', '01:198:211'])}
+        onClick={() => onCourseDetail({ campus: 'NK', courseString: '01:198:211', term: TERM })}>Newark course detail</button>}
       <button onClick={() => onPageChange(2)} type="button">Next result page</button>
       <button
         aria-expanded={expandedSectionDisclosures?.has('mock-variant') ?? false}
@@ -68,9 +74,6 @@ vi.mock('../src/ui/shared/search/results', () => ({
     </div>
   ),
   SectionDetailView: (_props: SectionDetailViewProps) => <h2>Resolved section detail</h2>,
-  SectionResultsView: ({ response }: SectionResultsViewProps) => (
-    <p>Section results page {response.page.page}</p>
-  ),
 }));
 
 const SCHEMA = JSON.parse(readFileSync(
@@ -128,7 +131,7 @@ const shellState: Extract<ShellDataState, { status: 'READY' }> = {
 function response(page: number): CourseQueryResponseV1 {
   return {
     contractVersion: 3,
-    items: [{}] as CourseQueryResponseV1['items'],
+    items: [{ group: { key: { term: TERM, campus: 'NB', courseString: '01:198:211' }, variantKeys: [] }, explanation: { outcome: 'MATCH', reasons: [] }, variants: [] }],
     page: { page, pageSize: 25, total: 50, totalPages: 2 },
   };
 }
@@ -324,6 +327,138 @@ describe('search focus continuity', () => {
     expect(scrollTo).not.toHaveBeenCalled();
   });
 
+  it('refreshes the six applied dictionaries only when their catalog publication changes', async () => {
+    const fields = ['COURSE_LEVEL', 'COURSE_NUMBER_BAND', 'EXAM_CODE', 'INSTRUCTOR', 'KEYWORD', 'MEETING_LOCATION'];
+    let version = 1;
+    const target = { term: TERM, campus: 'NB' };
+    const requests: string[] = [];
+    const filterOptions: ProductApiPort['filterOptions'] = async (request) => {
+      requests.push(request.field);
+      const value = request.field === 'COURSE_NUMBER_BAND' ? String(version * 100) : request.field + version;
+      return { contractVersion: 3, field: request.field, options: [{ value, label: request.field + ' V' + version }],
+        targetVersions: [{ target, contentVersion: version }], truncated: false };
+    };
+    const searchCourses = vi.fn<ProductApiPort['searchCourses']>(async (request) => response(request.page.page));
+    const runtime = runtimeWith({ searchCourses, filterOptions });
+    const frame = () => (
+      <BcspI18nProvider initialLocale="en-US">
+        <AppRouterProvider initialPath="/">
+          <SearchWorkspace runtime={runtime}
+            serviceStatus={{ ...readyStatus, targets: readyStatus.targets.map((entry) => ({ ...entry, catalogContentVersion: version })) }}
+            shellState={{ ...shellState, discovery: { ...discovery, coreCodeDictionaries: [{
+              target, contentVersion: version, options: [], provenance: {
+                target, source: 'RUTGERS_CATALOG', observationId: point.observationId,
+                observedAt: point.observedAt, payloadDigest: 'a'.repeat(64),
+              },
+            }] } }} />
+        </AppRouterProvider>
+      </BcspI18nProvider>
+    );
+    const view = render(frame());
+    const expectOptions = (published: number, displayed: boolean) => {
+      for (const field of fields) {
+        const option = field === 'COURSE_NUMBER_BAND'
+          ? view.container.querySelector('input[type="checkbox"][value="' + published * 100 + '"]')
+          : screen.queryByText(field + ' V' + published, { exact: true });
+        expect(option !== null, field).toBe(displayed);
+      }
+    };
+    applyScope();
+    await waitFor(() => expectOptions(1, true));
+    await waitFor(() => expect([...requests].sort()).toEqual(fields));
+    requests.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    await screen.findByText('Course results page 1');
+    fireEvent.click(screen.getByRole('button', { name: 'Next result page' }));
+    await screen.findByText('Course results page 2');
+    view.rerender(frame());
+    // Searchable pickers debounce by 180 ms; also observe their full request window.
+    await act(async () => { await new Promise((done) => setTimeout(done, 220)); });
+    expect(requests).toEqual([]);
+    version = 2;
+    view.rerender(frame());
+    await waitFor(() => expectOptions(2, true));
+    expectOptions(1, false);
+    await waitFor(() => expect([...requests].sort()).toEqual(fields));
+  });
+
+  it('recovers only unpublished dictionaries after the status advances before prepared serving', async () => {
+    const fields = ['COURSE_LEVEL', 'COURSE_NUMBER_BAND', 'EXAM_CODE', 'INSTRUCTOR', 'KEYWORD', 'MEETING_LOCATION'];
+    const target = { term: TERM, campus: 'NB' };
+    let phase: 'initial' | 'blocked' | 'mixed' | 'ready' = 'initial';
+    let finishDelayed!: () => void;
+    const delayed = new Promise<void>((done) => { finishDelayed = done; });
+    const calls: string[] = [];
+    const filterOptions: ProductApiPort['filterOptions'] = async ({ field }) => {
+      calls.push(field);
+      if (phase === 'blocked') throw new ProductClientError(503, null);
+      if (phase === 'mixed' && field === 'EXAM_CODE') {
+        await delayed;
+        throw new ProductClientError(503, null);
+      }
+      const version = phase === 'initial' || (phase === 'mixed' && field === 'INSTRUCTOR') ? 1 : 2;
+      const campus = phase === 'mixed' && field === 'MEETING_LOCATION' ? 'NK' : 'NB';
+      return { contractVersion: 3, field, options: [{ value: field, label: field + ' publication ' + version }],
+        targetVersions: [{ target: { term: TERM, campus }, contentVersion: version }], truncated: false };
+    };
+    const runtime = runtimeWith({ filterOptions });
+    const statusFor = (version: number, poll: number): ServiceStatusV2 => ({
+      ...readyStatus, observedAt: '2026-07-15T00:00:0' + poll + 'Z',
+      targets: readyStatus.targets.map((row) => ({ ...row, catalogContentVersion: version })),
+    });
+    const discoveryFor = (version: number): CatalogDiscoveryResponseV1 => ({
+      ...discovery, coreCodeDictionaries: [{ target, contentVersion: version, options: [],
+        provenance: { target, source: 'RUTGERS_CATALOG', observationId: point.observationId, observedAt: point.observedAt, payloadDigest: 'a'.repeat(64) } }],
+    });
+    let observedStatus = statusFor(1, 1);
+    let published = discoveryFor(1);
+    const frame = () => (
+      <BcspI18nProvider initialLocale="en-US">
+        <AppRouterProvider initialPath="/">
+          <SearchWorkspace runtime={runtime} serviceStatus={observedStatus} shellState={{ ...shellState, discovery: published }} />
+        </AppRouterProvider>
+      </BcspI18nProvider>
+    );
+    const view = render(frame());
+    const failures = () => view.container.querySelectorAll('.filter-panel__dictionary-options [role="alert"]').length;
+    applyScope();
+    await waitFor(() => { for (const field of fields) expect(screen.queryByText(field + ' publication 1')).not.toBeNull(); });
+    expect(calls.splice(0).sort()).toEqual(fields);
+
+    phase = 'blocked';
+    observedStatus = statusFor(2, 2);
+    view.rerender(frame());
+    await waitFor(() => expect(failures()).toBe(6));
+    expect(calls.splice(0).sort()).toEqual(fields);
+
+    // Only discovery changes here. A stale version and the wrong target cannot populate this scope.
+    phase = 'mixed';
+    published = discoveryFor(2);
+    view.rerender(frame());
+    await waitFor(() => {
+      expect([...calls].sort()).toEqual(fields);
+      expect(failures()).toBe(2);
+      expect(screen.queryByText('KEYWORD publication 2')).not.toBeNull();
+    });
+    expect(screen.queryByText('INSTRUCTOR publication 1')).toBeNull();
+    expect(screen.queryByText('MEETING_LOCATION publication 2')).toBeNull();
+    calls.length = 0;
+
+    // One request is still in flight as the next same-version status poll arrives.
+    phase = 'ready';
+    observedStatus = statusFor(2, 3);
+    view.rerender(frame());
+    await waitFor(() => expect([...calls].sort()).toEqual(['INSTRUCTOR', 'MEETING_LOCATION']));
+    await act(async () => finishDelayed());
+    await waitFor(() => { for (const field of fields) expect(screen.queryByText(field + ' publication 2')).not.toBeNull(); });
+    expect(calls.splice(0).sort()).toEqual(['EXAM_CODE', 'INSTRUCTOR', 'MEETING_LOCATION']);
+    expect(failures()).toBe(0);
+    observedStatus = statusFor(2, 4);
+    view.rerender(frame());
+    await act(async () => { await new Promise((done) => setTimeout(done, 220)); });
+    expect(calls).toEqual([]);
+  });
+
   it('moves through search, pagination, detail, and back without losing the output context', async () => {
     const searchCourses = vi.fn<ProductApiPort['searchCourses']>()
       .mockResolvedValueOnce(response(1))
@@ -369,6 +504,31 @@ describe('search focus continuity', () => {
       screen.getByRole('button', { name: 'Open course detail' }),
     ));
     expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
+  });
+
+  it('traverses the same-path course entry and restores its exact list scroll and trigger', async () => {
+    window.history.replaceState(null, '', '/');
+    const searchCourses = vi.fn<ProductApiPort['searchCourses']>().mockResolvedValue(response(1));
+    const courseDetail = vi.fn<ProductApiPort['courseDetail']>().mockRejectedValue(new Error('offline'));
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    render(<BcspI18nProvider initialLocale="en-US"><AppRouterProvider>
+      <main id="bcsp-workspace" tabIndex={-1}><SearchWorkspace runtime={runtimeWith({ searchCourses, courseDetail })}
+        serviceStatus={readyStatus} shellState={shellState} /></main>
+    </AppRouterProvider></BcspI18nProvider>);
+    applyScope(); fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const trigger = await screen.findByRole('button', { name: 'Open course detail' });
+    trigger.focus();
+    const entries = window.history.length;
+    const listPosition = window.scrollY;
+    fireEvent.click(trigger);
+    await screen.findByRole('button', { name: 'Back to results' });
+    expect(window.location.pathname).toBe('/');
+    expect(window.history.length).toBe(entries + 1);
+    expect(window.history.state).toMatchObject({ courseDetailEntry: true, listScroll: listPosition });
+    act(() => window.history.back());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open course detail' })));
+    expect(scroll).toHaveBeenCalledWith({ behavior: 'auto', left: 0, top: listPosition });
+    expect(searchCourses).toHaveBeenCalledTimes(1);
   });
 
   it('offers Back to results and Retry when course detail fails, returning focus to its trigger', async () => {
@@ -598,31 +758,32 @@ describe('search focus continuity', () => {
   }, 15_000);
 });
 
+function renderBrowserRouted(runtime: ProductRuntimePort) {
+  // No initialPath: the router reads and writes window.history like the product does.
+  return render(
+    <BcspI18nProvider initialLocale="en-US">
+      <AppRouterProvider>
+        <SearchSessionProvider>
+          <main id="bcsp-workspace" tabIndex={-1}>
+            <SearchWorkspace runtime={runtime} serviceStatus={readyStatus} shellState={shellState} />
+          </main>
+        </SearchSessionProvider>
+      </AppRouterProvider>
+    </BcspI18nProvider>,
+  );
+}
+
+function resolvedSection() {
+  return vi.fn<ProductApiPort['sectionDetail']>().mockResolvedValue({
+    contractVersion: 3,
+    section: {},
+    variant: {},
+  } as SectionDetailResponseV1);
+}
+
+
 describe('returning from Section detail through browser history', () => {
   const sectionPath = `/sections/${TERM}/NB/12345`;
-
-  function renderBrowserRouted(runtime: ProductRuntimePort) {
-    // No initialPath: the router reads and writes window.history like the product does.
-    return render(
-      <BcspI18nProvider initialLocale="en-US">
-        <AppRouterProvider>
-          <SearchSessionProvider>
-            <main id="bcsp-workspace" tabIndex={-1}>
-              <SearchWorkspace runtime={runtime} serviceStatus={readyStatus} shellState={shellState} />
-            </main>
-          </SearchSessionProvider>
-        </AppRouterProvider>
-      </BcspI18nProvider>,
-    );
-  }
-
-  function resolvedSection() {
-    return vi.fn<ProductApiPort['sectionDetail']>().mockResolvedValue({
-      contractVersion: 3,
-      section: {},
-      variant: {},
-    } as SectionDetailResponseV1);
-  }
 
   /** A runtime for the whole product shell (SharedApplication), skip link included. */
   function shellRuntime(product: Partial<ProductApiPort>): ProductRuntimePort {
@@ -638,7 +799,7 @@ describe('returning from Section detail through browser history', () => {
         openSectionStatus: uncalled,
         openStatus: uncalled,
         searchCourses: uncalled,
-        searchSections: uncalled,
+
         sectionDetail: uncalled,
         serviceStatus: async () => readyStatus,
         ...product,
@@ -1266,5 +1427,77 @@ describe('returning from Section detail through browser history', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('course entry identity and request lifetime', () => {
+  it.each(['success', 'failure'])('ignores a late %s after a filter edit consumes the detail entry', async (outcome) => {
+    window.history.pushState(null, '', '/before-edit');
+    window.history.pushState(null, '', '/');
+    let resolve!: (value: CourseDetailResponseV1) => void;
+    let reject!: (reason: Error) => void;
+    const courseDetail = vi.fn<ProductApiPort['courseDetail']>(() => new Promise((yes, no) => { resolve = yes; reject = no; }));
+    renderBrowserRouted(runtimeWith({ searchCourses: async () => response(1), courseDetail }));
+    applyScope(); fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open course detail' }));
+    await waitFor(() => expect(courseDetail).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Open' }));
+    expect(courseDetail.mock.calls[0]?.[1]?.aborted).toBe(true);
+    await act(async () => { if (outcome === 'success') resolve({ contractVersion: 3, course: response(1).items[0]! }); else reject(new Error('late')); });
+    await screen.findByText('Course results page 1');
+    await waitFor(() => expect(window.history.state?.courseDetailEntry).not.toBe(true));
+    expect(screen.queryByRole('heading', { name: 'Resolved course detail' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Back to results' })).toBeNull();
+    act(() => window.history.back()); await waitFor(() => expect(location.pathname).toBe('/before-edit'));
+  });
+
+  it('restores the second campus trigger for the same course number', async () => {
+    const list = response(1); const item = list.items[0]!;
+    const searchCourses = async () => ({ ...list, items: [item, { ...item, group: { ...item.group, key: { ...item.group.key, campus: 'NK' } } }] });
+    render(<BcspI18nProvider initialLocale="en-US"><AppRouterProvider initialPath="/">
+      <SearchWorkspace runtime={runtimeWith({ searchCourses, courseDetail: async () => ({ contractVersion: 3, course: item }) })}
+        serviceStatus={readyStatus} shellState={shellState} />
+    </AppRouterProvider></BcspI18nProvider>);
+    applyScope(); fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const button = await screen.findByRole('button', { name: 'Newark course detail' }); button.focus(); fireEvent.click(button);
+    fireEvent.click(await screen.findByRole('button', { name: /Back to results/u }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Newark course detail' })));
+  });
+
+  it.each(['browser', 'memory'])('restores the detail entry scroll after Section Back without moving focus (%s)', async (mode) => {
+    window.history.replaceState(null, '', '/');
+    let y = 80; vi.spyOn(globalThis, 'scrollY', 'get').mockImplementation(() => y);
+    vi.spyOn(globalThis, 'scrollTo').mockImplementation((options?: ScrollToOptions | number) => {
+      if (typeof options === 'object') y = options.top ?? 0;
+    });
+    let finish!: (value: CourseDetailResponseV1) => void;
+    const payload: CourseDetailResponseV1 = { contractVersion: 3, course: response(1).items[0]! };
+    const courseDetail = vi.fn<ProductApiPort['courseDetail']>().mockResolvedValueOnce(payload)
+      .mockImplementationOnce(() => new Promise((yes) => { finish = yes; }));
+    const runtime = runtimeWith({ searchCourses: async () => response(1), courseDetail, sectionDetail: resolvedSection() });
+    render(<BcspI18nProvider initialLocale="en-US"><AppRouterProvider {...(mode === 'memory' ? { initialPath: '/' } : {})}>
+      <a href="#bcsp-workspace">Skip fixture</a><main id="bcsp-workspace" tabIndex={-1}>
+        <SearchWorkspace runtime={runtime} serviceStatus={readyStatus} shellState={shellState} />
+      </main>
+    </AppRouterProvider></BcspI18nProvider>);
+    applyScope(); fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open course detail' }));
+    const section = await screen.findByRole('button', { name: 'Inspect Section' }); y = 442; fireEvent.click(section);
+    await screen.findByRole('heading', { name: 'Resolved section detail' }); y = 71;
+    fireEvent.click(screen.getByRole('link', { name: /Back to course results/u }));
+    await waitFor(() => expect(courseDetail).toHaveBeenCalledTimes(2));
+    const skip = screen.getByText('Skip fixture'); skip.focus();
+    await act(async () => finish(payload));
+    await screen.findByRole('heading', { name: 'Resolved course detail' });
+    expect(document.activeElement).toBe(skip); expect(y).toBe(442);
+  });
+
+  it('discards a course marker belonging to the document before reload', async () => {
+    window.history.replaceState({ courseDetailEntry: true, documentBootId: 'old-document', entryId: 1, listScroll: 47,
+      key: { term: TERM, campus: 'NB', courseString: '01:198:211' } }, '', '/');
+    const courseDetail = vi.fn<ProductApiPort['courseDetail']>();
+    renderBrowserRouted(runtimeWith({ courseDetail }));
+    await screen.findByRole('button', { name: 'Apply' });
+    expect(courseDetail).not.toHaveBeenCalled(); expect(window.history.state?.courseDetailEntry).not.toBe(true);
   });
 });

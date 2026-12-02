@@ -666,10 +666,25 @@ function Assert-CommandLineWithoutInstance {
         [string]$version.data.release -ceq $releaseInputs.releaseVersion
     ) "RBCSP.exe version reports release $($version.data.release), not $($releaseInputs.releaseVersion)."
     $describe = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'describe') 'describe'
-    $paths = @($describe.data.commands | ForEach-Object { [string]$_.path })
-    foreach ($path in @('instance start', 'service status', 'instance stop')) {
-        Assert-Condition ($paths -ccontains $path) "RBCSP.exe describe does not list $path."
+    $expected = [string[]]@(
+        'help', 'describe', 'version', 'instance status', 'instance start', 'instance stop', 'serve',
+        'service status', 'catalog subjects', 'catalog core-codes', 'filters options', 'courses search',
+        'courses show', 'sections search', 'sections show', 'open status', 'watch list', 'watch add',
+        'watch remove', 'watch wait', 'terms pull', 'history', 'filters validate', 'filters schema',
+        'open target', 'watch events', 'watch ack', 'watch dismiss', 'watch resume', 'watch reset-audible',
+        'settings get'
+    )
+    $actual = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($command in $describe.data.commands) {
+        Assert-Condition ($null -ne $command) 'RBCSP.exe describe command path is missing.'
+        $property = $command.PSObject.Properties['path']
+        Assert-Condition (
+            $null -ne $property -and $property.Name -ceq 'path' -and $property.Value -is [string]
+        ) 'RBCSP.exe describe command path must be a JSON string named path.'
+        $path = $property.Value
+        Assert-Condition ($actual.Add($path)) "RBCSP.exe describe repeated command path '$path'."
     }
+    Assert-Condition ($actual.SetEquals($expected)) 'RBCSP.exe describe returned a different set of command paths.'
 
     Assert-Condition (-not (Test-Path -LiteralPath $lockPath)) 'RBCSP.exe version or describe wrote an instance lock.'
     Assert-Condition (
@@ -730,6 +745,21 @@ function Assert-CommandLineInstanceCycle {
         Assert-Condition (
             [string]$status.data.termWindow.currentTerm -ceq $CurrentTerm
         ) "service status reports current term $($status.data.termWindow.currentTerm), not $CurrentTerm."
+
+        $list = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'watch list --no-start') 'watch list'
+        Assert-Condition ($list.data.watchConnections -eq 0) 'The headless candidate unexpectedly has a watch audience.'
+        $schema = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'filters schema --no-start') 'filters schema'
+        Assert-Condition (@($schema.data.fields).Count -eq 18) 'The query schema must contain 18 fields.'
+        $settings = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'settings get --no-start') 'settings get'
+        Assert-Condition ($settings.data.openRefreshSeconds -gt 0) 'Missing Open refresh setting.'
+        $history = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'history --no-start') 'history'
+        Assert-Condition ($history.data.offset -eq 0 -and $history.data.limit -gt 0) 'Invalid first history page.'
+        $events = Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'watch events --timeout 1s --no-start'
+        Assert-Condition ($events.Stderr.Length -eq 0 -and $events.Stdout.EndsWith("`n")) 'Watch events must end with LF and have empty stderr.'
+        $lines = @($events.Stdout.TrimEnd() -split "\r?\n")
+        foreach ($line in $lines) { $null = $line | ConvertFrom-Json }
+        $last = $lines[-1] | ConvertFrom-Json
+        Assert-Condition ($events.ExitCode -eq 0 -and ($last.cliContract -is [int] -or $last.cliContract -is [long]) -and $last.cliContract -eq 1 -and $last.ok -and $last.command -ceq 'watch events' -and $last.data.result -ceq 'COMPLETED') 'Watch event stream did not finish.'
 
         $stop = Read-CommandLineSuccess (Invoke-CandidateCommandLine $CandidateRoot $WorkingDirectory 'instance stop') 'instance stop'
         Assert-Condition ($stop.data.stopped -eq $true) "instance stop did not stop the instance: $($stop.data | ConvertTo-Json -Depth 8 -Compress)"
@@ -805,12 +835,21 @@ function Invoke-BrowserSmoke {
         [Parameter(Mandatory = $true)][string]$BaseUrl,
         [Parameter(Mandatory = $true)][string]$Script,
         [Parameter(Mandatory = $true)][string]$Playwright,
-        [Parameter(Mandatory = $true)][string]$Node
+        [Parameter(Mandatory = $true)][string]$Node,
+        [Parameter(Mandatory = $true)][string]$BrowserTemp
     )
 
     Write-Host '==> Running the shared local candidate browser acceptance'
     $previousPreference = $ErrorActionPreference
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    $previousTmpDir = $env:TMPDIR
+    [void][System.IO.Directory]::CreateDirectory($BrowserTemp)
     try {
+        # Edge writes diagnostics alongside its temporary profile.
+        $env:TEMP = $BrowserTemp
+        $env:TMP = $BrowserTemp
+        $env:TMPDIR = $BrowserTemp
         $ErrorActionPreference = 'Continue'
         & $Node $Script `
             --mode local `
@@ -821,6 +860,9 @@ function Invoke-BrowserSmoke {
     }
     finally {
         $ErrorActionPreference = $previousPreference
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
+        $env:TMPDIR = $previousTmpDir
     }
     Assert-Condition ($exitCode -eq 0) "Shared local candidate browser acceptance failed with exit code $exitCode."
 }
@@ -1023,7 +1065,7 @@ try {
     Assert-Condition ($currentWatchableTerm -match '^[0179][0-9]{4}$') 'Service Status did not expose a valid current Rutgers term.'
 
     if ($runBrowserSmoke) {
-        Invoke-BrowserSmoke $run.Origin $BrowserSmokeScript $PlaywrightRoot $NodePath
+        Invoke-BrowserSmoke $run.Origin $BrowserSmokeScript $PlaywrightRoot $NodePath (Join-Path $verificationRoot 'browser-temp')
         $postBrowser = Read-Bootstrap $run.Origin
         Assert-Condition ([string]$postBrowser.data.sessionNonce -ceq $firstNonce) 'Browser acceptance changed the local session nonce.'
         Assert-EmptyPersonalState $postBrowser 'Post-browser Reset'

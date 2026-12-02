@@ -1,0 +1,134 @@
+RBCSP.exe open target --term TERM --campus CAMPUS [options]
+
+Read refresh, scheduler, breaker and freshness data for one target.
+
+Options:
+  --term TERM      The term: a term ID such as 92026, current or next as the
+                   instance's term window names them, or a season and year such
+                   as fall-2026. The instance prepares the course data of the
+                   current and the next term by itself; another term of its
+                   window can be requested with RBCSP.exe terms pull <TERM>
+                   (TERM_NOT_PULLED until then). Required.
+  --campus CAMPUS  One product campus. Required.
+
+Global options:
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --no-start                Fail with INSTANCE_NOT_RUNNING instead of starting
+                            an instance when none is running.
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --wait-ready DURATION     How long to keep asking, every 2 seconds, while the
+                            instance is still listing the terms and campuses
+                            Rutgers offers or preparing the course data a
+                            command needs. A term the instance prepares only
+                            once it is pulled in the page is not waited for.
+                            --timeout still bounds the whole command. Default
+                            30s. From 0s to 24h.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  The OpenRefreshStatusV1 for the term and campus.
+
+Maps to:
+  - POST /api/v1/open/status
+
+Examples:
+  RBCSP.exe open target --term current --campus NB
+
+Error codes:
+  USAGE_ERROR                     Exit 2. Correct the argument named in details
+                                  and repeat the command; RBCSP.exe help
+                                  <command> lists every option.
+  INSTANCE_NOT_RUNNING            Exit 3. No instance is running and --no-start
+                                  was given; run RBCSP.exe instance start, or
+                                  repeat the command without --no-start.
+  INSTANCE_START_FAILED           Exit 3. The headless instance could not be
+                                  launched through powershell.exe; start
+                                  RBCSP.exe yourself, or run RBCSP.exe serve
+                                  --headless as a background job, then repeat
+                                  the command.
+  INSTANCE_START_TIMEOUT          Exit 3. The instance did not answer before
+                                  the start timeout and may still be starting;
+                                  run RBCSP.exe instance status after
+                                  retryAfterSeconds, or repeat the command with
+                                  a longer --start-timeout.
+  INSTANCE_UNREACHABLE            Exit 3. The instance stopped answering; run
+                                  RBCSP.exe instance status, then repeat the
+                                  command.
+  INSTANCE_EXITED                 Exit 3. The instance exited while the command
+                                  ran; repeat the command, which starts a new
+                                  instance unless --no-start is given.
+  MALFORMED_REQUEST (shared)      Exit 4. HTTP 400 is exit 4 and requires
+                                  correcting the request. HTTP 403 or 421
+                                  persisting after rediscovery is exit 3 and
+                                  can be retried.
+  INVALID_FILTER (shared)         Exit 4. Check the visible term and its
+                                  offered campuses in RBCSP.exe service status,
+                                  and check filter values with RBCSP.exe
+                                  filters validate.
+  INVALID_FILTER_OPTION (shared)  Exit 4. A filter value is not offered in that
+                                  term and campus; look it up with RBCSP.exe
+                                  filters options, or RBCSP.exe catalog
+                                  subjects or catalog core-codes, and repeat
+                                  the command with a value they list.
+  TERM_NOT_OFFERED                Exit 4. Use RBCSP.exe service status to
+                                  choose a visible term and an offered campus.
+                                  Ready targets can be queried while
+                                  publication is UNKNOWN.
+  TERM_NOT_PULLED                 Exit 4. Run RBCSP.exe terms pull <TERM> and
+                                  repeat the query when service status reports
+                                  the target usable.
+  CATALOG_NOT_READY (shared)      Exit 6. Course data for the term is not
+                                  downloaded yet; RBCSP.exe service status
+                                  shows its progress. Wait retryAfterSeconds
+                                  and repeat the command.
+  SEARCH_DATA_NOT_READY (shared)  Exit 6. Search data for the targets in
+                                  details is still being prepared; RBCSP.exe
+                                  service status shows its progress. Wait
+                                  retryAfterSeconds, repeat the command with a
+                                  longer --wait-ready, or name with --campus
+                                  only campuses whose targets service status
+                                  reports usable.
+  DISCOVERY_NOT_READY             Exit 6. The instance has not yet listed the
+                                  terms and campuses Rutgers offers, as only
+                                  happens in a data folder that has never had
+                                  such a listing, and serves no term until it
+                                  has; RBCSP.exe service status shows
+                                  discovery.availability. Wait
+                                  retryAfterSeconds, or repeat the command with
+                                  a longer --wait-ready; while
+                                  discovery.errorCode is set, its attempts to
+                                  list them are failing.
+  UPSTREAM_UNAVAILABLE (shared)   Exit 6. The instance could not serve the data
+                                  right now, for example while it rebuilds its
+                                  search snapshot; wait retryAfterSeconds and
+                                  repeat the command.
+  INTERNAL_ERROR (shared)         Exit 1. The instance failed while answering;
+                                  repeat the command once, and report the
+                                  traceId if it fails again.
+  OUTPUT_TOO_LARGE                Exit 4. The result is larger than
+                                  --max-bytes; repeat the command with a larger
+                                  --max-bytes, or ask for less: a smaller
+                                  --page-size or --limit, or the summary view.
+  RESPONSE_MALFORMED              Exit 1. The instance answered in a form this
+                                  RBCSP.exe cannot decode, which happens when
+                                  RBCSP.exe was replaced while an older
+                                  instance kept running; run RBCSP.exe instance
+                                  stop, or end the RBCSP process if that fails
+                                  too, then repeat the command.
+  INTERNAL                        Exit 1. The command line failed unexpectedly;
+                                  report message together with the output of
+                                  RBCSP.exe version.

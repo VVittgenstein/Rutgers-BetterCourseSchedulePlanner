@@ -43,9 +43,8 @@ export interface StatePanelProps {
   readonly marker?: ReactNode;
 }
 
-/* Text glyphs inside the 40px marker circle (spec 4.13): loading ⟳, empty –, error ! */
 const defaultMarkers: Readonly<Record<StatePanelProps['kind'], string>> = {
-  loading: '⟳',
+  loading: '',
   empty: '–',
   error: '!',
 };

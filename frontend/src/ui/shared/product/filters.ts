@@ -1,3 +1,4 @@
+import { ACTIVE_QUERY_CONTRACT_VERSION } from './contracts/common';
 import type {
   AvailabilityWindowV1,
   CourseQueryRequestV1,
@@ -8,8 +9,6 @@ import type {
   FilterValuesV1,
   ModalityFilterV1,
   PageRequestV1,
-  SectionQueryRequestV1,
-  SectionSortV1,
 } from './contracts/query';
 
 export const FILTER_FIELD_IDS = Object.freeze([
@@ -323,7 +322,7 @@ export function toFilterValuesV1(state: FilterStateV1): FilterValuesV1 {
 }
 
 export function toFilterRequestV1(state: FilterStateV1): FilterRequestV3 {
-  return { contractVersion: 3, values: toFilterValuesV1(state) };
+  return { contractVersion: ACTIVE_QUERY_CONTRACT_VERSION, values: toFilterValuesV1(state) };
 }
 
 export function serializeFilterRequestV1(state: FilterStateV1): string {
@@ -335,15 +334,6 @@ export function createCourseQueryRequestV1(
   page: PageRequestV1 = { page: 1, pageSize: 25 },
   sort: CourseSortV1 = { field: 'RELEVANCE', direction: 'DESCENDING' },
 ): CourseQueryRequestV1 {
-  validatePage(page);
-  return { filters: toFilterRequestV1(state), page: { ...page }, sort: { ...sort } };
-}
-
-export function createSectionQueryRequestV1(
-  state: FilterStateV1,
-  page: PageRequestV1 = { page: 1, pageSize: 25 },
-  sort: SectionSortV1 = { field: 'SECTION_INDEX', direction: 'ASCENDING' },
-): SectionQueryRequestV1 {
   validatePage(page);
   return { filters: toFilterRequestV1(state), page: { ...page }, sort: { ...sort } };
 }

@@ -21,6 +21,7 @@ import type {
 } from '../personal/contracts';
 import {
   LocalPageFrame,
+  LocalRevisionTag,
   completeAction,
   type LocalPageAsyncState,
   type MaybePromise,
@@ -201,7 +202,7 @@ function SavedViewCard({
       <div className="local-personal__identity">
         <div>
           <p className="local-personal__meta">
-            {local.t('local.saved.revision', { revision: local.formatNumber(definition.revision) })}
+            <LocalRevisionTag revision={definition.revision} />
           </p>
           <h4>{definition.name}</h4>
         </div>
@@ -209,7 +210,7 @@ function SavedViewCard({
           {local.t(MATCH_MESSAGE[matchState])}
         </span>
       </div>
-      <span className="local-personal__badge" data-state={compatible ? 'READY' : 'DANGER'}>
+      <span className="local-personal__badge" data-state={compatible ? 'READY' : definition.content.status}>
         {local.t(compatible
           ? 'local.saved.compatible'
           : reviewReasons === null ? 'local.saved.incompatible' : 'local.saved.match.review_required')}

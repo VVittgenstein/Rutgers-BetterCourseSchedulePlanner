@@ -73,7 +73,9 @@ export function PublicProductBootstrap({
         }),
         ...(socket === undefined ? {} : { socket }),
       });
-      setState({ status: 'READY', runtime });
+      setState({ status: 'READY', runtime: bootstrap.filterSchema
+        ? { product: runtime.product, watch: runtime.watch, dispose: () => runtime?.dispose(), initialFilterSchema: bootstrap.filterSchema }
+        : runtime });
     } catch (error) {
       const reason = error instanceof ProductBootstrapError
         ? error.reason

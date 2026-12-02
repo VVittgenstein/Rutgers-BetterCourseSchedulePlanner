@@ -1,3 +1,6 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { browserLaunchOptions, installCaptureBuild, useOfflineFixture } from './visual-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -620,18 +623,16 @@ test('HTML stays single-entry while Vite and package checks allow unrelated evol
   assert.deepEqual(validatePackageScripts(packageJson.scripts), []);
   assert.equal(packageJson.scripts['test:i18n'], 'vitest run --config vitest.config.ts');
   assert.match(packageJson.scripts.verify, /npm run test:i18n/u);
-  const extraScripts = { ...packageJson.scripts, 'build:alternate': 'vite --config sub/vite.config.ts' };
-  assert.deepEqual(validatePackageScripts(extraScripts), []);
-  const missingArtifactCheck = {
-    ...packageJson.scripts,
-    'build:public': 'vite build --config vite.public.config.ts',
-  };
-  assert.match(validatePackageScripts(missingArtifactCheck).join('\n'), /verify-target-build\.mjs public/u);
-  const lateSourceGuard = {
-    ...packageJson.scripts,
-    'build:local': 'vite build --config vite.local.config.ts && npm run guard:imports && node ./tools/verify-target-build.mjs local',
-  };
-  assert.match(validatePackageScripts(lateSourceGuard).join('\n'), /npm run guard:imports then vite build/u);
+  assert.deepEqual(validatePackageScripts({ ...packageJson.scripts, formatting: 'prettier --check src' }), []);
+  for (const [name, command] of [
+    ['build:alternate', 'vite build'], ['bundle:public', 'vite build --config vite.public.config.ts'],
+    ['build:local', 'vite build && node ./tools/build-targets.mjs local'],
+    ['build:public', 'node ./tools/build-targets.mjs public || vite build'], ['release', 'vite build'],
+  ]) {
+    assert.ok(validatePackageScripts({ ...packageJson.scripts, [name]: command }).length, name);
+  }
+  const runner = readFileSync(resolve(toolsDirectory, 'build-targets.mjs'), 'utf8');
+  assert.match(runner, /const graph = verifyRepositoryImportGraph\(\);[\s\S]*if \(graph.state !== 'PASS'\)[\s\S]*else \{[\s\S]*await build\(\{ configFile \}\);[\s\S]*verifyBuildDirectory\(target\)/u);
 });
 
 test('rejects a raw NUL byte in an active source file', () => {
@@ -663,17 +664,7 @@ test('rejects a raw NUL byte in an active source file', () => {
   assert.deepEqual(validateSourceTextEncoding(escaped), []);
 });
 
-test('the shipped active sources contain no raw NUL bytes', () => {
-  const guardPath = resolve(toolsDirectory, 'verify-import-graph.mjs');
-  const result = spawnSync(process.execPath, [guardPath, '--json'], {
-    cwd: repositoryRoot,
-    encoding: 'utf8',
-  });
-  assert.equal(result.status, 0, result.stdout);
-  assert.doesNotMatch(result.stdout, /raw NUL byte/u);
-});
-
-test('--json emits JSON on stdout only', () => {
+test('the shipped sources pass the NUL check and --json emits JSON on stdout only', () => {
   const guardPath = resolve(toolsDirectory, 'verify-import-graph.mjs');
   const result = spawnSync(process.execPath, [guardPath, '--json'], {
     cwd: repositoryRoot,
@@ -681,6 +672,7 @@ test('--json emits JSON on stdout only', () => {
   });
   assert.equal(result.stderr, '');
   assert.equal(result.status, 0, result.stdout);
+  assert.doesNotMatch(result.stdout, /raw NUL byte/u);
   assert.equal(JSON.parse(result.stdout).state, 'PASS');
 });
 
@@ -695,4 +687,41 @@ test('unknown CLI arguments fail closed with JSON-only stdout', () => {
   const report = JSON.parse(result.stdout);
   assert.equal(report.state, 'FAIL');
   assert.match(report.errors.join('\n'), /unknown argument/u);
+});
+
+test('all production build commands stop before emitting on a failed source gate, and inspect each built target', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'rbcsp-build-runner-'));
+  try {
+    writeFileSync(resolve(dir, 'build-targets.mjs'), readFileSync(resolve(toolsDirectory, 'build-targets.mjs')));
+    writeFileSync(resolve(dir, 'verify-import-graph.mjs'), "export const verifyRepositoryImportGraph=()=>({state:process.env.GRAPH}); export const renderHumanReport=r=>'graph '+r.state");
+    writeFileSync(resolve(dir, 'verify-target-build.mjs'), "export const verifyBuildDirectory=target=>({target,state:process.env.ARTIFACT}); export const renderHumanReport=r=>'check '+r.target+' '+r.state");
+    const vite = resolve(dir, 'node_modules/vite');
+    mkdirSync(vite, { recursive: true });
+    writeFileSync(resolve(vite, 'package.json'), JSON.stringify({ type: 'module', exports: './stub.mjs' }));
+    writeFileSync(resolve(vite, 'stub.mjs'), "import {basename} from 'node:path'; export const build=async o=>console.log('build '+basename(o.configFile))");
+    for (const [graph, artifact, status, steps] of [
+      ['FAIL', 'PASS', 1, ['graph FAIL']],
+      ['PASS', 'FAIL', 1, ['graph PASS', 'build vite.local.config.ts', 'check local FAIL']],
+      ['PASS', 'PASS', 0, ['graph PASS', 'build vite.local.config.ts', 'check local PASS', 'build vite.public.config.ts', 'check public PASS']],
+    ]) {
+      const run = spawnSync(process.execPath, [resolve(dir, 'build-targets.mjs'), 'local', 'public'], {
+        encoding: 'utf8', env: { ...process.env, GRAPH: graph, ARTIFACT: artifact },
+      });
+      assert.equal(run.status, status, run.stderr);
+      assert.deepEqual(run.stdout.trim().split(/\r?\n/u), steps);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('capture configuration selects the executable and keeps explicit live addresses out of offline routing', async () => {
+  assert.deepEqual(browserLaunchOptions({}), { headless: true, channel: 'msedge' });
+  assert.deepEqual(browserLaunchOptions({ BCSP_BROWSER_EXECUTABLE: 'edge-test' }), { headless: true, executablePath: 'edge-test' });
+  for (const target of ['local', 'public']) {
+    assert.equal(useOfflineFixture(target, {}), true);
+    assert.equal(useOfflineFixture(target, { BCSP_VISUAL_BASE_URL: 'http://example.invalid' }), false);
+    assert.equal(useOfflineFixture(target, { ['BCSP_' + target.toUpperCase() + '_BASE_URL']: 'http://example.invalid' }), false);
+    assert.equal(useOfflineFixture(target, { BCSP_VISUAL_BASE_URL: 'http://example.invalid', BCSP_VISUAL_OFFLINE_FIXTURE: '1' }), true);
+    await installCaptureBuild({ route: () => assert.fail('intercepted live document') }, target, 'http://example.invalid',
+      { BCSP_VISUAL_BASE_URL: 'http://example.invalid' });
+  }
 });

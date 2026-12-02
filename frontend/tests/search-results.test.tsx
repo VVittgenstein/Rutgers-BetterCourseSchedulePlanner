@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { cleanup, createEvent, fireEvent, render as renderLibrary, screen, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import type { MatchExplanation } from '../src/ui/shared/product';
 import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,7 +10,6 @@ import {
   CourseDetailView,
   CourseResultsView,
   SectionDetailView,
-  SectionResultsView,
 } from '../src/ui/shared/search/results';
 import type {
   CatalogFieldKnowledge,
@@ -18,8 +19,8 @@ import type {
   NormalizedOccurrenceV1,
   NormalizedSectionV1,
   SectionDetailResponseV1,
+  SectionKey,
   SectionQueryItemV1,
-  SectionQueryResponseV1,
 } from '../src/ui/shared/product';
 import type { SupportedLocale } from '../src/ui/shared/i18n/contract';
 import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
@@ -70,7 +71,7 @@ function variant(
   };
 }
 
-function normalizedSection(key = SECTION_KEY): NormalizedSectionV1 {
+function normalizedSection(key: SectionKey = SECTION_KEY): NormalizedSectionV1 {
   return {
     key,
     variantKey: { fingerprint: 'lecture', group: GROUP_KEY },
@@ -107,7 +108,7 @@ function normalizedSection(key = SECTION_KEY): NormalizedSectionV1 {
   };
 }
 
-function occurrence(key = SECTION_KEY): NormalizedOccurrenceV1 {
+function occurrence(key: SectionKey = SECTION_KEY): NormalizedOccurrenceV1 {
   return {
     key: { ordinal: 1, section: key },
     rawCode: known('LEC'),
@@ -134,7 +135,7 @@ function occurrence(key = SECTION_KEY): NormalizedOccurrenceV1 {
 
 function sectionItem(
   outcome: 'MATCH' | 'UNCERTAIN' | 'NO_MATCH',
-  key = SECTION_KEY,
+  key: SectionKey = SECTION_KEY,
 ): SectionQueryItemV1 {
   const reasons = outcome === 'UNCERTAIN'
     ? [{ code: 'UNKNOWN_VALUE', field: 'instructors' }] as const
@@ -189,11 +190,23 @@ const COURSE_RESPONSE: CourseQueryResponseV1 = {
 
 afterEach(cleanup);
 
-function expandCourseSections(label = 'Show 1 Sections'): void {
+function expandCourseSections(label = 'Show 1 Section'): void {
   for (const disclosure of screen.getAllByText(label)) fireEvent.click(disclosure);
 }
 
 describe('typed search result and detail views', () => {
+  it.each([['1_0', '1 credit'], ['1', '1 credit'], ['2_0', '2 credits'], ['0_5', '0.5 credits']])(
+    'uses the English credit unit for %s', (value, label) => {
+      const item = COURSE_RESPONSE.items[0]!;
+      const variant = { ...FIRST_VARIANT, credits: known(value) };
+      const response = { ...COURSE_RESPONSE, items: [{ ...item, group: { ...item.group, variantKeys: [variant.key] },
+        variants: [{ ...item.variants[0]!, variant }] }] };
+      render(<CourseResultsView onCourseDetail={() => undefined} onPageChange={() => undefined}
+        response={response} sectionHref={(key) => '/sections/' + key.index} />);
+      expect(screen.getByText(label)).toBeTruthy();
+    },
+  );
+
   it('formats Rutgers encoded credit values without exposing their storage representation', () => {
     const response: CourseQueryResponseV1 = {
       ...COURSE_RESPONSE,
@@ -316,40 +329,13 @@ describe('typed search result and detail views', () => {
     );
 
     expect(screen.queryByRole('heading', { name: hiddenTitle })).toBeNull();
-    expect(screen.getByText('Show 1 Sections')).toBeTruthy();
-    fireEvent.click(screen.getByText('Show 1 Sections'));
+    expect(screen.getByText('Show 1 Section')).toBeTruthy();
+    fireEvent.click(screen.getByText('Show 1 Section'));
     expect(courseView.container.querySelector('[data-section-index="12345"]')).not.toBeNull();
     expect(courseView.container.querySelector('[data-section-index="54321"]')).toBeNull();
     courseView.unmount();
 
-    const sectionResponse: SectionQueryResponseV1 = {
-      contractVersion: 1,
-      items: [
-        {
-          courseFilterMatches: [],
-          section: sectionItem('MATCH'),
-          textMatch: null,
-          variant: FIRST_VARIANT,
-        },
-        {
-          courseFilterMatches: [],
-          section: sectionItem('NO_MATCH', SECOND_SECTION_KEY),
-          textMatch: null,
-          variant: SECOND_VARIANT,
-        },
-      ],
-      page: { page: 1, pageSize: 25, total: 2, totalPages: 1 },
-    };
-    const sectionView = render(
-      <SectionResultsView
-        onCourseDetail={() => undefined}
-        onPageChange={() => undefined}
-        response={sectionResponse}
-        sectionHref={(key) => `/sections/${key.index}`}
-      />,
-    );
-    expect(sectionView.container.querySelector('[data-section-index="12345"]')).not.toBeNull();
-    expect(sectionView.container.querySelector('[data-section-index="54321"]')).toBeNull();
+
   });
 
   it('keeps Sections unmounted by default and exposes the complete cards through native keyboard disclosure', () => {
@@ -368,7 +354,7 @@ describe('typed search result and detail views', () => {
       />,
     );
 
-    const summary = screen.getByText('Show 1 Sections').closest('summary');
+    const summary = screen.getByText('Show 1 Section').closest('summary');
     const details = summary?.closest('details');
     expect(summary).not.toBeNull();
     expect(details?.open).toBe(false);
@@ -382,7 +368,7 @@ describe('typed search result and detail views', () => {
     details.open = true;
     fireEvent(details, new Event('toggle'));
 
-    expect(screen.getByText('Hide 1 Sections')).toBeTruthy();
+    expect(screen.getByText('Hide 1 Section')).toBeTruthy();
     const row = view.container.querySelector<HTMLElement>('[data-section-index="12345"]')!;
     expect(row).not.toBeNull();
     expect(row.querySelector('.search-results__section-title')?.textContent).toBe('12345');
@@ -415,7 +401,7 @@ describe('typed search result and detail views', () => {
       />,
     );
 
-    fireEvent.click(screen.getByText('Show 1 Sections'));
+    fireEvent.click(screen.getByText('Show 1 Section'));
     const [disclosureId] = onSectionDisclosureChange.mock.calls[0] ?? [];
     expect(disclosureId).toBe('2026-9\u0000NB\u000001:198:211\u0000lecture');
     expect(onSectionDisclosureChange).toHaveBeenCalledWith(disclosureId, true);
@@ -432,7 +418,7 @@ describe('typed search result and detail views', () => {
         />
       </BcspI18nProvider>,
     );
-    expect(screen.getByText('Hide 1 Sections')).toBeTruthy();
+    expect(screen.getByText('Hide 1 Section')).toBeTruthy();
     expect(view.container.querySelector('[data-section-index="12345"]')).not.toBeNull();
   });
 
@@ -471,7 +457,7 @@ describe('typed search result and detail views', () => {
   it('states a doubt every Section shares once above the list instead of on every row', () => {
     // Stale live seat evidence is a target-wide condition: the first seconds
     // after launch, or a failed Open fetch. Repeating it per row buries the list.
-    const stale = (key: typeof SECTION_KEY): SectionQueryItemV1 => {
+    const stale = (key: SectionKey): SectionQueryItemV1 => {
       const item = sectionItem('UNCERTAIN', key);
       return {
         ...item,
@@ -590,16 +576,16 @@ describe('typed search result and detail views', () => {
       />,
     );
 
-    fireEvent.click(screen.getAllByText('Show 1 Sections')[0]!);
+    fireEvent.click(screen.getAllByText('Show 1 Section')[0]!);
     const links = screen.getAllByRole('link', { name: 'Open section' });
     expect(links[0]?.getAttribute('href')).toBe('/catalog/2026-9/NB/section/12345');
     const click = createEvent.click(links[0]!, { button: 0 });
     fireEvent(links[0]!, click);
     expect(click.defaultPrevented).toBe(true);
     expect(navigate).toHaveBeenCalledWith(SECTION_KEY);
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: 'Next' }));
     expect(page).toHaveBeenCalledWith(2);
-    expect(screen.getByRole('button', { name: 'Previous' }).hasAttribute('disabled')).toBe(true);
+    expect(within(screen.getByRole('navigation')).getByRole('button', { name: 'Previous' }).hasAttribute('disabled')).toBe(true);
   });
 
   it.each([
@@ -620,41 +606,13 @@ describe('typed search result and detail views', () => {
       />,
     );
 
-    fireEvent.click(screen.getAllByText('Show 1 Sections')[0]!);
+    fireEvent.click(screen.getAllByText('Show 1 Section')[0]!);
     const link = screen.getAllByRole('link', { name: 'Open section' })[0]!;
     const click = createEvent.click(link, eventInit);
     fireEvent(link, click);
 
     expect(click.defaultPrevented).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
-  });
-
-  it('renders typed Section results and course navigation without flattening their variant', () => {
-    const detail = vi.fn();
-    const response: SectionQueryResponseV1 = {
-      contractVersion: 1,
-      items: [{
-        courseFilterMatches: [],
-        section: sectionItem('MATCH'),
-        textMatch: null,
-        variant: FIRST_VARIANT,
-      }],
-      page: { page: 1, pageSize: 25, total: 1, totalPages: 1 },
-    };
-    render(
-      <SectionResultsView
-        onCourseDetail={detail}
-        onPageChange={() => undefined}
-        response={response}
-        sectionHref={(key) => `/sections/${key.index}`}
-      />,
-    );
-
-    const heading = screen.getByRole('heading', { name: 'Data Structures' });
-    expect(heading.parentElement?.querySelector('.search-results__identity')?.textContent)
-      .toContain('01:198:211');
-    fireEvent.click(screen.getByRole('button', { name: 'Course detail' }));
-    expect(detail).toHaveBeenCalledWith(GROUP_KEY);
   });
 
   it('shows reusable Course and Section detail fields from typed responses', () => {
@@ -685,4 +643,52 @@ describe('typed search result and detail views', () => {
     expect(screen.getByText('No permission required').closest('.search-results__field')
       ?.classList.contains('search-results__field--full-row')).toBe(true);
   });
+});
+
+it('renders the Rust match explanation inside an expanded Section and localizes raw course codes', () => {
+  const explanation: MatchExplanation = JSON.parse(readFileSync(process.cwd() + '/../crates/bcsp-contracts/tests/golden/match-explanation-v1.json', 'utf8'));
+  const section = { ...sectionItem('MATCH'), explanation };
+  const variant = { ...FIRST_VARIANT, offeringUnit: known('01'), offeringUnitTitle: known(''), campusLocations: known(['1']), coreCodes: known(['QQ', 'AHo']) };
+  render(<SectionDetailView sectionHref={() => '/'} response={{ contractVersion: 3, variant, section }} />, 'zh-CN');
+  expect(screen.getByText('代码 01')).toBeTruthy();
+  expect(screen.getByText('代码 1')).toBeTruthy();
+  expect(screen.getByText('QQ, AHo')).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/代码 (QQ|AHo)/u);
+  expect(screen.getByText('缺少可靠数据。')).toBeTruthy();
+  expect(screen.getByText('开放状态')).toBeTruthy();
+  expect(document.body.textContent).not.toContain('Open 状态');
+});
+
+it('resets page drafts for a replacement result on the same page and gates all paging controls while loading', () => {
+  const next = vi.fn();
+  const tree = (response: CourseQueryResponseV1, pending = false) => <BcspI18nProvider initialLocale="en-US">
+    <CourseResultsView response={response} onPageChange={next} searchDisabled={pending} onCourseDetail={() => {}} sectionHref={() => '#'} />
+  </BcspI18nProvider>;
+  const first = { ...COURSE_RESPONSE, page: { page: 1, pageSize: 25, total: 200, totalPages: 8 } };
+  const view = renderLibrary(tree(first)); const input = screen.getByRole('spinbutton') as HTMLInputElement;
+  fireEvent.change(input, { target: { value: '6' } });
+  view.rerender(tree({ ...first })); expect(input.value).toBe('1');
+  fireEvent.change(input, { target: { value: '3' } });
+  const replacement = { ...first, page: { ...first.page, total: 1, totalPages: 1 } };
+  view.rerender(tree(replacement)); expect(input.value).toBe('1');
+  expect(screen.getByText('Page 1 / 1 · 1 result')).toBeTruthy();
+  view.rerender(tree(first, true)); expect(input.disabled).toBe(true);
+  for (const button of view.container.querySelectorAll<HTMLButtonElement>('.search-results__pagination-actions button')) {
+    expect(button.disabled).toBe(true); fireEvent.click(button);
+  }
+  fireEvent.keyDown(input, { key: 'Enter' }); expect(next).not.toHaveBeenCalled();
+});
+
+it('marks the complete group identity and uses an observed campus name where available', () => {
+  const nb = COURSE_RESPONSE.items[0]!;
+  const nk = { ...nb, group: { ...nb.group, key: { ...nb.group.key, campus: 'NK' } } };
+  const view = render(<CourseResultsView response={{ ...COURSE_RESPONSE, items: [nb, nk] }} onCourseDetail={() => {}}
+    onPageChange={() => {}} sectionHref={() => '#'} />);
+  expect([...view.container.querySelectorAll<HTMLButtonElement>('button[data-course-key]')].map((button) => JSON.parse(button.dataset.courseKey!)))
+    .toEqual([nb, nk].map(({ group }) => [group.key.term, group.key.campus, group.key.courseString]));
+  view.unmount();
+  const item = sectionItem('MATCH');
+  render(<SectionDetailView sectionHref={() => '#'} response={{ contractVersion: 3, variant: FIRST_VARIANT, section: item }} />);
+  expect(screen.getByText('NB · New Brunswick')).toBeTruthy();
+  expect(screen.queryByText('Code NB')).toBeNull();
 });

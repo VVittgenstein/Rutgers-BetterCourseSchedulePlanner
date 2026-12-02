@@ -1,14 +1,11 @@
+import { assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { chromium } from 'playwright';
 import { localBootstrapFixture } from './local-bootstrap-fixture.mjs';
 
-const baseUrl = process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
-const executablePath = process.env.BCSP_BROWSER_EXECUTABLE
-  ?? (process.platform === 'win32'
-    ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-    : undefined);
+const baseUrl = process.env.BCSP_LOCAL_BASE_URL ?? process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
 const outputDirectory = resolve(
   process.cwd(),
   process.env.BCSP_VISUAL_OUTPUT ?? 'test-results/course-section-flow',
@@ -216,12 +213,6 @@ const courseResponse = {
   items: [courseItem],
   page: { page: 1, pageSize: 25, total: 1, totalPages: 1 },
 };
-const sectionResponse = {
-  contractVersion: 3,
-  items: [{ courseFilterMatches: [], section: sectionItem, textMatch: null, variant }],
-  page: { page: 1, pageSize: 25, total: 1, totalPages: 1 },
-};
-
 async function installApi(page, requests) {
   const localBootstrap = localBootstrapFixture();
   const routes = new Map([
@@ -235,7 +226,7 @@ async function installApi(page, requests) {
     ['/api/v1/catalog/discovery', discovery],
     ['/api/v1/service/status', serviceStatus],
     ['/api/v1/query/courses', courseResponse],
-    ['/api/v1/query/sections', sectionResponse],
+    ['/api/v1/local/desired-watch', { contractVersion: 1, authorityGeneration: 1, entries: [] }],
     ['/api/v1/query/course-detail', { contractVersion: 3, course: courseItem }],
     ['/api/v1/query/section-detail', { contractVersion: 3, section: sectionItem, variant }],
   ]);
@@ -306,7 +297,7 @@ async function assertNoOverflow(page, name) {
 }
 
 async function assertPointerOnlyPressFeedback(page, name, requests) {
-  const search = page.getByRole('button', { name: 'Search', exact: true });
+  const search = page.locator('.bcsp-search-workspace__submit button[type="submit"]');
   const queriesBeforeGestures = requests.filter(({ path }) => path === '/api/v1/query/courses').length;
   await search.scrollIntoViewIfNeeded();
   const reducedBox = await search.boundingBox();
@@ -329,7 +320,7 @@ async function assertPointerOnlyPressFeedback(page, name, requests) {
     throw new Error(`${name}: reduced-motion pointer cancellation unexpectedly submitted a query`);
   }
 
-  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' });
   try {
     for (const key of [' ', 'Enter']) {
       await search.focus();
@@ -349,14 +340,15 @@ async function assertPointerOnlyPressFeedback(page, name, requests) {
     if (box === null) throw new Error(`${name}: Search button is not measurable`);
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
+    await page.waitForTimeout(180);
     const pointerState = await search.evaluate((element) => ({
       pressed: element.getAttribute('data-pointer-pressed'),
       transform: getComputedStyle(element).transform,
     }));
     await page.mouse.move(box.x + box.width + 24, box.y + box.height / 2);
     await page.mouse.up();
-    if (pointerState.pressed !== 'true' || pointerState.transform !== 'matrix(1, 0, 0, 1, 0, 1)') {
-      throw new Error(`${name}: pointer press feedback was not the required 1px translation ${JSON.stringify(pointerState)}`);
+    if (pointerState.pressed !== 'true' || pointerState.transform !== 'none') {
+      throw new Error(`${name}: pointer activation displaced the button or lost its pressed state ${JSON.stringify(pointerState)}`);
     }
     if (await search.getAttribute('data-pointer-pressed') !== null) {
       throw new Error(`${name}: pointer press state did not clear after pointerup`);
@@ -365,13 +357,14 @@ async function assertPointerOnlyPressFeedback(page, name, requests) {
       throw new Error(`${name}: pointer or keyboard feedback gesture unexpectedly submitted a query`);
     }
   } finally {
-    await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
   }
 }
 
 async function assertStyledOptionScroll(page, name) {
   const bandGroup = page.locator('[role="group"][aria-label="Course number band"]');
   const scrollRegion = page.locator('.filter-panel__dictionary-options').filter({ has: bandGroup });
+  await bandGroup.getByRole('checkbox').first().focus();
   const metrics = await scrollRegion.evaluate((element) => {
     const style = getComputedStyle(element);
     return {
@@ -435,7 +428,8 @@ async function assertStyledOptionScroll(page, name) {
   }
   await keyword.press('Escape');
 
-  const subjectRegion = page.locator('.filter-panel__subject-list');
+  const subjectRegion = page.locator('[data-filter-row="FLT-C03"] .filter-panel__subject-list');
+  await subjectRegion.getByRole('checkbox').first().focus();
   const subjectMetrics = await subjectRegion.evaluate((element) => {
     const style = getComputedStyle(element);
     return {
@@ -535,13 +529,50 @@ async function assertPlainEnglishFilterLabels(page, name) {
     'Synchronous',
     'Asynchronous',
   ]) {
-    if (await page.getByText(label, { exact: true }).count() === 0) {
+    if (await page.getByText(label, { exact: true }).count() === 0 && await page.getByRole('checkbox', { name: label, exact: true }).count() === 0) {
       throw new Error(`${name}: missing plain-language filter label ${JSON.stringify(label)}`);
     }
   }
 }
 
+async function assertNarrowCourseCard(page, name) {
+  const card = page.locator('.search-results__group').first();
+  const layout = await card.evaluate((element) => {
+    const header = element.querySelector('.search-results__group-header');
+    const metadata = header.querySelector('.search-results__identity');
+    const button = header.querySelector('button');
+    const disclosure = element.querySelector('details');
+    const summary = disclosure.querySelector('summary');
+    return {
+      columns: getComputedStyle(header).gridTemplateColumns.split(' ').length,
+      overflow: metadata.scrollWidth - metadata.clientWidth,
+      buttonBottom: button.getBoundingClientRect().bottom,
+      headerBottom: header.getBoundingClientRect().bottom,
+      disclosureTop: disclosure.getBoundingClientRect().top,
+      disclosureWidth: disclosure.getBoundingClientRect().width,
+      summaryWidth: summary.getBoundingClientRect().width,
+      separator: getComputedStyle(disclosure).borderTopWidth,
+    };
+  });
+  if (layout.columns !== 2 || layout.overflow > 1 || layout.buttonBottom > layout.headerBottom + 1
+    || layout.headerBottom > layout.disclosureTop + 1 || layout.separator !== '1px'
+    || Math.abs(layout.disclosureWidth - layout.summaryWidth) > 1) {
+    throw new Error(name + ': narrow course header or disclosure geometry ' + JSON.stringify(layout));
+  }
+}
+
 async function assertSectionFactGrid(page, name) {
+  if (page.viewportSize().width < 768) {
+    const grids = await page.locator('[data-detail-route="true"] .search-results__field-list').evaluateAll((lists) =>
+      lists.map((list) => ({
+        columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
+        fullWidth: [...list.children].every((field) =>
+          Math.abs(field.getBoundingClientRect().width - list.getBoundingClientRect().width) <= 1),
+      })));
+    if (!grids.length || grids.some((grid) => grid.columns !== 1 || !grid.fullWidth)) {
+      throw new Error(name + ': narrow Section fields did not use one full-width column');
+    }
+  }
   const sectionFields = page.locator('.search-results__field-list').last();
   const permissionField = sectionFields.locator('.search-results__field--full-row');
   if (await permissionField.count() !== 1) {
@@ -568,13 +599,12 @@ async function assertSectionFactGrid(page, name) {
 
 await mkdir(outputDirectory, { recursive: true });
 const browser = await chromium.launch({
-  ...(executablePath === undefined ? {} : { executablePath }),
+  ...browserLaunchOptions(),
   args: ['--disable-gpu', '--disable-features=OverlayScrollbar,FluentOverlayScrollbar'],
-  headless: true,
 });
 
 const warmupPage = await browser.newPage({ viewport: { width: 320, height: 240 } });
-await warmupPage.setContent('<style>html,body{margin:0;background:#efeee8}</style>');
+await warmupPage.setContent('<html style="background:#1e1e1e;color-scheme:dark"></html>');
 await warmupPage.screenshot();
 await warmupPage.close();
 
@@ -592,8 +622,15 @@ try {
     const name = `course-results-${viewport.name}`;
     const requests = [];
     const page = await browser.newPage({
-      colorScheme: 'light', hasTouch: viewport.width === 390, locale: 'en-US', reducedMotion: 'reduce', viewport,
+      colorScheme: 'dark', ...touchOptions(viewport.width), locale: 'en-US', reducedMotion: 'reduce', viewport,
     });
+    await assertPointer(page);
+    if (!useOfflineFixture('local')) {
+      await captureLivePage(page, baseUrl, '/', resolve(outputDirectory, name + '-live.png'));
+      await page.close();
+      continue;
+    }
+    await installCaptureBuild(page, 'local', baseUrl);
     await installApi(page, requests);
     await page.goto(`${baseUrl}/local.html`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'Search courses' }).waitFor();
@@ -603,10 +640,17 @@ try {
     const bandGroup = page.locator('[role="group"][aria-label="Course number band"]');
     await bandGroup.getByRole('checkbox', { name: '200-level', exact: true }).check();
     await page.getByRole('group', { name: 'Open status' }).getByRole('checkbox', { name: 'Open' }).check();
+    const chipLayout = await page.locator('.filter-panel__active').evaluate((strip) => {
+      const chips = strip.querySelector('.filter-panel__chips').getBoundingClientRect();
+      const clear = strip.querySelector('button.bcsp-action').getBoundingClientRect();
+      const title = strip.querySelector('.filter-panel__active-title').getBoundingClientRect();
+      return { top: chips.top, firstRowBottom: Math.max(clear.bottom, title.bottom), countRow: getComputedStyle(strip, '::after').gridRowStart };
+    });
+    if (chipLayout.top < chipLayout.firstRowBottom - 1 || chipLayout.countRow !== '1') throw new Error(name + ': chips overlap the count or clear action');
     if (viewport.width === 1440) await assertPointerOnlyPressFeedback(page, name, requests);
     const queriesBeforeSearch = requests.filter(({ path }) => path === '/api/v1/query/courses').length;
-    await page.getByRole('button', { name: 'Search', exact: true }).click();
-    await page.getByRole('heading', { name: '01:198:211' }).waitFor();
+    await page.locator('.bcsp-search-workspace__submit button[type="submit"]').click();
+    await page.getByRole('heading', { name: 'Data Structures and Algorithms' }).waitFor();
     const queriesAfterSearch = requests.filter(({ path }) => path === '/api/v1/query/courses').length;
     if (queriesAfterSearch !== queriesBeforeSearch + 1) {
       throw new Error(`${name}: explicit Search submitted ${queriesAfterSearch - queriesBeforeSearch} course queries instead of one`);
@@ -618,6 +662,7 @@ try {
       || query.body.payload.filters.values.includeIncomplete?.modality !== false) {
       throw new Error(`${name}: Course query did not preserve the combined filters`);
     }
+    if (viewport.width < 768) await assertNarrowCourseCard(page, name);
     const disclosures = page.locator('details.search-results__section-disclosure');
     if (await disclosures.count() !== 1 || await disclosures.first().getAttribute('open') !== null) {
       throw new Error(`${name}: Course Sections must exist and remain collapsed by default`);
@@ -631,9 +676,29 @@ try {
     });
 
     if (viewport.width === 1440) {
-      await page.getByText('Show 1 Sections', { exact: true }).click();
+      const group = page.locator('[data-course-group="01:198:211"]');
+      const before = await group.boundingBox();
+      const openFilter = page.getByRole('group', { name: 'Open status' }).getByRole('checkbox', { name: 'Open', exact: true });
+      await openFilter.evaluate((input) => input.click());
+      await page.locator('.search-results__changed[data-visible="true"]').waitFor();
+      const after = await group.boundingBox();
+      if (!before || !after || Math.abs(before.y - after.y) > 1) throw new Error(name + ': changing filters displaced the first course');
+      await openFilter.evaluate((input) => input.click());
+      await page.locator('.search-results__changed').waitFor({ state: 'hidden' });
+
+      const detailButton = group.getByRole('button', { name: 'Course detail' });
+      await detailButton.focus();
+      const list = await page.evaluate(() => ({ length: history.length, scroll: scrollY, path: location.pathname }));
+      await detailButton.click();
+      await page.locator('.search-results__detail').waitFor();
+      const entry = await page.evaluate(() => ({ length: history.length, marked: history.state?.courseDetailEntry, path: location.pathname }));
+      if (entry.length !== list.length + 1 || !entry.marked || entry.path !== list.path) throw new Error(name + ': missing same-path detail entry');
+      await page.goBack();
+      await page.waitForFunction(() => document.activeElement?.closest('[data-course-group]') && document.activeElement.classList.contains('search-results__button'));
+      if (Math.abs(await page.evaluate(() => scrollY) - list.scroll) > 1) throw new Error(name + ': course list scroll was not restored');
+      await page.getByText('Show 1 Section', { exact: true }).click();
       await page.getByRole('link', { name: 'Open section' }).click();
-      await page.getByRole('heading', { name: /01:198:211.*12345/u }).waitFor();
+      await page.locator('[data-detail-route="true"] .search-results__detail [data-section-index="12345"]').waitFor();
       if (new URL(page.url()).pathname !== `/sections/${currentTerm}/NB/12345`) {
         throw new Error(`direct Section navigation did not preserve the canonical URL: ${page.url()}`);
       }
@@ -650,11 +715,17 @@ try {
         path: resolve(outputDirectory, 'section-detail-desktop.png'),
       });
     }
+    if (viewport.width < 768) {
+      await disclosures.first().locator('summary').click();
+      await disclosures.first().locator('.search-results__section-link').first().click();
+      await page.locator('[data-detail-route="true"] .search-results__detail').waitFor();
+      await assertSectionFactGrid(page, name);
+    }
     await page.close();
   }
 } finally {
   await browser.close();
 }
 
-const flowSnapshotCount = flowViewports.length + 1;
+const flowSnapshotCount = flowViewports.length + Number(useOfflineFixture('local'));
 process.stdout.write(`Course and section flow snapshots: PASS (${flowSnapshotCount}/${flowSnapshotCount})\n`);

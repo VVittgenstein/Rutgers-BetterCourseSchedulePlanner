@@ -122,6 +122,7 @@ const ADDITIONAL_PRODUCT_MARKERS = Object.freeze({
     'mail_settings',
   ]),
   LOCAL_RESET: Object.freeze(['local_user_data_reset']),
+  PERSISTENT_ACTIVE_WATCH: Object.freeze(['local.watch.intent.', 'The saved watch state could not be read', 'Saved watch']),
 });
 const PUBLIC_TARGET_DENY_CAPABILITIES = Object.freeze([
   Object.freeze({
@@ -475,7 +476,7 @@ export function verifyBuildDirectory(target, root = frontendRoot) {
   });
 }
 
-function renderHumanReport(report) {
+export function renderHumanReport(report) {
   if (report.state === 'FAIL') {
     return [
       `${report.target} target build: FAIL`,

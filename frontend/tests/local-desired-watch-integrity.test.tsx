@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
+import { watchIntentText } from '../src/ui/local/i18n/catalog';
 import { AppRouterProvider } from '../src/ui/shared/routing';
 import type {
   ProductApiPort,
@@ -192,6 +193,9 @@ function productApi(): ProductApiPort {
     catalogDiscovery: unexpected,
     courseDetail: unexpected,
     filterSchema: unexpected,
+    filterOptions: unexpected,
+    validateDynamicFilters: unexpected,
+    serviceStatus: unexpected,
     openSectionStatus: vi.fn(async ({ sectionKey }) => ({
       contractVersion: 1 as const,
       sectionKey,
@@ -233,9 +237,9 @@ function productApi(): ProductApiPort {
       counterSnapshot: SNAPSHOT,
     })),
     searchCourses: unexpected,
-    searchSections: unexpected,
+
     sectionDetail: unexpected,
-  } as ProductApiPort;
+  } satisfies ProductApiPort;
 }
 
 function silentAudio(): WatchAudioController {
@@ -325,6 +329,7 @@ function desk(
           audio={silentAudio()}
           initialSelected={options.selected ?? [SECTION]}
           intent={intent}
+          intentText={watchIntentText('en-US')}
           runtime={runtime}
         >
           <div aria-label="Section selection fixtures">
@@ -525,8 +530,8 @@ describe('a page that joined late still sees what is running', () => {
     // stopped from.
     expect(view.value().isRemovable(SECTION)).toBe(false);
     const fixtures = screen.getByLabelText('Section selection fixtures');
-    const button = within(fixtures).getByRole('button');
-    expect(button.hasAttribute('disabled')).toBe(true);
+    expect(within(fixtures).queryByRole('button')).toBeNull();
+    expect(within(fixtures).getByRole('link').getAttribute('href')).toBe('/watch');
     act(() => { view.value().remove(SECTION); });
     expect(view.value().selected).toHaveLength(1);
   });
@@ -555,7 +560,8 @@ describe('a page that joined late still sees what is running', () => {
     act(() => { view.value().remove(SECTION); });
     expect(view.value().selected).toHaveLength(1);
     const fixtures = screen.getByLabelText('Section selection fixtures');
-    expect(within(fixtures).getByRole('button').hasAttribute('disabled')).toBe(true);
+    expect(within(fixtures).queryByRole('button')).toBeNull();
+    expect(within(fixtures).getByRole('link').getAttribute('href')).toBe('/watch');
     if (!fail) held.resolve();
   });
 
@@ -1086,7 +1092,7 @@ describe('a closed socket is a cutoff over every answer, not a list of sections'
     async (state, _label, before) => {
       const server = authority();
       const held = deferred<void>();
-      const running = () => ok(snapshot([entry(SECTION, { running: true })]));
+      const running = async () => ok(snapshot([entry(SECTION, { running: true })]));
       const inFlight = async () => {
         await held.promise;
         return running();
@@ -1192,8 +1198,8 @@ describe('a closed socket is a cutoff over every answer, not a list of sections'
 });
 
 describe('the search entry says exactly what the desk says', () => {
-  function fixtureButton(): HTMLElement {
-    return within(screen.getByLabelText('Section selection fixtures')).getByRole('button');
+  function selectionFixture() {
+    return within(screen.getByLabelText('Section selection fixtures'));
   }
 
   it.each([
@@ -1248,7 +1254,8 @@ describe('the search entry says exactly what the desk says', () => {
     server.queue(async () => response());
     const view = desk(server.fetchImplementation, { selected: [], sections: [SECTION] });
     await waitFor(() => expect(view.value().intentStatus).toBe('READY'));
-    expect(fixtureButton().textContent).toBe(expected);
+    if (expected === 'Add to watch list') expect(selectionFixture().getByRole('button', { name: 'Add to watch Section 00001' })).toBeTruthy();
+    else expect(selectionFixture().getByText(expected, { selector: '.watch-workspace__badge' })).toBeTruthy();
   });
 
   it('says the state is unreadable rather than guessing at it', async () => {
@@ -1256,7 +1263,7 @@ describe('the search entry says exactly what the desk says', () => {
     server.queue(async () => new Response('nope', { status: 500 }));
     const view = desk(server.fetchImplementation, { selected: [], sections: [SECTION] });
     await waitFor(() => expect(view.value().intentStatus).toBe('FAILED'));
-    expect(fixtureButton().textContent).toBe('Watch state unreadable');
+    expect(selectionFixture().getByText('Watch state unreadable')).toBeTruthy();
   });
 
   it('says the state is still being read rather than guessing at it', async () => {
@@ -1266,8 +1273,8 @@ describe('the search entry says exactly what the desk says', () => {
       await held.promise;
       return ok(snapshot([entry(SECTION, { running: true })]));
     });
-    const view = desk(server.fetchImplementation, { selected: [], sections: [SECTION] });
-    await waitFor(() => expect(fixtureButton().textContent).toBe('Reading watch state…'));
+    desk(server.fetchImplementation, { selected: [], sections: [SECTION] });
+    await waitFor(() => expect(selectionFixture().getByText('Reading watch state…')).toBeTruthy());
     held.resolve();
   });
 });
@@ -1551,4 +1558,33 @@ describe('the mutation answer is decoded as strictly as the read', () => {
       { section: OTHER, policy: POLICY },
     ], snapshot([entry(SECTION), entry(OTHER)]) as never)).rejects.toThrow();
   });
+});
+
+it.each([true, false])('keeps a stop with a remaining server row out of batch start (pendingDisarm=%s)', async (pendingDisarm) => {
+  const server = authority();
+  const stopping = entry(SECTION, { policy: null, running: true, pendingDisarm, revision: 5 });
+  const stopped = entry(SECTION, { policy: null, revision: 6, epoch: 6 });
+  server.queue(async () => ok(snapshot([stopping])), async () => ok(snapshot([stopping])), async () => ok(committed(snapshot([stopped]), 6)));
+  const view = desk(server.fetchImplementation);
+  await waitFor(() => expect(view.value().intentStateFor(SECTION)).toBe('STOPPING'));
+  expect(screen.getByRole('button', { name: 'Start selected · 0' }).hasAttribute('disabled')).toBe(true);
+  await act(async () => { await view.value().startSelected(POLICY); });
+  expect(server.writes()).toHaveLength(0);
+  const row = within(deskRow(SECTION));
+  expect(row.getByRole('button', { name: 'Remove' }).hasAttribute('disabled')).toBe(true);
+  await act(async () => row.getByRole('button', { name: 'Refresh watch state' }).click());
+  expect(server.reads()).toHaveLength(2);
+  await act(async () => row.getByRole('button', { name: 'Retry stop' }).click());
+  expect(server.writes()[0]?.body).toMatchObject({ payload: { section: SECTION, policy: null, basedOnRevision: 5, authorityGeneration: 1 } });
+  await waitFor(() => expect(row.getByRole('button', { name: 'Remove' }).hasAttribute('disabled')).toBe(false));
+});
+
+it('translates the service reason on an affected row', async () => {
+  const server = authority();
+  server.queue(async () => ok(snapshot([{ ...entry(SECTION), failure: { classification: 'PERMANENT', reason: 'TERM_OUT_OF_RANGE', retryScheduled: false } }])));
+  const view = desk(server.fetchImplementation);
+  await waitFor(() => expect(view.value().intentStatus).toBe('READY'));
+  const row = deskRow(SECTION);
+  expect(row.textContent).toContain('current-or-next-term watch range');
+  expect(row.textContent).not.toContain('TERM_OUT_OF_RANGE');
 });

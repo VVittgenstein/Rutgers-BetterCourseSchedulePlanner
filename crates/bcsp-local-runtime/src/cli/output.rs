@@ -96,14 +96,9 @@ impl ExitStatus {
             }
             Self::Rejected => "Change the request: it was refused as given.",
             Self::NotFound => "Change the key: the object it names does not exist.",
-            Self::Unavailable => "Wait retryAfterSeconds, then repeat the same command.",
-            Self::WaitTimeout => {
-                "Decide whether to keep waiting. Reserved for the watch commands of a later \
-                 phase."
-            }
-            Self::WaitInterrupted => {
-                "Repeat the wait. Reserved for the watch commands of a later phase."
-            }
+            Self::Unavailable => "Wait retryAfterSeconds when supplied. Otherwise retry later.",
+            Self::WaitTimeout => "Inspect the last observations and repeat the wait if needed.",
+            Self::WaitInterrupted => "Inspect the interruption reason before reconnecting.",
         }
     }
 
@@ -138,6 +133,8 @@ pub(crate) enum CliErrorCode {
     UsageError,
     UnknownCommand,
     InstanceNotRunning,
+    PackageUnverified,
+    ReceiptsUnsupported,
     InstanceStartFailed,
     InstanceStartTimeout,
     InstanceUnreachable,
@@ -148,6 +145,18 @@ pub(crate) enum CliErrorCode {
     TermNotOffered,
     TermNotPulled,
     SectionsNotFound,
+    NotWatchable,
+    NotInWatchList,
+    WatchNotActive,
+    EpisodeActionRejected,
+    WatchTargetNotFound,
+    StaleGeneration,
+    StaleRevision,
+    AuthorityFull,
+    LimitExceeded,
+    MutationIdConflict,
+    WaitTimeout,
+    WaitInterrupted,
     OutputTooLarge,
     ResponseMalformed,
     Internal,
@@ -158,6 +167,8 @@ impl CliErrorCode {
         Self::UsageError,
         Self::UnknownCommand,
         Self::InstanceNotRunning,
+        Self::PackageUnverified,
+        Self::ReceiptsUnsupported,
         Self::InstanceStartFailed,
         Self::InstanceStartTimeout,
         Self::InstanceUnreachable,
@@ -168,6 +179,18 @@ impl CliErrorCode {
         Self::TermNotOffered,
         Self::TermNotPulled,
         Self::SectionsNotFound,
+        Self::NotWatchable,
+        Self::NotInWatchList,
+        Self::WatchNotActive,
+        Self::EpisodeActionRejected,
+        Self::WatchTargetNotFound,
+        Self::StaleGeneration,
+        Self::StaleRevision,
+        Self::AuthorityFull,
+        Self::LimitExceeded,
+        Self::MutationIdConflict,
+        Self::WaitTimeout,
+        Self::WaitInterrupted,
         Self::OutputTooLarge,
         Self::ResponseMalformed,
         Self::Internal,
@@ -178,6 +201,8 @@ impl CliErrorCode {
             Self::UsageError => "USAGE_ERROR",
             Self::UnknownCommand => "UNKNOWN_COMMAND",
             Self::InstanceNotRunning => "INSTANCE_NOT_RUNNING",
+            Self::PackageUnverified => "INSTANCE_PACKAGE_UNVERIFIED",
+            Self::ReceiptsUnsupported => "RECEIPTS_UNSUPPORTED",
             Self::InstanceStartFailed => "INSTANCE_START_FAILED",
             Self::InstanceStartTimeout => "INSTANCE_START_TIMEOUT",
             Self::InstanceUnreachable => "INSTANCE_UNREACHABLE",
@@ -188,6 +213,19 @@ impl CliErrorCode {
             Self::TermNotOffered => "TERM_NOT_OFFERED",
             Self::TermNotPulled => "TERM_NOT_PULLED",
             Self::SectionsNotFound => "SECTIONS_NOT_FOUND",
+            Self::NotWatchable => "NOT_WATCHABLE",
+            Self::NotInWatchList => "NOT_IN_WATCH_LIST",
+            Self::WatchNotActive => "WATCH_NOT_ACTIVE",
+            Self::EpisodeActionRejected => "EPISODE_ACTION_REJECTED",
+            Self::WatchTargetNotFound => "WATCH_TARGET_NOT_FOUND",
+            Self::StaleGeneration => "STALE_GENERATION",
+            Self::StaleRevision => "STALE_REVISION",
+            Self::AuthorityFull => "AUTHORITY_FULL",
+            Self::LimitExceeded => "LIMIT_EXCEEDED",
+            Self::MutationIdConflict => "MUTATION_ID_CONFLICT",
+            Self::WaitTimeout => "WAIT_TIMEOUT",
+            Self::WaitInterrupted => "WAIT_INTERRUPTED",
+
             Self::OutputTooLarge => "OUTPUT_TOO_LARGE",
             Self::ResponseMalformed => "RESPONSE_MALFORMED",
             Self::Internal => "INTERNAL",
@@ -207,6 +245,16 @@ impl CliErrorCode {
                 false,
                 "Use one of the candidates in details, or run RBCSP.exe help for the list of \
                  commands.",
+            ),
+            Self::PackageUnverified => (
+                ExitStatus::InstanceUnavailable,
+                false,
+                "Close the older instance from its own console and start the executable in this package.",
+            ),
+            Self::ReceiptsUnsupported => (
+                ExitStatus::Rejected,
+                false,
+                "Run RBCSP.exe instance stop and start the updated instance before issuing episode commands.",
             ),
             Self::InstanceNotRunning => (
                 ExitStatus::InstanceUnavailable,
@@ -265,26 +313,77 @@ impl CliErrorCode {
             Self::TermNotOffered => (
                 ExitStatus::Rejected,
                 false,
-                "The instance's listing of terms and campuses has no campus for the term: it is \
-                 outside the term window, or Rutgers has not published it. Repeat the command \
-                 with a term RBCSP.exe service status lists in termWindow.visibleTerms with \
-                 publication PUBLISHED.",
+                "Use RBCSP.exe service status to choose a visible term and an offered campus. Ready targets can be queried while publication is UNKNOWN.",
             ),
             Self::TermNotPulled => (
                 ExitStatus::Rejected,
                 false,
-                "The term in details is one the instance prepares only once it is pulled \
-                 (autoManaged false in RBCSP.exe service status), and nothing is downloading its \
-                 data, so waiting does not help. Ask the person to pull it with the Pull button of \
-                 the term in the RBCSP page and repeat the command once service status reports its \
-                 targets usable, or choose the current or the next term.",
+                "Run RBCSP.exe terms pull <TERM> and repeat the query when service status reports the target usable.",
+            ),
+            Self::NotWatchable => (
+                ExitStatus::Rejected,
+                false,
+                "Choose a watchable term from RBCSP.exe service status.",
+            ),
+            Self::NotInWatchList => (
+                ExitStatus::Rejected,
+                false,
+                "Add the section with RBCSP.exe watch add or omit --no-add.",
+            ),
+            Self::WatchNotActive => (
+                ExitStatus::Rejected,
+                false,
+                "Read RBCSP.exe watch list for the current materialization stamp.",
+            ),
+            Self::EpisodeActionRejected => (
+                ExitStatus::Rejected,
+                false,
+                "Check the watch mode and current episode state with RBCSP.exe watch events.",
+            ),
+            Self::WatchTargetNotFound => (
+                ExitStatus::NotFound,
+                false,
+                "Read current watch, alert and episode identifiers with RBCSP.exe watch events.",
+            ),
+            Self::StaleGeneration => (
+                ExitStatus::Unavailable,
+                true,
+                "Read the current watch list and retry the requested change.",
+            ),
+            Self::StaleRevision => (
+                ExitStatus::Unavailable,
+                true,
+                "Read the current watch revision and retry the requested change.",
+            ),
+            Self::AuthorityFull => (
+                ExitStatus::Unavailable,
+                true,
+                "Retry the request after the instance completes authority maintenance.",
+            ),
+            Self::LimitExceeded => (
+                ExitStatus::Rejected,
+                false,
+                "Remove unused watches before adding additional sections.",
+            ),
+            Self::MutationIdConflict => (
+                ExitStatus::Rejected,
+                false,
+                "Read the current watch list before submitting another mutation.",
+            ),
+            Self::WaitTimeout => (
+                ExitStatus::WaitTimeout,
+                false,
+                "Inspect the last observations before deciding how long to wait again.",
+            ),
+            Self::WaitInterrupted => (
+                ExitStatus::WaitInterrupted,
+                true,
+                "Inspect the interruption reason and watch list before reconnecting.",
             ),
             Self::SectionsNotFound => (
                 ExitStatus::NotFound,
                 false,
-                "No key given names a section in the course data of its term and campus; find \
-                 the sections with RBCSP.exe sections search and repeat the command with their \
-                 keys.",
+                "Find the missing sections with RBCSP.exe sections search and repeat the command with their current keys.",
             ),
             Self::OutputTooLarge => (
                 ExitStatus::Rejected,
@@ -318,10 +417,7 @@ const fn shared_entry(code: ApiErrorCode) -> (u16, bool, &'static str) {
         ApiErrorCode::MalformedRequest => (
             400,
             false,
-            "The instance refused the request itself; with httpStatus 403 or 421 the instance \
-             changed while the command ran and repeating it can succeed; otherwise compare \
-             RBCSP.exe version with RBCSP.exe instance status and run RBCSP.exe instance stop \
-             when the releases differ.",
+            "HTTP 400 is exit 4 and requires correcting the request. HTTP 403 or 421 persisting after rediscovery is exit 3 and can be retried.",
         ),
         ApiErrorCode::UnsupportedProtocolVersion => (
             400,
@@ -349,10 +445,7 @@ const fn shared_entry(code: ApiErrorCode) -> (u16, bool, &'static str) {
         ApiErrorCode::InvalidFilter => (
             400,
             false,
-            "The request was refused as given: the term must be one RBCSP.exe service status \
-             lists in termWindow.visibleTerms with publication PUBLISHED, the campus NB, NK or CM \
-             and one Rutgers lists for that term, and every filter value in a form RBCSP.exe \
-             help <command> describes; correct it and repeat the command.",
+            "Check the visible term and its offered campuses in RBCSP.exe service status, and check filter values with RBCSP.exe filters validate.",
         ),
         ApiErrorCode::InvalidFilterOption => (
             400,
@@ -423,8 +516,7 @@ const fn local_entry(code: LocalApiErrorCode) -> (u16, bool, &'static str) {
         LocalApiErrorCode::MalformedRequest => (
             400,
             false,
-            "The instance refused the request body; compare RBCSP.exe version with RBCSP.exe \
-             instance status and run RBCSP.exe instance stop when the releases differ.",
+            "HTTP 400 is exit 4 and requires correcting the request. HTTP 403 or 421 persisting after rediscovery is exit 3 and can be retried.",
         ),
         LocalApiErrorCode::UnsupportedProtocolVersion => (
             400,
@@ -484,13 +576,12 @@ const fn local_entry(code: LocalApiErrorCode) -> (u16, bool, &'static str) {
         LocalApiErrorCode::TermOutOfRange => (
             422,
             false,
-            "The term is outside the terms this instance offers; choose a term from its term \
-             window.",
+            "Choose a manual term in the local window. The current and next terms are managed automatically and require no manual pull.",
         ),
         LocalApiErrorCode::TermNotPublished => (
             422,
             false,
-            "Rutgers has not published that term yet; choose another term.",
+            "Rutgers may not have published the term, or the saved discovery list may be stale. Check service status and refresh discovery.",
         ),
         LocalApiErrorCode::StorageBusy => (
             503,
@@ -704,6 +795,17 @@ impl CliError {
         &self.0.details
     }
 
+    pub(crate) fn interruption_reason(&self) -> Option<&str> {
+        self.0
+            .details
+            .iter()
+            .find_map(|d| d.get("reason")?.as_str())
+    }
+
+    pub(crate) fn result_data(&self) -> Option<&serde_json::Value> {
+        self.0.data.as_ref()
+    }
+
     #[cfg(test)]
     pub(crate) fn data(&self) -> Option<&serde_json::Value> {
         self.0.data.as_ref()
@@ -832,9 +934,41 @@ impl Payload {
         Self(Box::new(Plain(value)))
     }
 
+    /// An object with a named array of complete items and additional metadata.
+    pub(crate) fn array(value: serde_json::Value, field: &'static str) -> Self {
+        Self::list(JsonList { value, field })
+    }
+
     /// A payload holding a list that `--max-bytes` may shorten.
     pub(crate) fn list(value: impl ListData + 'static) -> Self {
         Self(Box::new(Listed(value)))
+    }
+}
+
+#[derive(Clone)]
+struct JsonList {
+    value: serde_json::Value,
+    field: &'static str,
+}
+
+impl Serialize for JsonList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.value.serialize(serializer)
+    }
+}
+
+impl ListData for JsonList {
+    fn len(&self) -> usize {
+        self.value[self.field].as_array().expect("list field").len()
+    }
+    fn first(&self, keep: usize) -> Self {
+        let mut result = self.clone();
+        result.value[self.field]
+            .as_array_mut()
+            .expect("list field")
+            .truncate(keep);
+        result.value["truncated"] = serde_json::json!(SizeTruncation::new(keep, self.len()));
+        result
     }
 }
 
@@ -1075,14 +1209,7 @@ pub(crate) fn finish(
             warnings: &warnings,
         },
     };
-    let failure = |error: CliError| {
-        let bytes = write_document::<()>(&frame, Body::Error(&error), style)
-            .unwrap_or_else(|_| fallback_document(command));
-        Written {
-            bytes,
-            exit: error.exit(),
-        }
-    };
+    let failure = |error| bounded_failure(error, &frame, style, max_bytes.unwrap_or(65536));
     match result {
         Err(error) => failure(error),
         Ok(payload) => match fit(&payload, &frame, style, max_bytes) {
@@ -1092,6 +1219,236 @@ pub(crate) fn finish(
             },
             Err(error) => failure(error),
         },
+    }
+}
+
+fn unverified_count(watch: &serde_json::Value) -> u64 {
+    let keys = watch["unverified"].as_array().map_or(0, Vec::len);
+    watch["unverifiedCount"]
+        .as_u64()
+        .unwrap_or_default()
+        .max(keys as u64)
+}
+
+/// Keep the original exit category and the evidence needed to reconcile saved watches.
+fn fit_cleanup_evidence(
+    error: &CliError,
+    frame: &Frame<'_>,
+    mut style: Style,
+    limit: u64,
+    sections: Option<usize>,
+) -> Option<Written> {
+    let data = error.result_data()?;
+    let watch = data.get("desiredWatch")?;
+    let count = unverified_count(watch);
+    if watch["cleanupError"].is_null() && count == 0 {
+        return None;
+    }
+
+    let minimum =
+        serde_json::json!({"cleanupError": watch["cleanupError"], "unverifiedCount": count});
+    let fields = ["unverified", "added", "retained", "removed"];
+    let mut summary = minimum.clone();
+    for name in fields {
+        if let Some(rows) = watch[name].as_array() {
+            summary[name] = serde_json::json!([]);
+            if name != "unverified" {
+                summary[format!("{name}Count")] = rows.len().into();
+            }
+        }
+    }
+    // First try reducing just the key lists, preserving the other diagnostics.
+    let mut payload = serde_json::Map::new();
+    for (name, value) in data.as_object()? {
+        if name != "desiredWatch" && !(name == "sections" && sections.is_some()) {
+            payload.insert(name.clone(), value.clone());
+        }
+    }
+    payload.insert("desiredWatch".into(), summary);
+    let mut doc = serde_json::json!({
+        "cliContract":CLI_CONTRACT, "ok":false, "command":frame.command,
+        "error":ErrorObject::new(error), "meta":frame.meta, "data":payload,
+    });
+    if let Some(total) = sections {
+        doc["data"]["sections"] = serde_json::json!([]);
+        doc["data"]["truncated"] = serde_json::json!(SizeTruncation::new(0, total));
+    }
+
+    let encode = |doc: &serde_json::Value, style: Style| {
+        let mut bytes = if style.pretty {
+            serde_json::to_vec_pretty(doc)
+        } else {
+            serde_json::to_vec(doc)
+        }
+        .expect("error evidence JSON");
+        bytes.push(b'\n');
+        if style.utf8 {
+            bytes
+        } else {
+            ascii_escape(bytes)
+        }
+    };
+    let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
+    let mut best = encode(&doc, style);
+    if !fits(&best) {
+        let mut header = ErrorObject::new(error);
+        header.message = error.code_name();
+        header.details = &[];
+        let meta = Meta {
+            instance: None,
+            warnings: &[],
+            ..frame.meta
+        };
+        doc["error"] = serde_json::json!(header);
+        doc["meta"] = serde_json::json!(meta);
+        best = encode(&doc, style);
+    }
+    if !fits(&best) {
+        style.pretty = false;
+        doc["error"]["hint"] = "Use RBCSP.exe watch list to check the saved entries.".into();
+        best = encode(&doc, style);
+        if !fits(&best) {
+            doc["data"] = serde_json::json!({"desiredWatch":minimum});
+            best = encode(&doc, style);
+            if !fits(&best) {
+                return None;
+            }
+        }
+    }
+
+    // Unconfirmed keys have first claim on the remaining bytes. Each list
+    // keeps a complete prefix, measured after encoding and ASCII escaping.
+    for name in fields {
+        let Some(rows) = watch[name].as_array() else {
+            continue;
+        };
+        let originally_present = doc["data"]["desiredWatch"].get(name).is_some();
+        let mut keep = 0;
+        let (mut low, mut high) = (1, rows.len());
+        while low <= high {
+            let n = low + (high - low) / 2;
+            doc["data"]["desiredWatch"][name] = serde_json::json!(&rows[..n]);
+            let bytes = encode(&doc, style);
+            if fits(&bytes) {
+                keep = n;
+                best = bytes;
+                low = n + 1;
+            } else {
+                high = n - 1;
+            }
+        }
+        if keep > 0 || originally_present {
+            doc["data"]["desiredWatch"][name] = serde_json::json!(&rows[..keep]);
+        } else {
+            doc["data"]["desiredWatch"]
+                .as_object_mut()
+                .unwrap()
+                .remove(name);
+        }
+    }
+    Some(Written {
+        bytes: best,
+        exit: error.exit(),
+    })
+}
+
+fn bounded_failure(mut error: CliError, frame: &Frame<'_>, style: Style, limit: u64) -> Written {
+    let render = |frame: &Frame<'_>, error: &CliError, style| {
+        write_document::<()>(frame, Body::Error(error), style)
+            .unwrap_or_else(|_| fallback_document(frame.command))
+    };
+    let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
+    let full = render(frame, &error, style);
+    if fits(&full) {
+        return Written {
+            bytes: full,
+            exit: error.exit(),
+        };
+    }
+    let mut omitted_sections = None;
+    if error.code() == ErrorCode::Cli(CliErrorCode::WaitTimeout)
+        && let Some(sections) = error
+            .0
+            .data
+            .as_mut()
+            .and_then(|v| v.get_mut("sections"))
+            .and_then(|v| v.as_array_mut())
+    {
+        let rows = std::mem::take(sections);
+        let mut best = None;
+        let (mut low, mut high) = (0, rows.len());
+        while low <= high {
+            let keep = low + (high - low) / 2;
+            let data = error.0.data.as_mut().unwrap();
+            data["sections"] = serde_json::json!(&rows[..keep]);
+            data["truncated"] = serde_json::json!(SizeTruncation::new(keep, rows.len()));
+            let bytes = render(frame, &error, style);
+            if fits(&bytes) {
+                best = Some(bytes);
+                low = keep + 1;
+            } else if keep == 0 {
+                break;
+            } else {
+                high = keep - 1;
+            }
+        }
+        if let Some(bytes) = best {
+            return Written {
+                bytes,
+                exit: error.exit(),
+            };
+        }
+        omitted_sections = Some(rows.len());
+    }
+    if let Some(summary) = fit_cleanup_evidence(&error, frame, style, limit, omitted_sections) {
+        return summary;
+    }
+    if omitted_sections.is_some() {
+        error = CliError::cli(
+            CliErrorCode::OutputTooLarge,
+            "The timeout summary exceeds --max-bytes.",
+        );
+    }
+    error.0.details.clear();
+    error.0.data = None;
+    error.0.message = error.0.message.chars().take(100).collect();
+    let small = Frame {
+        command: frame.command,
+        meta: Meta {
+            warnings: &[],
+            instance: None,
+            ..frame.meta
+        },
+    };
+    let bytes = render(&small, &error, style);
+    if fits(&bytes) {
+        return Written {
+            bytes,
+            exit: error.exit(),
+        };
+    }
+    error.0.message = error.code_name().into();
+    let mut bytes = render(
+        &small,
+        &error,
+        Style {
+            pretty: false,
+            ..style
+        },
+    );
+    if !fits(&bytes) {
+        // Only bounded contract strings remain: a known command name, stable
+        // error code, release and UTC timestamp. This fits the 1 KiB CLI minimum.
+        let minimal = serde_json::json!({"cliContract":CLI_CONTRACT,"command":small.command,"ok":false,
+            "error":{"code":error.code_name(),"codeSet":error.code().code_set(),"source":error.code().source(),
+                "message":error.code_name(),"retryable":error.retryable(),"details":[],
+                "hint":"See RBCSP.exe describe for this error."},"meta":small.meta});
+        bytes = serde_json::to_vec(&minimal).expect("minimal error envelope");
+        bytes.push(b'\n');
+    }
+    Written {
+        bytes,
+        exit: error.exit(),
     }
 }
 
@@ -1118,10 +1475,23 @@ fn fit(
         return Ok(full);
     }
     let too_large = |size: usize| {
-        CliError::cli(
+        let error = CliError::cli(
             CliErrorCode::OutputTooLarge,
             format!("the result is {size} bytes and --max-bytes is {limit}"),
-        )
+        );
+        // A successful observation can still have an unconfirmed cleanup.
+        // Recover it from the already-rendered document only on this error path.
+        if frame.command == Some("watch wait")
+            && let Ok(mut envelope) = serde_json::from_slice::<serde_json::Value>(&full)
+            && let Some(watch) = envelope["data"].get_mut("desiredWatch")
+        {
+            let count = unverified_count(watch);
+            if !watch["cleanupError"].is_null() || count > 0 {
+                watch["unverifiedCount"] = count.into();
+                return error.with_data(serde_json::json!({"desiredWatch": watch.take()}));
+            }
+        }
+        error
     };
     let Some(items) = payload.0.items() else {
         return Err(too_large(full.len()));
@@ -1206,6 +1576,84 @@ mod tests {
             title: "names".to_owned(),
             items: (0..count).map(|index| format!("item-{index:04}")).collect(),
             truncated: None,
+        }
+    }
+
+    #[test]
+    fn small_error_envelopes_keep_cleanup_failures_and_a_prefix_of_unverified_keys() {
+        let keys: Vec<_> = (0..160).map(|i| format!("92026/NB/{i:05}")).collect();
+        for code in [
+            CliErrorCode::WaitInterrupted,
+            CliErrorCode::InstanceUnreachable,
+            CliErrorCode::WaitTimeout,
+        ] {
+            for pretty in [false, true] {
+                let error=CliError::cli(code,"long diagnostic ".repeat(300))
+                    .with_detail(serde_json::json!({"extra":"x".repeat(2048)}))
+                    .with_data(serde_json::json!({
+                        "reason":"CONNECTION_LOST", "sections":[{"note":"x".repeat(2048)}],
+                        "desiredWatch":{"added":keys,"retained":keys,"removed":[],"unverified":keys,"cleanupError":"MUTATION_UNCONFIRMED"}
+                    }));
+                let expected = error.exit();
+                let written = finish(
+                    Response::failure(error),
+                    Some("watch wait"),
+                    Style {
+                        pretty,
+                        utf8: false,
+                    },
+                    Some(1024),
+                );
+                assert_eq!(written.exit, expected);
+                assert!(written.bytes.len() <= 1024);
+                let document: serde_json::Value = serde_json::from_slice(&written.bytes).unwrap();
+                let watch = &document["data"]["desiredWatch"];
+                assert_eq!(watch["cleanupError"], "MUTATION_UNCONFIRMED");
+                assert_eq!(watch["unverifiedCount"], keys.len());
+                let prefix = watch["unverified"].as_array().unwrap();
+                assert!(
+                    !prefix.is_empty() && prefix.len() < keys.len(),
+                    "{document}"
+                );
+                assert_eq!(
+                    watch["unverified"],
+                    serde_json::json!(&keys[..prefix.len()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversized_open_result_keeps_the_unconfirmed_cleanup() {
+        let keys: Vec<_> = (0..80).map(|i| format!("92026/NB/{i:05}")).collect();
+        for unconfirmed in [&keys[..1], &keys[..]] {
+            let success = serde_json::json!({
+                "result":"OPEN", "observation":{"source":"OPEN_OBSERVATION","padding":"x".repeat(1600)},
+                "desiredWatch":{"added":unconfirmed,"removed":[],"retained":[],
+                    "unverified":unconfirmed,"cleanupError":"INSTANCE_UNREACHABLE"}
+            });
+            let written = finish(
+                Response::success(Payload::plain(success)),
+                Some("watch wait"),
+                Style::default(),
+                Some(1024),
+            );
+            assert_eq!(written.exit.code(), 4);
+            assert!(written.bytes.len() <= 1024);
+            let doc: serde_json::Value = serde_json::from_slice(&written.bytes).unwrap();
+            assert_eq!(doc["error"]["code"], "OUTPUT_TOO_LARGE");
+            let watch = &doc["data"]["desiredWatch"];
+            assert_eq!(watch["cleanupError"], "INSTANCE_UNREACHABLE");
+            assert_eq!(watch["unverifiedCount"], unconfirmed.len());
+            let prefix = watch["unverified"].as_array().unwrap();
+            assert!(!prefix.is_empty());
+            if unconfirmed.len() > 1 {
+                assert!(prefix.len() < unconfirmed.len());
+            }
+            assert_eq!(
+                watch["unverified"],
+                serde_json::json!(&unconfirmed[..prefix.len()])
+            );
         }
     }
 

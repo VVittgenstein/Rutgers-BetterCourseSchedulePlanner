@@ -1,0 +1,51 @@
+{
+  "authorityGeneration": 1,
+  "entries": [
+    {
+      "blockedOnSlot": false,
+      "failure": null,
+      "materializationEpoch": 1,
+      "materialized": null,
+      "pendingDisarm": false,
+      "policy": {
+        "continuousDuration": {
+          "kind": "UNLIMITED"
+        },
+        "maxAudible": 7,
+        "notificationMode": "CONTINUOUS"
+      },
+      "reason": "NO_WATCH_CONNECTION",
+      "revision": 1,
+      "section": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "<term>"
+      },
+      "state": "NOT_RUNNING"
+    },
+    {
+      "blockedOnSlot": false,
+      "failure": null,
+      "materializationEpoch": 2,
+      "materialized": null,
+      "pendingDisarm": false,
+      "policy": {
+        "continuousDuration": {
+          "kind": "UNLIMITED"
+        },
+        "maxAudible": 7,
+        "notificationMode": "CONTINUOUS"
+      },
+      "reason": "NO_WATCH_CONNECTION",
+      "revision": 2,
+      "section": {
+        "campus": "NB",
+        "index": "10002",
+        "term": "<term>"
+      },
+      "state": "NOT_RUNNING"
+    }
+  ],
+  "readAt": "<time>",
+  "watchConnections": 0
+}

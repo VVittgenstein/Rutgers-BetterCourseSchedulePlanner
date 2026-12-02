@@ -115,7 +115,7 @@ describe('WatchAudioController self-heal', () => {
   it('revokes READY the moment a suspend is announced, before the resume settles', async () => {
     const context = new SuspendableContext();
     const { controller, states } = await unlocked(context);
-    let release: (() => void) | null = null;
+    let release!: () => void;
     context.resume.mockImplementation(async () => {
       await new Promise<void>((resolve) => { release = resolve; });
       context.state = 'running';
@@ -128,7 +128,7 @@ describe('WatchAudioController self-heal', () => {
     expect(states).not.toContain('READY');
     expect(controller.state).toBe('BLOCKED');
 
-    release?.();
+    release();
     await vi.waitFor(() => expect(states.at(-1)).toBe('READY'));
     expect(controller.state).toBe('READY');
   });
@@ -201,7 +201,7 @@ describe('WatchAudioController self-heal', () => {
     const context = new SuspendableContext();
     const { controller } = await unlocked(context);
     context.resume.mockClear();
-    let release: (() => void) | null = null;
+    let release!: () => void;
     context.resume.mockImplementation(async () => {
       await new Promise<void>((resolve) => { release = resolve; });
       context.state = 'running';
@@ -210,7 +210,7 @@ describe('WatchAudioController self-heal', () => {
     context.suspendSilently();
     const first = controller.heal();
     const second = controller.heal();
-    release?.();
+    release();
     await Promise.all([first, second]);
 
     expect(context.resume).toHaveBeenCalledTimes(1);

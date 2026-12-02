@@ -153,7 +153,7 @@ const SNAPSHOT = {
   runCounts: COUNTS,
   todayCounts: COUNTS,
   rutgersDay: '2030-01-01',
-  dayTimezone: 'America/New_York',
+  dayTimezone: 'America/New_York' as const,
 };
 
 /** Telemetry is not what these tests are about; it just has to answer. */
@@ -239,10 +239,13 @@ function harness(
     catalogDiscovery: unexpected,
     courseDetail: unexpected,
     filterSchema: unexpected,
+    filterOptions: unexpected,
+    validateDynamicFilters: unexpected,
+    serviceStatus: unexpected,
     openSectionStatus: vi.fn(async ({ sectionKey }) => openSectionStatus(sectionKey)),
     openStatus: vi.fn(async ({ batch }) => openStatus(batch)),
     searchCourses: unexpected,
-    searchSections: unexpected,
+
     sectionDetail: unexpected,
   };
   const runtime: ProductRuntimePort = { product, watch, dispose: vi.fn() };

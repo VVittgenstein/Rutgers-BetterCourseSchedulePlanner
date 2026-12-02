@@ -1,13 +1,4 @@
-/**
- * Page-level system notifications, and nothing else.
- *
- * The one capability declared here is `current-page-notification`: a
- * notification posted by THIS running page, through the browser, with the
- * user's permission. Server push, native notifications, service-worker
- * notifications and Web Push all remain denied on both targets -- a page that
- * is not running cannot make an honest claim about what is being watched, and
- * this surface exists precisely to stop dishonest claims.
- */
+/** Posts notifications from an open page with the user's permission. */
 
 export type WatchNotificationPermission = 'granted' | 'denied' | 'default' | 'unsupported';
 

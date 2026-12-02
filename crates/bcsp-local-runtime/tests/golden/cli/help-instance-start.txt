@@ -25,11 +25,12 @@ Global options:
   --timeout DURATION        The longest the whole command may take, including
                             starting an instance and waiting for it. Default
                             100s. From 1s to 24h.
-  --max-bytes N             The largest JSON document the command writes. A
-                            longer list loses whole items from its end and says
-                            so in truncated; any other longer result fails with
-                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
-                            67108864.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
   --pretty                  Indent the JSON document.
   --utf8                    Write characters outside ASCII as UTF-8 instead of
                             \uXXXX escapes.
@@ -55,26 +56,31 @@ Examples:
   RBCSP.exe instance start --idle-exit 30m --start-timeout 90s
 
 Error codes:
-  USAGE_ERROR             Exit 2. Correct the argument named in details and
-                          repeat the command; RBCSP.exe help <command> lists
-                          every option.
-  INSTANCE_START_FAILED   Exit 3. The headless instance could not be launched
-                          through powershell.exe; start RBCSP.exe yourself, or
-                          run RBCSP.exe serve --headless as a background job,
-                          then repeat the command.
-  INSTANCE_START_TIMEOUT  Exit 3. The instance did not answer before the start
-                          timeout and may still be starting; run RBCSP.exe
-                          instance status after retryAfterSeconds, or repeat
-                          the command with a longer --start-timeout.
-  RESPONSE_MALFORMED      Exit 1. The instance answered in a form this
-                          RBCSP.exe cannot decode, which happens when RBCSP.exe
-                          was replaced while an older instance kept running;
-                          run RBCSP.exe instance stop, or end the RBCSP process
-                          if that fails too, then repeat the command.
-  OUTPUT_TOO_LARGE        Exit 4. The result is larger than --max-bytes; repeat
-                          the command with a larger --max-bytes, or ask for
-                          less: a smaller --page-size or --limit, or the
-                          summary view.
-  INTERNAL                Exit 1. The command line failed unexpectedly; report
-                          message together with the output of RBCSP.exe
-                          version.
+  INSTANCE_PACKAGE_UNVERIFIED  Exit 3. Close the older instance from its own
+                               console and start the executable in this
+                               package.
+  USAGE_ERROR                  Exit 2. Correct the argument named in details
+                               and repeat the command; RBCSP.exe help <command>
+                               lists every option.
+  INSTANCE_START_FAILED        Exit 3. The headless instance could not be
+                               launched through powershell.exe; start RBCSP.exe
+                               yourself, or run RBCSP.exe serve --headless as a
+                               background job, then repeat the command.
+  INSTANCE_START_TIMEOUT       Exit 3. The instance did not answer before the
+                               start timeout and may still be starting; run
+                               RBCSP.exe instance status after
+                               retryAfterSeconds, or repeat the command with a
+                               longer --start-timeout.
+  RESPONSE_MALFORMED           Exit 1. The instance answered in a form this
+                               RBCSP.exe cannot decode, which happens when
+                               RBCSP.exe was replaced while an older instance
+                               kept running; run RBCSP.exe instance stop, or
+                               end the RBCSP process if that fails too, then
+                               repeat the command.
+  OUTPUT_TOO_LARGE             Exit 4. The result is larger than --max-bytes;
+                               repeat the command with a larger --max-bytes, or
+                               ask for less: a smaller --page-size or --limit,
+                               or the summary view.
+  INTERNAL                     Exit 1. The command line failed unexpectedly;
+                               report message together with the output of
+                               RBCSP.exe version.

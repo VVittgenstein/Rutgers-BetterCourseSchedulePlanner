@@ -17,10 +17,10 @@ one shared React frontend:
 
 Published packages are available from
 [GitHub Releases](https://github.com/VVittgenstein/Rutgers-BetterCourseSchedulePlanner/releases).
-Version `0.1.5` uses these two assets:
+Version `0.2.0` uses these two assets:
 
-- `rbcsp-windows-x86_64-0.1.5.zip`
-- `rbcsp-linux-x86_64-0.1.5.tar.gz`
+- `rbcsp-windows-x86_64-0.2.0.zip`
+- `rbcsp-linux-x86_64-0.2.0.tar.gz`
 
 Windows users can extract the archive and run `Start-RBCSP.bat`. The Linux
 archive includes deployment configuration and an operator runbook.
@@ -54,6 +54,58 @@ The command line of the Windows local application (`RBCSP.exe help`) is the
 `cli` module of the local runtime crate, `crates/bcsp-local-runtime/src/cli/`.
 `apps/bcsp-local` passes its arguments there and starts the browser
 application only when it has none.
+
+### Windows CLI commands
+
+| Command | Operation |
+| --- | --- |
+| `help`, `describe`, `version` | Print text help, the machine-readable command contract, or the release and protocol versions. |
+| `instance start`, `instance status`, `instance stop`, `serve --headless` | Start, inspect or gracefully stop the local instance, or run it in the foreground. |
+| `service status` | Read readiness. Supply `--term TERM` and optionally repeat `--campus CAMPUS` to request refresh for that scope. |
+| `catalog subjects`, `catalog core-codes`, `filters options` | Read the subject, core-code and dynamic filter dictionaries. |
+| `courses search`, `courses show`, `sections search`, `sections show` | Search the prepared course data and retrieve individual records. |
+| `open status`, `open target` | Inspect section observations or a target's freshness, scheduler and circuit breaker. |
+| `watch list`, `watch add`, `watch remove` | Inspect or edit the saved watch list shared with the page. |
+| `watch wait`, `watch events` | Wait for a fresh open seat or stream watch events as JSON Lines. |
+| `watch ack`, `watch dismiss`, `watch resume`, `watch reset-audible` | Control the active watch using identifiers from its events. `watch ack --all` acknowledges all active continuous episodes. |
+| `terms pull`, `history`, `settings get` | Request a manual term, read the first history page, or read the local settings. |
+| `filters validate`, `filters schema` | Validate dynamic course filter values or inspect the definitions of the 18 fields. |
+
+### Watching a section
+
+```text
+RBCSP.exe watch add current/NB/09223 --mode one-shot --max-audible 3
+RBCSP.exe watch list --view full
+RBCSP.exe watch wait current/NB/09223 --timeout 2m --stream --no-add
+RBCSP.exe watch events --section current/NB/09223 --timeout 30s
+RBCSP.exe watch remove current/NB/09223
+```
+
+The instance polls for seats while a page or a command-line watch connection is active.
+A wait first checks the current section status. Fresh OPEN evidence up to `--max-age`
+old (default 60 seconds) can satisfy it immediately. Otherwise the wait connects and
+monitors the saved list. It adds missing keys unless `--no-add` is given.
+Use `--remove-added` to remove this wait's additions at the end if their revisions
+still match. The final read and cleanup share the overall timeout. A wait that adds keys reserves
+up to 10 percent of its remaining time for these operations, capped at 250 milliseconds.
+Cancellation (Ctrl+C) stops further persistent writes. If the result lists `desiredWatch.unverified`
+or a `cleanupError`, run `RBCSP.exe watch list` to check the saved entries.
+The result reports how long all requested keys had verified coverage and which additions remain.
+A timeout includes the last observation for each section. `watch events` and
+`watch wait --stream` write one compact JSON object per line and end with the
+result envelope. With a section filter, global events have no matching key.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success, including a completed event stream. |
+| 1 | Internal failure or malformed response. |
+| 2 | Command-line usage error. |
+| 3 | Instance unavailable. |
+| 4 | Request rejected. |
+| 5 | Requested target not found. |
+| 6 | Temporarily unavailable or revision retries exhausted. |
+| 7 | Watch wait timed out. |
+| 8 | Watch interrupted. |
 
 ## Prerequisites
 
@@ -141,16 +193,22 @@ checks prevent personal-only code from entering the public build.
 
 ## Packaging
 
-Windows package:
+From a clean Windows checkout, build the checked-out commit.
 
 ```powershell
-pwsh ./packaging/windows/build.ps1 -SourceRoot .
+pwsh ./packaging/windows/build.ps1 -SourceRoot . -SourceCommit (git rev-parse HEAD)
 ```
 
-Linux package:
+On Linux, run the builder from the repository root against a clean detached worktree in /tmp.
 
 ```bash
-bash ./packaging/linux/build.sh --source-root .
+(
+  set -e
+  source_root=$(mktemp -d /tmp/rbcsp-source.XXXXXXXX)
+  git worktree add --detach "$source_root" HEAD
+  trap 'git worktree remove "$source_root"' EXIT
+  bash ./packaging/linux/build.sh --source-root "$source_root"
+)
 ```
 
 The release contract and expected archive contents are defined in

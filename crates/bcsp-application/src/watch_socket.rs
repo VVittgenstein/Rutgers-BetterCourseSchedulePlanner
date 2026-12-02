@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -122,6 +122,7 @@ impl WatchClock for SystemWatchClock {
 }
 
 struct ConnectionChannel {
+    reports_audio: bool,
     sender: OutboundSender,
     last_ping_at: WatchInstant,
     ping_sequence: u64,
@@ -133,8 +134,16 @@ struct ConnectionChannel {
     acknowledged_sequence: u64,
 }
 
+struct OwnerCue {
+    cue: bcsp_contracts::WatchAudioCueV1,
+    delivered_at: Option<WatchInstant>,
+    recipients: BTreeSet<TraceId>,
+}
+
 struct SocketState<C, I, E> {
     manager: WatchManager<C, I>,
+    owner_cues: BTreeMap<bcsp_contracts::ActiveWatchId, OwnerCue>,
+    heartbeat_timeout: Duration,
     connections: BTreeMap<TraceId, ConnectionChannel>,
     envelope_ids: E,
     sealed: bool,
@@ -157,6 +166,7 @@ struct SocketState<C, I, E> {
 pub struct SharedWatchSocket<C = SystemWatchClock, I = SystemTraceIdSource, E = SystemTraceIdSource>
 {
     state: Mutex<SocketState<C, I, E>>,
+    settle_owner_cues: std::sync::atomic::AtomicBool,
     admission: Arc<dyn WatchAdmissionSource>,
     sink: Arc<dyn WatchDispatchSink>,
     /// How many client heartbeat acknowledgements this process has ACCEPTED.
@@ -249,6 +259,8 @@ where
                     heartbeat_timeout,
                     max_active_watches,
                 )?,
+                owner_cues: BTreeMap::new(),
+                heartbeat_timeout,
                 connections: BTreeMap::new(),
                 envelope_ids,
                 sealed: false,
@@ -256,8 +268,15 @@ where
             }),
             admission,
             sink,
+            settle_owner_cues: std::sync::atomic::AtomicBool::new(false),
             accepted_heartbeat_acks: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Settles owner cues using the live audience connections that can report playback.
+    pub fn enable_owner_cue_settlement(&self) {
+        self.settle_owner_cues
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How many heartbeat acknowledgements this socket has accepted since the
@@ -269,6 +288,43 @@ where
     pub fn accepted_heartbeat_acks(&self) -> u64 {
         self.accepted_heartbeat_acks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn connect_audience(
+        &self,
+        connection_id: TraceId,
+        outbound: OutboundSender,
+        reports_audio: bool,
+    ) -> bool {
+        let Some(mut state) = self.lock_state() else {
+            return false;
+        };
+        if state.sealed {
+            return false;
+        }
+        // The owner is constructed in Rust and holds watches nobody may stop
+        // by naming its id. A transport connection that presented that id
+        // would inherit them.
+        if state.owner == Some(connection_id) {
+            tracing::warn!("refused a transport connection claiming the owner connection id");
+            return false;
+        }
+        if let Err(error) = state.manager.connect(connection_id) {
+            tracing::warn!(?error, "rejected watch WebSocket connection");
+            return false;
+        }
+        let now = state.manager.clock_mut().now();
+        state.connections.insert(
+            connection_id,
+            ConnectionChannel {
+                sender: outbound,
+                reports_audio,
+                last_ping_at: now,
+                ping_sequence: 0,
+                acknowledged_sequence: 0,
+            },
+        );
+        true
     }
 
     pub fn connection_count(&self) -> usize {
@@ -300,7 +356,7 @@ where
         })
     }
 
-    /// How many BROWSER connections are attached right now.
+    /// Number of attached watch transports, including observation-only clients.
     ///
     /// This is the audience count a coordinator reconciles against, so it
     /// deliberately excludes the owner: the owner exists to serve the
@@ -337,7 +393,11 @@ where
             let mut state = self
                 .lock_state()
                 .ok_or(WatchManagerError::InvalidContractProjection)?;
-            state.manager.publish(observation)?
+            let outcome = state.manager.publish(observation)?;
+            for dispatch in &outcome.dispatches {
+                self.track_owner_cues(&mut state, dispatch);
+            }
+            outcome
         };
         for dispatch in outcome.dispatches {
             self.deliver(dispatch, None, !outcome.replayed);
@@ -403,7 +463,11 @@ where
                             state.connections.remove(&report.connection_id);
                             if state.owner == Some(report.connection_id) {
                                 state.owner = None;
+                                state.owner_cues.clear();
                             }
+                        }
+                        for dispatch in forced.iter().chain(&outcome.dispatches) {
+                            self.track_owner_cues(&mut state, dispatch);
                         }
                         let pings = Self::due_pings(&mut state);
                         (forced, outcome, pings)
@@ -422,6 +486,7 @@ where
         for dispatch in outcome.dispatches {
             self.deliver(dispatch, None, true);
         }
+        self.expire_owner_cues();
         for (sender, frame) in pings {
             let _ = sender.send(frame);
         }
@@ -573,6 +638,9 @@ where
                         .next()
                         .unwrap_or(WatchStartAdmission::TargetUnavailable)
                 })?;
+            if !outcome.replayed {
+                self.track_owner_cues(&mut state, &outcome.dispatch);
+            }
             (message_id, outcome.dispatch, !outcome.replayed)
         };
         let results = start_item_results(&dispatch);
@@ -587,6 +655,7 @@ where
         E: TraceIdSource,
     {
         self.owner_dispatch(|manager, owner| manager.stop_watch(owner, target.clone()))
+            .map(drop)
     }
 
     /// Applies a new policy to an owner-held watch IN PLACE.
@@ -605,6 +674,7 @@ where
         self.owner_dispatch(|manager, owner| {
             manager.update_policy(owner, target.clone(), policy.clone())
         })
+        .map(drop)
     }
 
     /// Runs one episode-control command against the owner connection.
@@ -616,6 +686,48 @@ where
     /// commands that would create or destroy a watch -- those are the
     /// coordinator's, driven by durable intent rather than by a frame.
     pub fn owner_command(&self, command: WatchClientCommandV1) -> Result<(), WatchManagerError>
+    where
+        E: TraceIdSource,
+    {
+        self.owner_command_with_events(command).map(drop)
+    }
+
+    /// Only a transport that received the cue can settle its playback outcome.
+    pub fn audience_owner_command(
+        &self,
+        connection: TraceId,
+        command: WatchClientCommandV1,
+    ) -> Result<Vec<WatchServerEventV1>, WatchManagerError>
+    where
+        E: TraceIdSource,
+    {
+        if let WatchClientCommandV1::ReportCueOutcome { report } = &command {
+            let state = self
+                .lock_state()
+                .ok_or(WatchManagerError::InvalidContractProjection)?;
+            if self
+                .settle_owner_cues
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !state
+                    .owner_cues
+                    .get(&report.active_watch_id)
+                    .is_some_and(|entry| {
+                        entry.cue.cue_id == report.cue_id
+                            && entry.recipients.contains(&connection)
+                            && state.connections.contains_key(&connection)
+                    })
+            {
+                return Err(WatchManagerError::TargetMismatch);
+            }
+        }
+        self.owner_command_with_events(command)
+    }
+
+    /// Returns only events produced by this operation, including an empty successful decision.
+    pub fn owner_command_with_events(
+        &self,
+        command: WatchClientCommandV1,
+    ) -> Result<Vec<WatchServerEventV1>, WatchManagerError>
     where
         E: TraceIdSource,
     {
@@ -647,7 +759,7 @@ where
         }
     }
 
-    fn owner_dispatch<F>(&self, operation: F) -> Result<(), WatchManagerError>
+    fn owner_dispatch<F>(&self, operation: F) -> Result<Vec<WatchServerEventV1>, WatchManagerError>
     where
         E: TraceIdSource,
         F: FnOnce(&mut WatchManager<C, I>, TraceId) -> Result<WatchDispatch, WatchManagerError>,
@@ -657,10 +769,13 @@ where
             let mut state = self
                 .lock_state()
                 .ok_or(WatchManagerError::InvalidContractProjection)?;
-            operation(&mut state.manager, owner)?
+            let dispatch = operation(&mut state.manager, owner)?;
+            self.track_owner_cues(&mut state, &dispatch);
+            dispatch
         };
+        let events = dispatch.events.clone();
         self.deliver(dispatch, None, true);
-        Ok(())
+        Ok(events)
     }
 
     /// Clears active connection state and records cleanup actions without persisting watches.
@@ -681,6 +796,7 @@ where
                 state.sealed |= seal;
                 let reports = state.manager.process_stop();
                 state.connections.clear();
+                state.owner_cues.clear();
                 // The manager has forgotten every connection, including the
                 // owner, so the remembered id now names nothing. Clearing it
                 // here keeps `ensure_owner_connection` from handing a
@@ -823,6 +939,77 @@ where
         Ok(admissions)
     }
 
+    // Track creation and cancellation while still holding the reducer lock. A
+    // concurrently cancelled request cannot be reinserted by a delayed delivery.
+    fn track_owner_cues(&self, state: &mut SocketState<C, I, E>, dispatch: &WatchDispatch) {
+        if !self
+            .settle_owner_cues
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || state.owner != Some(dispatch.connection_id)
+        {
+            return;
+        }
+        for event in &dispatch.events {
+            match event {
+                WatchServerEventV1::AudioDisposition {
+                    audio: bcsp_contracts::WatchAudioDispositionV1::CueRequested { cue },
+                } => {
+                    state.owner_cues.insert(
+                        cue.active_watch_id,
+                        OwnerCue {
+                            cue: cue.clone(),
+                            delivered_at: None,
+                            recipients: BTreeSet::new(),
+                        },
+                    );
+                }
+                WatchServerEventV1::CueOutcomeRecorded { receipt } => {
+                    if state
+                        .owner_cues
+                        .get(&receipt.active_watch_id)
+                        .is_some_and(|c| c.cue.cue_id == receipt.cue_id)
+                    {
+                        state.owner_cues.remove(&receipt.active_watch_id);
+                    }
+                }
+                WatchServerEventV1::AudioDisposition {
+                    audio:
+                        bcsp_contracts::WatchAudioDispositionV1::CueCancelled {
+                            active_watch_id,
+                            cue_id: Some(id),
+                            ..
+                        },
+                } => {
+                    if state
+                        .owner_cues
+                        .get(active_watch_id)
+                        .is_some_and(|c| c.cue.cue_id == *id)
+                    {
+                        state.owner_cues.remove(active_watch_id);
+                    }
+                }
+                WatchServerEventV1::WatchStopped { stopped } => {
+                    state.owner_cues.remove(&stopped.active_watch_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn settle_muted(
+        &self,
+        state: &mut SocketState<C, I, E>,
+        owner: TraceId,
+        cue: bcsp_contracts::WatchAudioCueV1,
+    ) -> Option<WatchDispatch> {
+        let dispatch = state
+            .manager
+            .report_cue_outcome(owner, muted_report(cue))
+            .ok()?;
+        self.track_owner_cues(state, &dispatch);
+        Some(dispatch)
+    }
+
     /// Sends one dispatch's events to whoever should see them.
     ///
     /// A dispatch produced by a browser connection goes back to that
@@ -831,6 +1018,145 @@ where
     /// belongs to all of them. Two pages open therefore means two pages ring,
     /// which is the honest report -- both really are watching.
     fn deliver(&self, dispatch: WatchDispatch, message_id: Option<TraceId>, record: bool)
+    where
+        E: TraceIdSource,
+    {
+        if !self
+            .settle_owner_cues
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self.owner_connection() != Some(dispatch.connection_id)
+        {
+            self.deliver_frames(&dispatch, message_id, record);
+            return;
+        }
+        let mut queue = std::collections::VecDeque::from([(dispatch, message_id, record)]);
+        while let Some((dispatch, message_id, record)) = queue.pop_front() {
+            let muted = self.send_owner_frames(&dispatch, message_id);
+            if record {
+                self.sink.record_dispatch(&dispatch);
+            }
+            for cue in muted {
+                if let Some(next) = self.lock_state().and_then(|mut state| {
+                    self.settle_muted(&mut state, dispatch.connection_id, cue)
+                }) {
+                    queue.push_back((next, None, true));
+                }
+            }
+        }
+    }
+
+    // Enqueue to live browser transports and remember those recipients under the same
+    // lock. A later connection cannot acknowledge a cue queued to a disconnected one.
+    fn send_owner_frames(
+        &self,
+        dispatch: &WatchDispatch,
+        message_id: Option<TraceId>,
+    ) -> Vec<bcsp_contracts::WatchAudioCueV1>
+    where
+        E: TraceIdSource,
+    {
+        let mut muted = Vec::new();
+        let Some(mut state) = self.lock_state() else {
+            return muted;
+        };
+        if state.owner != Some(dispatch.connection_id) {
+            return muted;
+        }
+        for event in &dispatch.events {
+            let id = message_id.unwrap_or_else(|| state.envelope_ids.next_trace_id());
+            let Ok(frame) = serde_json::to_string(&WsServerEnvelope::new(id, event)) else {
+                tracing::error!("failed to serialize a typed watch server event");
+                if let Some(cue) = requested_cue(event) {
+                    muted.push(cue.clone());
+                }
+                continue;
+            };
+            let Some(cue) = requested_cue(event) else {
+                for channel in state.connections.values() {
+                    let _ = channel.sender.send(frame.clone());
+                }
+                continue;
+            };
+            if !state
+                .owner_cues
+                .get(&cue.active_watch_id)
+                .is_some_and(|entry| entry.cue.cue_id == cue.cue_id)
+            {
+                continue;
+            }
+            let recipients: BTreeSet<_> = state
+                .connections
+                .iter()
+                .filter(|(_, channel)| channel.reports_audio)
+                .filter_map(|(id, channel)| channel.sender.send(frame.clone()).ok().map(|_| *id))
+                .collect();
+            if recipients.is_empty() {
+                muted.push(cue.clone());
+                continue;
+            }
+            let now = state.manager.clock_mut().now();
+            let entry = state
+                .owner_cues
+                .get_mut(&cue.active_watch_id)
+                .expect("matched owner cue");
+            entry.delivered_at = Some(now);
+            entry.recipients = recipients;
+            // Observation-only clients can see the request once it has a playback recipient.
+            for channel in state
+                .connections
+                .values()
+                .filter(|channel| !channel.reports_audio)
+            {
+                let _ = channel.sender.send(frame.clone());
+            }
+        }
+        muted
+    }
+
+    fn expire_owner_cues(&self)
+    where
+        E: TraceIdSource,
+    {
+        if !self
+            .settle_owner_cues
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let dispatches = {
+            let Some(mut state) = self.lock_state() else {
+                return;
+            };
+            let Some(owner) = state.owner else { return };
+            if state.owner_cues.is_empty() {
+                return;
+            }
+            let now = state.manager.clock_mut().now();
+            let expired: Vec<_> = state
+                .owner_cues
+                .values()
+                .filter(|entry| {
+                    entry.delivered_at.is_some_and(|issued| {
+                        now.elapsed_since(issued) >= state.heartbeat_timeout
+                            || !entry
+                                .recipients
+                                .iter()
+                                .any(|id| state.connections.contains_key(id))
+                    })
+                })
+                .map(|entry| entry.cue.clone())
+                .collect();
+            expired
+                .into_iter()
+                .filter_map(|cue| self.settle_muted(&mut state, owner, cue))
+                .collect::<Vec<_>>()
+        };
+        for dispatch in dispatches {
+            self.deliver(dispatch, None, true);
+        }
+    }
+
+    fn deliver_frames(&self, dispatch: &WatchDispatch, message_id: Option<TraceId>, record: bool)
     where
         E: TraceIdSource,
     {
@@ -877,8 +1203,27 @@ where
             Err(_) => tracing::error!("failed to serialize a typed watch server event"),
         }
         if record {
-            self.sink.record_dispatch(&dispatch);
+            self.sink.record_dispatch(dispatch);
         }
+    }
+}
+
+fn muted_report(cue: bcsp_contracts::WatchAudioCueV1) -> bcsp_contracts::WatchCueOutcomeReportV1 {
+    bcsp_contracts::WatchCueOutcomeReportV1 {
+        cue_id: cue.cue_id,
+        active_watch_id: cue.active_watch_id,
+        section_key: cue.section_key,
+        outcome: bcsp_contracts::WatchCueOutcome::Muted,
+        reported_at: cue.emitted_at,
+    }
+}
+
+fn requested_cue(event: &WatchServerEventV1) -> Option<&bcsp_contracts::WatchAudioCueV1> {
+    match event {
+        WatchServerEventV1::AudioDisposition {
+            audio: bcsp_contracts::WatchAudioDispositionV1::CueRequested { cue },
+        } => Some(cue),
+        _ => None,
     }
 }
 
@@ -902,34 +1247,7 @@ where
     E: TraceIdSource + Send + 'static,
 {
     fn connect(&self, connection_id: TraceId, outbound: OutboundSender) -> bool {
-        let Some(mut state) = self.lock_state() else {
-            return false;
-        };
-        if state.sealed {
-            return false;
-        }
-        // The owner is constructed in Rust and holds watches nobody may stop
-        // by naming its id. A transport connection that presented that id
-        // would inherit them.
-        if state.owner == Some(connection_id) {
-            tracing::warn!("refused a transport connection claiming the owner connection id");
-            return false;
-        }
-        if let Err(error) = state.manager.connect(connection_id) {
-            tracing::warn!(?error, "rejected watch WebSocket connection");
-            return false;
-        }
-        let now = state.manager.clock_mut().now();
-        state.connections.insert(
-            connection_id,
-            ConnectionChannel {
-                sender: outbound,
-                last_ping_at: now,
-                ping_sequence: 0,
-                acknowledged_sequence: 0,
-            },
-        );
-        true
+        self.connect_audience(connection_id, outbound, true)
     }
 
     fn transport_activity(&self, connection_id: TraceId) {
@@ -979,6 +1297,7 @@ where
             None => return,
         };
         self.sink.record_cleanup(&report);
+        self.expire_owner_cues();
     }
 
     fn tick(&self) {
@@ -2080,6 +2399,280 @@ mod tests {
         assert_eq!(stopped.reason, WatchStopReason::UnsupportedTarget);
         assert!(socket.connection_watches(connection_id).is_empty());
         assert_eq!(sink.dispatches.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_heartbeat_kept_public_cue_accepts_a_late_started_report() {
+        use bcsp_contracts::{WatchCueOutcome, WatchCueOutcomeReportV1};
+        let (socket, clock) = socket_with_clock(
+            Arc::new(|_: &SectionKey| WatchStartAdmission::admitted(None)),
+            Arc::new(NoopWatchDispatchSink),
+        );
+        let (sender, mut rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect(trace(10), sender));
+        send(
+            &socket,
+            trace(10),
+            trace(11),
+            WatchClientCommandV1::StartWatch {
+                items: items([section(1)]),
+            },
+        );
+        socket.publish(open_observation()).unwrap();
+        let cue = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|text| {
+                let e =
+                    serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&text).unwrap();
+                requested_cue(e.payload()).cloned()
+            })
+            .unwrap();
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(30));
+            socket.transport_activity(trace(10));
+            socket.tick();
+        }
+        send(
+            &socket,
+            trace(10),
+            trace(12),
+            WatchClientCommandV1::ReportCueOutcome {
+                report: WatchCueOutcomeReportV1 {
+                    active_watch_id: cue.active_watch_id,
+                    cue_id: cue.cue_id,
+                    section_key: cue.section_key,
+                    outcome: WatchCueOutcome::Started,
+                    reported_at: cue.emitted_at,
+                },
+            },
+        );
+        let outcomes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(
+                |text| match serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&text)
+                    .unwrap()
+                    .into_payload()
+                {
+                    WatchServerEventV1::CueOutcomeRecorded { receipt } => Some(receipt),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].outcome, WatchCueOutcome::Started);
+        assert_eq!(outcomes[0].audible_count, 1);
+    }
+
+    #[test]
+    fn a_consumer_registering_during_settlement_receives_the_next_queued_request() {
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        struct PauseFirstCue {
+            pause: AtomicBool,
+            sampled: SyncSender<()>,
+            resume: Mutex<Receiver<()>>,
+        }
+        impl WatchDispatchSink for PauseFirstCue {
+            fn record_dispatch(&self, dispatch: &WatchDispatch) {
+                if dispatch.events.iter().any(|e| requested_cue(e).is_some())
+                    && self.pause.swap(false, Ordering::SeqCst)
+                {
+                    self.sampled.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+            }
+            fn record_cleanup(&self, _: &WatchCleanupReport) {}
+        }
+        let (sampled, waiting) = sync_channel(1);
+        let (advance, resume) = sync_channel(1);
+        let socket = Arc::new(socket(
+            Arc::new(|_: &SectionKey| WatchStartAdmission::admitted(None)),
+            Arc::new(PauseFirstCue {
+                pause: AtomicBool::new(true),
+                sampled,
+                resume: Mutex::new(resume),
+            }),
+        ));
+        socket.enable_owner_cue_settlement();
+        let (sender, mut rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(10), sender, false));
+        socket.owner_start(items([section(1)])).unwrap();
+        let writer = socket.clone();
+        let publish = std::thread::spawn(move || writer.publish(open_observation()).unwrap());
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut second = serde_json::to_value(open_observation()).unwrap();
+        second["pullSequence"] = serde_json::json!(8);
+        second["observationId"] = serde_json::json!(trace(44));
+        socket
+            .publish(serde_json::from_value(second).unwrap())
+            .unwrap();
+        let (browser, _browser_rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(11), browser, true));
+        advance.send(()).unwrap();
+        publish.join().unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|s| {
+                serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&s)
+                    .unwrap()
+                    .into_payload()
+            })
+            .collect();
+        assert_eq!(
+            events.iter().filter(|e| requested_cue(e).is_some()).count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WatchServerEventV1::CueOutcomeRecorded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(socket.lock_state().unwrap().owner_cues.len(), 1);
+        let target = socket.owner_watch_targets().pop().unwrap();
+        socket.owner_stop(target).unwrap();
+        assert!(socket.lock_state().unwrap().owner_cues.is_empty());
+    }
+
+    #[test]
+    fn disconnect_expires_only_cues_that_lost_every_original_playback_recipient() {
+        let socket = socket(
+            Arc::new(|_: &SectionKey| WatchStartAdmission::admitted(None)),
+            Arc::new(NoopWatchDispatchSink),
+        );
+        socket.enable_owner_cue_settlement();
+        let (one, _first) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(10), one, true));
+        socket.owner_start(items([section(1), section(2)])).unwrap();
+        socket.publish(open_observation()).unwrap();
+        let (two, mut second_rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(11), two, true));
+        let mut second = serde_json::to_value(open_observation()).unwrap();
+        second["sectionKey"] = serde_json::json!(section(2));
+        second["observationId"] = serde_json::json!(trace(44));
+        second["pullSequence"] = serde_json::json!(8);
+        socket
+            .publish(serde_json::from_value(second).unwrap())
+            .unwrap();
+        socket.disconnect(trace(10));
+        socket.tick();
+        let state = socket.lock_state().unwrap();
+        assert_eq!(state.owner_cues.len(), 1);
+        assert_eq!(
+            state.owner_cues.values().next().unwrap().cue.section_key,
+            section(2)
+        );
+        drop(state);
+        let receipts: Vec<_> = std::iter::from_fn(|| second_rx.try_recv().ok())
+            .filter_map(|s| {
+                match serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&s)
+                    .unwrap()
+                    .into_payload()
+                {
+                    WatchServerEventV1::CueOutcomeRecorded { receipt } => Some(receipt),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].section_key, section(1));
+        assert_eq!(receipts[0].outcome, bcsp_contracts::WatchCueOutcome::Muted);
+    }
+
+    #[test]
+    fn leaving_before_reporting_mutes_on_the_next_tick_and_a_policy_change_forgets_its_timer() {
+        let socket = socket(
+            Arc::new(|_: &SectionKey| WatchStartAdmission::admitted(None)),
+            Arc::new(NoopWatchDispatchSink),
+        );
+        socket.enable_owner_cue_settlement();
+        let (sender, mut rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(10), sender, false));
+        let (browser, _browser_rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(11), browser, true));
+        socket.owner_start(items([section(1)])).unwrap();
+        socket.publish(open_observation()).unwrap();
+        assert_eq!(socket.lock_state().unwrap().owner_cues.len(), 1);
+        socket.disconnect(trace(11));
+        socket.tick();
+        assert!(socket.lock_state().unwrap().owner_cues.is_empty());
+        assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|frame| {
+            matches!(serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&frame).unwrap().payload(),
+            WatchServerEventV1::CueOutcomeRecorded{receipt} if !receipt.audible_count_consumed)
+        }));
+        let (browser, _new_rx) = OutboundSender::unbounded_pair();
+        assert!(socket.connect_audience(trace(12), browser, true));
+        let mut second = serde_json::to_value(open_observation()).unwrap();
+        second["pullSequence"] = serde_json::json!(8);
+        second["observationId"] = serde_json::json!(trace(44));
+        socket
+            .publish(serde_json::from_value(second).unwrap())
+            .unwrap();
+        assert_eq!(socket.lock_state().unwrap().owner_cues.len(), 1);
+        socket
+            .owner_update_policy(
+                socket.owner_watch_targets().pop().unwrap(),
+                WatchPolicyV1 {
+                    notification_mode: WatchNotificationMode::Continuous,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(socket.lock_state().unwrap().owner_cues.is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_owner_cue_expires_and_the_next_queued_cue_is_delivered() {
+        let (socket, clock) = socket_with_clock(
+            Arc::new(|_: &SectionKey| WatchStartAdmission::admitted(None)),
+            Arc::new(NoopWatchDispatchSink),
+        );
+        socket.enable_owner_cue_settlement();
+        let (sender, mut receiver) = OutboundSender::unbounded_pair();
+        socket.connect(trace(10), sender);
+        socket.owner_start(items([section(1)])).unwrap();
+        socket.publish(open_observation()).unwrap();
+        let mut second = serde_json::to_value(open_observation()).unwrap();
+        second["pullSequence"] = serde_json::json!(8);
+        second["observationId"] = serde_json::json!(trace(44));
+        socket
+            .publish(serde_json::from_value(second).unwrap())
+            .unwrap();
+        let drain = |rx: &mut mpsc::UnboundedReceiver<String>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|text| {
+                    serde_json::from_str::<WsServerEnvelope<WatchServerEventV1>>(&text)
+                        .unwrap()
+                        .into_payload()
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = drain(&mut receiver);
+        assert!(first.iter().any(|e| matches!(
+            e,
+            WatchServerEventV1::AudioDisposition {
+                audio: bcsp_contracts::WatchAudioDispositionV1::CueQueued { .. }
+            }
+        )));
+        clock.advance(Duration::from_secs(59));
+        socket.transport_activity(trace(10));
+        socket.tick();
+        assert!(
+            !drain(&mut receiver)
+                .iter()
+                .any(|e| matches!(e, WatchServerEventV1::CueOutcomeRecorded { .. }))
+        );
+        clock.advance(Duration::from_secs(1));
+        socket.tick();
+        let next = drain(&mut receiver);
+        assert!(next.iter().any(|e|matches!(e,WatchServerEventV1::CueOutcomeRecorded{receipt} if !receipt.audible_count_consumed && receipt.audible_count==0)));
+        assert!(next.iter().any(|e| matches!(
+            e,
+            WatchServerEventV1::AudioDisposition {
+                audio: bcsp_contracts::WatchAudioDispositionV1::CueRequested { .. }
+            }
+        )));
     }
 
     #[test]

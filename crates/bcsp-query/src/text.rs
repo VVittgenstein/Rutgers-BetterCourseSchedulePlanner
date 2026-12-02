@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use bcsp_contracts::{CatalogContentVersion, CourseVariantKey, FilterSearchTextV1, TermCampusKey};
+use bcsp_contracts::{
+    CatalogContentVersion, CourseGroupKey, CourseVariantKey, FilterSearchTextV1, TermCampusKey,
+};
 use thiserror::Error;
 
 /// A storage-independent FTS hit. Lower rank sorts first.
@@ -85,6 +87,18 @@ impl TextHitPlan {
 
     pub fn hit_keys(&self) -> impl ExactSizeIterator<Item = &CourseVariantKey> {
         self.hits.keys()
+    }
+
+    pub(crate) fn hit_groups(&self) -> impl Iterator<Item = &CourseGroupKey> {
+        // CourseVariantKey orders by group, then fingerprint.
+        let mut previous = None;
+        self.hit_keys()
+            .map(CourseVariantKey::group)
+            .filter(move |group| {
+                let first = previous != Some(*group);
+                previous = Some(*group);
+                first
+            })
     }
 }
 

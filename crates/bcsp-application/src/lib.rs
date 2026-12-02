@@ -62,7 +62,7 @@ pub use product_routes::{
 pub use product_scope::{
     PRODUCT_CAMPUS_CODES, is_product_campus, product_target_keys, product_term_publication,
 };
-pub use query_service::{PreparedQueryService, SharedQueryError, SharedQueryService};
+pub use query_service::{PreparedQueryService, SharedQueryError};
 pub use refresh_coordinator::{
     CatalogPullFailure, CatalogPullResponse, CoordinatorClock, CoordinatorDispatchOutcome,
     CoordinatorError, CoordinatorStatusSink, CoordinatorStatusSnapshot, NoopCoordinatorStatusSink,

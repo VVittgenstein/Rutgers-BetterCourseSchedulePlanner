@@ -1,21 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use bcsp_catalog::{ProjectionError, to_normalized_catalog_v1};
+use bcsp_catalog::ProjectionError;
 use bcsp_contracts::{
     CatalogFieldKnowledge, CatalogFieldPresence, CourseDetailRequestV1, CourseDetailResponseV1,
     CourseQueryRequestV1, CourseQueryResponseV1, DynamicFilterValidationResponseV3, FilterFieldId,
     FilterOptionTargetVersionV2, FilterOptionV2, FilterOptionsFieldV2, FilterOptionsRequestV2,
-    FilterOptionsResponseV2, FilterTokenV1, InvalidDynamicFilterValueV3, NormalizedCatalogV1,
-    NormalizedFilterValuesV1, QUERY_CONTRACT_VERSION, SectionDetailRequestV1,
-    SectionDetailResponseV1, SectionQueryRequestV1, SectionQueryResponseV1, TermCampusKey,
-    course_number_band,
+    FilterOptionsResponseV2, NormalizedCatalogV1, NormalizedFilterValuesV1, QUERY_CONTRACT_VERSION,
+    SectionDetailRequestV1, SectionDetailResponseV1, SectionQueryRequestV1, SectionQueryResponseV1,
+    TermCampusKey, course_number_band,
 };
-use bcsp_operational_storage::{CourseTextSearchTokens, OperationalStorage, StorageError};
-use bcsp_query::{
-    OpenEvidence, QueryEngine, QueryError, TextHit, TextHitPlan, TextHitPlanError,
-    TextTargetVersion,
-};
+use bcsp_operational_storage::StorageError;
+use bcsp_query::{QueryEngine, QueryError, TextHitPlan, TextHitPlanError};
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -86,215 +82,6 @@ pub enum SharedQueryError {
         #[source]
         source: QueryError,
     },
-}
-
-/// Thin shared composition over operational Catalog storage and the pure
-/// query engine. It owns neither refresh scheduling nor live Open polling.
-pub struct SharedQueryService<'storage> {
-    storage: &'storage mut OperationalStorage,
-}
-
-impl<'storage> SharedQueryService<'storage> {
-    pub const fn new(storage: &'storage mut OperationalStorage) -> Self {
-        Self { storage }
-    }
-
-    pub fn course_search(
-        &mut self,
-        targets: &[TermCampusKey],
-        request: &CourseQueryRequestV1,
-        now: OffsetDateTime,
-        open: &[OpenEvidence],
-    ) -> Result<CourseQueryResponseV1, SharedQueryError> {
-        let context = prepare_search(self.storage, targets, request.filters.values(), |_| {})?;
-        let engine_started = Instant::now();
-        let engine = QueryEngine::try_new(&context.catalogs, now, open.iter().cloned())
-            .map_err(query_error)?;
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "query_engine_build",
-            elapsed_us = elapsed_micros(engine_started),
-            query_kind = "course",
-        );
-        engine
-            .course_search(request, context.text_hits.as_ref())
-            .map_err(query_error)
-    }
-
-    pub fn section_search(
-        &mut self,
-        targets: &[TermCampusKey],
-        request: &SectionQueryRequestV1,
-        now: OffsetDateTime,
-        open: &[OpenEvidence],
-    ) -> Result<SectionQueryResponseV1, SharedQueryError> {
-        let context = prepare_search(self.storage, targets, request.filters.values(), |_| {})?;
-        QueryEngine::try_new(&context.catalogs, now, open.iter().cloned())
-            .and_then(|engine| engine.section_search(request, context.text_hits.as_ref()))
-            .map_err(query_error)
-    }
-
-    pub fn course_detail(
-        &mut self,
-        targets: &[TermCampusKey],
-        request: &CourseDetailRequestV1,
-        now: OffsetDateTime,
-        open: &[OpenEvidence],
-    ) -> Result<CourseDetailResponseV1, SharedQueryError> {
-        let targets = validate_detail_targets(targets, &request.key.target())?;
-        let catalogs = load_catalogs(self.storage, &targets)?;
-        verify_current_versions(self.storage, &catalogs)?;
-        QueryEngine::try_new(&catalogs, now, open.iter().cloned())
-            .and_then(|engine| engine.course_detail(request))
-            .map_err(query_error)
-    }
-
-    pub fn section_detail(
-        &mut self,
-        targets: &[TermCampusKey],
-        request: &SectionDetailRequestV1,
-        now: OffsetDateTime,
-        open: &[OpenEvidence],
-    ) -> Result<SectionDetailResponseV1, SharedQueryError> {
-        let targets = validate_detail_targets(targets, &request.key.target())?;
-        let catalogs = load_catalogs(self.storage, &targets)?;
-        verify_current_versions(self.storage, &catalogs)?;
-        QueryEngine::try_new(&catalogs, now, open.iter().cloned())
-            .and_then(|engine| engine.section_detail(request))
-            .map_err(query_error)
-    }
-
-    pub fn filter_options(
-        &mut self,
-        targets: &[TermCampusKey],
-        request: &FilterOptionsRequestV2,
-    ) -> Result<FilterOptionsResponseV2, SharedQueryError> {
-        let targets = canonical_targets(targets)?;
-        if targets != request.targets() {
-            return Err(SharedQueryError::FilterCampusSetMismatch);
-        }
-        let catalogs = load_catalogs(self.storage, &targets)?;
-        let requested_limit = if request.field == FilterOptionsFieldV2::CourseNumberBand {
-            usize::MAX
-        } else {
-            request.effective_limit()
-        };
-        let fetch_limit = requested_limit.saturating_add(1);
-        let catalog_refs = catalogs.iter().collect::<Vec<_>>();
-        let collection_started = Instant::now();
-        let mut options = match request.field {
-            FilterOptionsFieldV2::Keyword => {
-                let mut values = BTreeMap::new();
-                for catalog in &catalogs {
-                    let terms = self
-                        .storage
-                        .published_course_fts_terms(
-                            &catalog.target,
-                            catalog.content_version.get(),
-                            request.query.as_deref(),
-                            fetch_limit,
-                        )
-                        .map_err(|source| {
-                            map_storage_error(
-                                catalog.target.clone(),
-                                Some(catalog.content_version.get()),
-                                source,
-                            )
-                        })?;
-                    for term in terms {
-                        insert_option(&mut values, term.clone(), term);
-                    }
-                    for group in &catalog.course_groups {
-                        let identifier = group.key.course_string().as_str();
-                        if query_matches(identifier, request.query.as_deref()) {
-                            insert_option(
-                                &mut values,
-                                identifier.to_owned(),
-                                identifier.to_owned(),
-                            );
-                        }
-                    }
-                }
-                values
-            }
-            field => collect_catalog_options(&catalog_refs, field, request.query.as_deref()),
-        }
-        .into_values()
-        .collect::<Vec<_>>();
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "filter_option_collection",
-            elapsed_us = elapsed_micros(collection_started),
-            options = options.len(),
-        );
-        let sort_started = Instant::now();
-        if request.field == FilterOptionsFieldV2::CourseNumberBand {
-            options.sort_by_key(|option| option.value.parse::<u32>().unwrap_or(u32::MAX));
-        } else {
-            options.sort_by(|left, right| {
-                left.label
-                    .to_lowercase()
-                    .cmp(&right.label.to_lowercase())
-                    .then_with(|| left.value.cmp(&right.value))
-            });
-        }
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "filter_option_sort",
-            elapsed_us = elapsed_micros(sort_started),
-            options = options.len(),
-        );
-        let truncated = options.len() > requested_limit;
-        options.truncate(requested_limit);
-        verify_current_versions(self.storage, &catalogs)?;
-        Ok(FilterOptionsResponseV2 {
-            contract_version: QUERY_CONTRACT_VERSION,
-            field: request.field,
-            target_versions: catalogs
-                .iter()
-                .map(|catalog| FilterOptionTargetVersionV2 {
-                    target: catalog.target.clone(),
-                    content_version: catalog.content_version,
-                })
-                .collect(),
-            options,
-            truncated,
-        })
-    }
-
-    /// Revalidates selected dynamic-dictionary values against the currently
-    /// published Catalog snapshots without executing a search.
-    ///
-    /// Saved-view migration uses this application-layer seam so personal-state
-    /// storage remains independent of Catalog storage. Callers must treat
-    /// publication/storage failures as indeterminate; only
-    /// [`SharedQueryError::InvalidFilterOption`] proves a stored selection is
-    /// no longer present in the active dictionary.
-    pub fn validate_dynamic_filter_options(
-        &mut self,
-        targets: &[TermCampusKey],
-        filters: &NormalizedFilterValuesV1,
-    ) -> Result<(), SharedQueryError> {
-        let response = self.dynamic_filter_validation(targets, filters)?;
-        if let Some(invalid) = response.invalid_values.into_iter().next() {
-            return Err(SharedQueryError::InvalidFilterOption {
-                field: invalid.field,
-                value: invalid.value,
-            });
-        }
-        Ok(())
-    }
-
-    /// Returns every invalid dynamic field/value pair against one fixed,
-    /// ordered Catalog content-version vector. Invalid selections are data in
-    /// the successful response, not transport errors.
-    pub fn dynamic_filter_validation(
-        &mut self,
-        targets: &[TermCampusKey],
-        filters: &NormalizedFilterValuesV1,
-    ) -> Result<DynamicFilterValidationResponseV3, SharedQueryError> {
-        prepare_dynamic_filter_validation(self.storage, targets, filters, |_| {})
-    }
 }
 
 /// Request-time composition over one immutable prepared generation.
@@ -535,123 +322,6 @@ fn prepared_error(source: PreparedServingError) -> SharedQueryError {
     }
 }
 
-fn prepare_dynamic_filter_validation(
-    storage: &mut OperationalStorage,
-    targets: &[TermCampusKey],
-    filters: &NormalizedFilterValuesV1,
-    after_validation: impl FnOnce(&mut OperationalStorage),
-) -> Result<DynamicFilterValidationResponseV3, SharedQueryError> {
-    let targets = validate_search_targets(targets, filters)?;
-    let catalogs = load_catalogs(storage, &targets)?;
-    let validation_started = Instant::now();
-    let invalid_values = collect_invalid_dynamic_filter_values(storage, &catalogs, filters)?;
-    tracing::debug!(
-        target: "bcsp_performance",
-        phase = "dynamic_filter_validation",
-        elapsed_us = elapsed_micros(validation_started),
-        route = "exact_dynamic_filter_validation",
-    );
-
-    // This seam makes the Catalog-vector invariant directly testable. The
-    // production route supplies a no-op; any publication that races the
-    // validation is caught before a response can expose mixed-version facts.
-    after_validation(storage);
-    verify_current_versions(storage, &catalogs)?;
-    Ok(DynamicFilterValidationResponseV3 {
-        contract_version: QUERY_CONTRACT_VERSION,
-        target_versions: catalogs
-            .iter()
-            .map(|catalog| FilterOptionTargetVersionV2 {
-                target: catalog.target.clone(),
-                content_version: catalog.content_version,
-            })
-            .collect(),
-        invalid_values,
-    })
-}
-
-struct SearchContext {
-    catalogs: Vec<NormalizedCatalogV1>,
-    text_hits: Option<TextHitPlan>,
-}
-
-fn prepare_search(
-    storage: &mut OperationalStorage,
-    targets: &[TermCampusKey],
-    filters: &NormalizedFilterValuesV1,
-    after_load: impl FnOnce(&mut OperationalStorage),
-) -> Result<SearchContext, SharedQueryError> {
-    let targets = validate_search_targets(targets, filters)?;
-    let catalogs = load_catalogs(storage, &targets)?;
-
-    let validation_started = Instant::now();
-    validate_dynamic_filter_values(storage, &catalogs, filters)?;
-    tracing::debug!(
-        target: "bcsp_performance",
-        phase = "dynamic_filter_validation",
-        elapsed_us = elapsed_micros(validation_started),
-    );
-
-    // This seam keeps the version-race behavior directly testable. Production
-    // callers always supply the no-op closure through the public methods.
-    after_load(storage);
-
-    let text_hits = filters
-        .text()
-        .map(|query| {
-            let tokens = CourseTextSearchTokens::try_new(query.tokens())
-                .map_err(|source| SharedQueryError::InvalidTextTokens { source })?;
-            let mut bindings = Vec::with_capacity(catalogs.len());
-            let mut hits = Vec::new();
-            for catalog in &catalogs {
-                let search_started = Instant::now();
-                let result = storage
-                    .search_course_variants(&catalog.target, catalog.content_version.get(), &tokens)
-                    .map_err(|source| {
-                        map_storage_error(
-                            catalog.target.clone(),
-                            Some(catalog.content_version.get()),
-                            source,
-                        )
-                    })?;
-                tracing::debug!(
-                    target: "bcsp_performance",
-                    phase = "sqlite_text_search",
-                    elapsed_us = elapsed_micros(search_started),
-                    target_key = ?catalog.target,
-                );
-                if result.target != catalog.target
-                    || result.content_version != catalog.content_version.get()
-                {
-                    return Err(SharedQueryError::PublicationChanged {
-                        target: catalog.target.clone(),
-                        expected: catalog.content_version.get(),
-                        current: Some(result.content_version),
-                    });
-                }
-                bindings.push(TextTargetVersion {
-                    target: catalog.target.clone(),
-                    content_version: catalog.content_version,
-                });
-                hits.extend(result.hits.into_iter().map(|hit| TextHit {
-                    variant_key: hit.key,
-                    fts_rank: hit.fts_rank,
-                }));
-            }
-            TextHitPlan::try_new(query, bindings, hits)
-                .map_err(|source| SharedQueryError::TextEvidence { source })
-        })
-        .transpose()?;
-
-    // A publication can change after snapshot projection or between target
-    // searches. Rechecking every binding makes that preparation fail closed.
-    verify_current_versions(storage, &catalogs)?;
-    Ok(SearchContext {
-        catalogs,
-        text_hits,
-    })
-}
-
 fn validate_search_targets(
     targets: &[TermCampusKey],
     filters: &NormalizedFilterValuesV1,
@@ -704,90 +374,8 @@ fn canonical_targets(targets: &[TermCampusKey]) -> Result<Vec<TermCampusKey>, Sh
     Ok(unique.into_iter().collect())
 }
 
-fn load_catalogs(
-    storage: &mut OperationalStorage,
-    targets: &[TermCampusKey],
-) -> Result<Vec<NormalizedCatalogV1>, SharedQueryError> {
-    let mut catalogs = Vec::with_capacity(targets.len());
-    for target in targets {
-        let load_started = Instant::now();
-        let published = storage
-            .published_catalog_snapshot(target)
-            .map_err(|source| map_storage_error(target.clone(), None, source))?
-            .ok_or_else(|| SharedQueryError::TargetNotPublished {
-                target: target.clone(),
-            })?;
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "sqlite_catalog_load",
-            elapsed_us = elapsed_micros(load_started),
-            target_key = ?target,
-        );
-        let projection_started = Instant::now();
-        let catalog = to_normalized_catalog_v1(&published).map_err(|source| {
-            SharedQueryError::Projection {
-                target: target.clone(),
-                source,
-            }
-        })?;
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "catalog_projection",
-            elapsed_us = elapsed_micros(projection_started),
-            target_key = ?target,
-            groups = catalog.course_groups.len(),
-            variants = catalog.course_variants.len(),
-            sections = catalog.sections.len(),
-        );
-        catalogs.push(catalog);
-    }
-    Ok(catalogs)
-}
-
 fn elapsed_micros(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
-fn verify_current_versions(
-    storage: &OperationalStorage,
-    catalogs: &[NormalizedCatalogV1],
-) -> Result<(), SharedQueryError> {
-    for catalog in catalogs {
-        let state = storage
-            .target_state(&catalog.target)
-            .map_err(|source| map_storage_error(catalog.target.clone(), None, source))?;
-        let current = state
-            .as_ref()
-            .map(|state| state.current_content_version)
-            .filter(|version| *version != 0);
-        if current != Some(catalog.content_version.get()) {
-            return Err(SharedQueryError::PublicationChanged {
-                target: catalog.target.clone(),
-                expected: catalog.content_version.get(),
-                current,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn map_storage_error(
-    target: TermCampusKey,
-    expected: Option<u64>,
-    source: StorageError,
-) -> SharedQueryError {
-    match source {
-        StorageError::Fts5Unavailable => SharedQueryError::FtsUnavailable { target },
-        StorageError::CatalogTargetNotPublished => SharedQueryError::TargetNotPublished { target },
-        StorageError::CatalogContentVersionMismatch { requested, current } => {
-            SharedQueryError::PublicationChanged {
-                target,
-                expected: expected.unwrap_or(requested),
-                current: Some(current),
-            }
-        }
-        source => SharedQueryError::Storage { target, source },
-    }
 }
 
 fn query_error(source: QueryError) -> SharedQueryError {
@@ -918,194 +506,27 @@ pub(crate) fn collect_catalog_options(
     options
 }
 
-fn contains_selected_option(options: &BTreeMap<String, FilterOptionV2>, selected: &str) -> bool {
-    options.contains_key(&selected.to_lowercase())
-}
-
-fn collect_invalid_tokens(
-    options: &BTreeMap<String, FilterOptionV2>,
-    values: &[FilterTokenV1],
-    field: FilterFieldId,
-) -> Vec<InvalidDynamicFilterValueV3> {
-    values
-        .iter()
-        .filter(|value| !contains_selected_option(options, value.as_str()))
-        .map(|value| InvalidDynamicFilterValueV3 {
-            field,
-            value: value.as_str().to_owned(),
-        })
-        .collect()
-}
-
-fn validate_dynamic_filter_values(
-    storage: &mut OperationalStorage,
-    catalogs: &[NormalizedCatalogV1],
-    filters: &NormalizedFilterValuesV1,
-) -> Result<(), SharedQueryError> {
-    if let Some(invalid) = collect_invalid_dynamic_filter_values(storage, catalogs, filters)?
-        .into_iter()
-        .next()
-    {
-        return Err(SharedQueryError::InvalidFilterOption {
-            field: invalid.field,
-            value: invalid.value,
-        });
-    }
-    Ok(())
-}
-
-fn collect_invalid_dynamic_filter_values(
-    storage: &mut OperationalStorage,
-    catalogs: &[NormalizedCatalogV1],
-    filters: &NormalizedFilterValuesV1,
-) -> Result<Vec<InvalidDynamicFilterValueV3>, SharedQueryError> {
-    let catalog_refs = catalogs.iter().collect::<Vec<_>>();
-    collect_invalid_dynamic_filter_values_with(&catalog_refs, filters, |catalog, keyword| {
-        storage
-            .published_course_fts_term_exists(
-                &catalog.target,
-                catalog.content_version.get(),
-                keyword,
-            )
-            .map_err(|source| {
-                map_storage_error(
-                    catalog.target.clone(),
-                    Some(catalog.content_version.get()),
-                    source,
-                )
-            })
-    })
-}
-
-fn collect_invalid_dynamic_filter_values_with(
-    catalogs: &[&NormalizedCatalogV1],
-    filters: &NormalizedFilterValuesV1,
-    mut keyword_exists: impl FnMut(&NormalizedCatalogV1, &str) -> Result<bool, SharedQueryError>,
-) -> Result<Vec<InvalidDynamicFilterValueV3>, SharedQueryError> {
-    let mut invalid_values = Vec::new();
-    if let Some(keywords) = filters.keywords() {
-        for keyword in keywords.tokens() {
-            let mut found = false;
-            for catalog in catalogs {
-                if catalog.course_groups.iter().any(|group| {
-                    group
-                        .key
-                        .course_string()
-                        .as_str()
-                        .eq_ignore_ascii_case(keyword)
-                }) {
-                    found = true;
-                    break;
-                }
-                found = keyword_exists(catalog, keyword)?;
-                if found {
-                    break;
-                }
-            }
-            if !found {
-                invalid_values.push(InvalidDynamicFilterValueV3 {
-                    field: FilterFieldId::CourseText,
-                    value: keyword.clone(),
-                });
-            }
-        }
-    }
-
-    let subject_options = catalogs
-        .iter()
-        .flat_map(|catalog| &catalog.course_variants)
-        .filter_map(|variant| known_value(&variant.subject_code))
-        .map(|value| value.as_str())
-        .collect::<BTreeSet<_>>();
-    invalid_values.extend(
-        filters
-            .subjects()
-            .iter()
-            .filter(|value| !subject_options.contains(value.as_str()))
-            .map(|value| InvalidDynamicFilterValueV3 {
-                field: FilterFieldId::CourseSubject,
-                value: value.as_str().to_owned(),
-            }),
-    );
-
-    invalid_values.extend(collect_invalid_tokens(
-        &collect_catalog_options(catalogs, FilterOptionsFieldV2::CourseLevel, None),
-        filters.levels(),
-        FilterFieldId::CourseLevel,
-    ));
-    let band_options =
-        collect_catalog_options(catalogs, FilterOptionsFieldV2::CourseNumberBand, None);
-    for band in filters.course_number_bands() {
-        if !contains_selected_option(&band_options, &band.to_string()) {
-            invalid_values.push(InvalidDynamicFilterValueV3 {
-                field: FilterFieldId::CourseNumberBand,
-                value: band.to_string(),
-            });
-        }
-    }
-
-    // Core codes are mixed-case in the feed ("AHo") while a request's codes
-    // are canonical uppercase; the engine compares them case-insensitively,
-    // so the validator must too.
-    let core_options = catalogs
-        .iter()
-        .flat_map(|catalog| &catalog.course_variants)
-        .filter_map(|variant| known_value(&variant.core_codes))
-        .flatten()
-        .map(|value| value.to_ascii_uppercase())
-        .collect::<BTreeSet<_>>();
-    invalid_values.extend(
-        filters
-            .core()
-            .codes
-            .iter()
-            .filter(|value| !core_options.contains(value.as_str()))
-            .map(|value| InvalidDynamicFilterValueV3 {
-                field: FilterFieldId::CourseCoreCode,
-                value: value.as_str().to_owned(),
-            }),
-    );
-
-    invalid_values.extend(collect_invalid_tokens(
-        &collect_catalog_options(catalogs, FilterOptionsFieldV2::Instructor, None),
-        filters.instructors(),
-        FilterFieldId::SectionInstructor,
-    ));
-    invalid_values.extend(collect_invalid_tokens(
-        &collect_catalog_options(catalogs, FilterOptionsFieldV2::MeetingLocation, None),
-        &filters.meeting_locations().locations,
-        FilterFieldId::SectionMeetingLocation,
-    ));
-    invalid_values.extend(collect_invalid_tokens(
-        &collect_catalog_options(catalogs, FilterOptionsFieldV2::ExamCode, None),
-        filters.exam_codes(),
-        FilterFieldId::SectionExam,
-    ));
-    invalid_values.sort();
-    invalid_values.dedup();
-    Ok(invalid_values)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration as StdDuration;
 
-    use bcsp_catalog::{normalize_target, to_catalog_refresh_command};
+    use bcsp_catalog::{normalize_target, to_catalog_refresh_command, to_normalized_catalog_v1};
     use bcsp_contracts::{
         CampusCode, CatalogSubjectCode, CourseDetailRequestV1, CourseQueryRequestV1, CourseSortV1,
         FilterFieldId, FilterOptionsFieldV2, FilterOptionsRequestV2, FilterRequestV1,
-        FilterSearchTextV1, FilterTokenV1, FilterValuesInputV1, MatchOutcome,
-        NormalizedFilterValuesV1, PageRequestV1, PrerequisiteFilterV1, QUERY_CONTRACT_VERSION,
-        SectionDetailRequestV1, SectionKey, SectionQueryRequestV1, SectionSortV1, TermId, TraceId,
-        UserModalityV3, UserSynchronicityV3,
+        FilterSearchTextV1, FilterTokenV1, FilterValuesInputV1, InvalidDynamicFilterValueV3,
+        MatchOutcome, NormalizedFilterValuesV1, PageRequestV1, PrerequisiteFilterV1,
+        QUERY_CONTRACT_VERSION, SectionDetailRequestV1, SectionKey, SectionQueryRequestV1,
+        SectionSortV1, TermId, TraceId, UserModalityV3, UserSynchronicityV3,
     };
     use bcsp_open::{GeneralOpenInterval, OpenCounterAudience};
     use bcsp_operational_storage::{
-        BeginOpenPullAttemptCommand, EmptySnapshotDecision, FinishOpenPullSuccessCommand,
-        OpenCacheStatus, OpenHttpAuditMetadata, OpenRequestLane, OperationalStorage,
-        PublishOutcome,
+        BeginOpenPullAttemptCommand, CourseTextSearchTokens, EmptySnapshotDecision,
+        FinishOpenPullSuccessCommand, OpenCacheStatus, OpenHttpAuditMetadata, OpenRequestLane,
+        OperationalStorage, PublishOutcome,
     };
+    use bcsp_query::{OpenEvidence, TextHit, TextTargetVersion};
     use bcsp_rutgers_client::{SourceProvenance, decode_catalog_payload};
     use serde_json::{Value, json};
     use time::OffsetDateTime;
@@ -1114,6 +535,564 @@ mod tests {
 
     const STARTED: &str = "2030-01-01T00:00:00Z";
     const COMPLETED: &str = "2030-01-01T00:00:01Z";
+
+    /// SQLite reference implementation for comparison with prepared queries.
+    struct SharedQueryService<'storage> {
+        storage: &'storage mut OperationalStorage,
+    }
+
+    impl<'storage> SharedQueryService<'storage> {
+        const fn new(storage: &'storage mut OperationalStorage) -> Self {
+            Self { storage }
+        }
+
+        fn course_search(
+            &mut self,
+            targets: &[TermCampusKey],
+            request: &CourseQueryRequestV1,
+            now: OffsetDateTime,
+            open: &[OpenEvidence],
+        ) -> Result<CourseQueryResponseV1, SharedQueryError> {
+            let context = prepare_search(self.storage, targets, request.filters.values(), |_| {})?;
+            let engine_started = Instant::now();
+            let engine = QueryEngine::try_new(&context.catalogs, now, open.iter().cloned())
+                .map_err(query_error)?;
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "query_engine_build",
+                elapsed_us = elapsed_micros(engine_started),
+                query_kind = "course",
+            );
+            engine
+                .course_search(request, context.text_hits.as_ref())
+                .map_err(query_error)
+        }
+
+        fn section_search(
+            &mut self,
+            targets: &[TermCampusKey],
+            request: &SectionQueryRequestV1,
+            now: OffsetDateTime,
+            open: &[OpenEvidence],
+        ) -> Result<SectionQueryResponseV1, SharedQueryError> {
+            let context = prepare_search(self.storage, targets, request.filters.values(), |_| {})?;
+            QueryEngine::try_new(&context.catalogs, now, open.iter().cloned())
+                .and_then(|engine| engine.section_search(request, context.text_hits.as_ref()))
+                .map_err(query_error)
+        }
+
+        fn course_detail(
+            &mut self,
+            targets: &[TermCampusKey],
+            request: &CourseDetailRequestV1,
+            now: OffsetDateTime,
+            open: &[OpenEvidence],
+        ) -> Result<CourseDetailResponseV1, SharedQueryError> {
+            let targets = validate_detail_targets(targets, &request.key.target())?;
+            let catalogs = load_catalogs(self.storage, &targets)?;
+            verify_current_versions(self.storage, &catalogs)?;
+            QueryEngine::try_new(&catalogs, now, open.iter().cloned())
+                .and_then(|engine| engine.course_detail(request))
+                .map_err(query_error)
+        }
+
+        fn section_detail(
+            &mut self,
+            targets: &[TermCampusKey],
+            request: &SectionDetailRequestV1,
+            now: OffsetDateTime,
+            open: &[OpenEvidence],
+        ) -> Result<SectionDetailResponseV1, SharedQueryError> {
+            let targets = validate_detail_targets(targets, &request.key.target())?;
+            let catalogs = load_catalogs(self.storage, &targets)?;
+            verify_current_versions(self.storage, &catalogs)?;
+            QueryEngine::try_new(&catalogs, now, open.iter().cloned())
+                .and_then(|engine| engine.section_detail(request))
+                .map_err(query_error)
+        }
+
+        fn filter_options(
+            &mut self,
+            targets: &[TermCampusKey],
+            request: &FilterOptionsRequestV2,
+        ) -> Result<FilterOptionsResponseV2, SharedQueryError> {
+            let targets = canonical_targets(targets)?;
+            if targets != request.targets() {
+                return Err(SharedQueryError::FilterCampusSetMismatch);
+            }
+            let catalogs = load_catalogs(self.storage, &targets)?;
+            let requested_limit = if request.field == FilterOptionsFieldV2::CourseNumberBand {
+                usize::MAX
+            } else {
+                request.effective_limit()
+            };
+            let fetch_limit = requested_limit.saturating_add(1);
+            let catalog_refs = catalogs.iter().collect::<Vec<_>>();
+            let collection_started = Instant::now();
+            let mut options = match request.field {
+                FilterOptionsFieldV2::Keyword => {
+                    let mut values = BTreeMap::new();
+                    for catalog in &catalogs {
+                        let terms = self
+                            .storage
+                            .published_course_fts_terms(
+                                &catalog.target,
+                                catalog.content_version.get(),
+                                request.query.as_deref(),
+                                fetch_limit,
+                            )
+                            .map_err(|source| {
+                                map_storage_error(
+                                    catalog.target.clone(),
+                                    Some(catalog.content_version.get()),
+                                    source,
+                                )
+                            })?;
+                        for term in terms {
+                            insert_option(&mut values, term.clone(), term);
+                        }
+                        for group in &catalog.course_groups {
+                            let identifier = group.key.course_string().as_str();
+                            if query_matches(identifier, request.query.as_deref()) {
+                                insert_option(
+                                    &mut values,
+                                    identifier.to_owned(),
+                                    identifier.to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    values
+                }
+                field => collect_catalog_options(&catalog_refs, field, request.query.as_deref()),
+            }
+            .into_values()
+            .collect::<Vec<_>>();
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "filter_option_collection",
+                elapsed_us = elapsed_micros(collection_started),
+                options = options.len(),
+            );
+            let sort_started = Instant::now();
+            if request.field == FilterOptionsFieldV2::CourseNumberBand {
+                options.sort_by_key(|option| option.value.parse::<u32>().unwrap_or(u32::MAX));
+            } else {
+                options.sort_by(|left, right| {
+                    left.label
+                        .to_lowercase()
+                        .cmp(&right.label.to_lowercase())
+                        .then_with(|| left.value.cmp(&right.value))
+                });
+            }
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "filter_option_sort",
+                elapsed_us = elapsed_micros(sort_started),
+                options = options.len(),
+            );
+            let truncated = options.len() > requested_limit;
+            options.truncate(requested_limit);
+            verify_current_versions(self.storage, &catalogs)?;
+            Ok(FilterOptionsResponseV2 {
+                contract_version: QUERY_CONTRACT_VERSION,
+                field: request.field,
+                target_versions: catalogs
+                    .iter()
+                    .map(|catalog| FilterOptionTargetVersionV2 {
+                        target: catalog.target.clone(),
+                        content_version: catalog.content_version,
+                    })
+                    .collect(),
+                options,
+                truncated,
+            })
+        }
+
+        /// Returns every invalid dynamic field/value pair against one fixed,
+        /// ordered Catalog content-version vector. Invalid selections are data in
+        /// the successful response, not transport errors.
+        fn dynamic_filter_validation(
+            &mut self,
+            targets: &[TermCampusKey],
+            filters: &NormalizedFilterValuesV1,
+        ) -> Result<DynamicFilterValidationResponseV3, SharedQueryError> {
+            prepare_dynamic_filter_validation(self.storage, targets, filters, |_| {})
+        }
+    }
+
+    fn prepare_dynamic_filter_validation(
+        storage: &mut OperationalStorage,
+        targets: &[TermCampusKey],
+        filters: &NormalizedFilterValuesV1,
+        after_validation: impl FnOnce(&mut OperationalStorage),
+    ) -> Result<DynamicFilterValidationResponseV3, SharedQueryError> {
+        let targets = validate_search_targets(targets, filters)?;
+        let catalogs = load_catalogs(storage, &targets)?;
+        let validation_started = Instant::now();
+        let invalid_values = collect_invalid_dynamic_filter_values(storage, &catalogs, filters)?;
+        tracing::debug!(
+            target: "bcsp_performance",
+            phase = "dynamic_filter_validation",
+            elapsed_us = elapsed_micros(validation_started),
+            route = "exact_dynamic_filter_validation",
+        );
+
+        // Tests can publish between validation and the final version check.
+        after_validation(storage);
+        verify_current_versions(storage, &catalogs)?;
+        Ok(DynamicFilterValidationResponseV3 {
+            contract_version: QUERY_CONTRACT_VERSION,
+            target_versions: catalogs
+                .iter()
+                .map(|catalog| FilterOptionTargetVersionV2 {
+                    target: catalog.target.clone(),
+                    content_version: catalog.content_version,
+                })
+                .collect(),
+            invalid_values,
+        })
+    }
+
+    struct SearchContext {
+        catalogs: Vec<NormalizedCatalogV1>,
+        text_hits: Option<TextHitPlan>,
+    }
+
+    fn prepare_search(
+        storage: &mut OperationalStorage,
+        targets: &[TermCampusKey],
+        filters: &NormalizedFilterValuesV1,
+        after_load: impl FnOnce(&mut OperationalStorage),
+    ) -> Result<SearchContext, SharedQueryError> {
+        let targets = validate_search_targets(targets, filters)?;
+        let catalogs = load_catalogs(storage, &targets)?;
+
+        let validation_started = Instant::now();
+        validate_dynamic_filter_values(storage, &catalogs, filters)?;
+        tracing::debug!(
+            target: "bcsp_performance",
+            phase = "dynamic_filter_validation",
+            elapsed_us = elapsed_micros(validation_started),
+        );
+
+        // Tests can publish between projection and the full-text request.
+        after_load(storage);
+
+        let text_hits = filters
+            .text()
+            .map(|query| {
+                let tokens = CourseTextSearchTokens::try_new(query.tokens())
+                    .map_err(|source| SharedQueryError::InvalidTextTokens { source })?;
+                let mut bindings = Vec::with_capacity(catalogs.len());
+                let mut hits = Vec::new();
+                for catalog in &catalogs {
+                    let search_started = Instant::now();
+                    let result = storage
+                        .search_course_variants(
+                            &catalog.target,
+                            catalog.content_version.get(),
+                            &tokens,
+                        )
+                        .map_err(|source| {
+                            map_storage_error(
+                                catalog.target.clone(),
+                                Some(catalog.content_version.get()),
+                                source,
+                            )
+                        })?;
+                    tracing::debug!(
+                        target: "bcsp_performance",
+                        phase = "sqlite_text_search",
+                        elapsed_us = elapsed_micros(search_started),
+                        target_key = ?catalog.target,
+                    );
+                    if result.target != catalog.target
+                        || result.content_version != catalog.content_version.get()
+                    {
+                        return Err(SharedQueryError::PublicationChanged {
+                            target: catalog.target.clone(),
+                            expected: catalog.content_version.get(),
+                            current: Some(result.content_version),
+                        });
+                    }
+                    bindings.push(TextTargetVersion {
+                        target: catalog.target.clone(),
+                        content_version: catalog.content_version,
+                    });
+                    hits.extend(result.hits.into_iter().map(|hit| TextHit {
+                        variant_key: hit.key,
+                        fts_rank: hit.fts_rank,
+                    }));
+                }
+                TextHitPlan::try_new(query, bindings, hits)
+                    .map_err(|source| SharedQueryError::TextEvidence { source })
+            })
+            .transpose()?;
+
+        // A publication can change after snapshot projection or between target
+        // searches. Rechecking every binding makes that preparation fail closed.
+        verify_current_versions(storage, &catalogs)?;
+        Ok(SearchContext {
+            catalogs,
+            text_hits,
+        })
+    }
+
+    fn load_catalogs(
+        storage: &mut OperationalStorage,
+        targets: &[TermCampusKey],
+    ) -> Result<Vec<NormalizedCatalogV1>, SharedQueryError> {
+        let mut catalogs = Vec::with_capacity(targets.len());
+        for target in targets {
+            let load_started = Instant::now();
+            let published = storage
+                .published_catalog_snapshot(target)
+                .map_err(|source| map_storage_error(target.clone(), None, source))?
+                .ok_or_else(|| SharedQueryError::TargetNotPublished {
+                    target: target.clone(),
+                })?;
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "sqlite_catalog_load",
+                elapsed_us = elapsed_micros(load_started),
+                target_key = ?target,
+            );
+            let projection_started = Instant::now();
+            let catalog = to_normalized_catalog_v1(&published).map_err(|source| {
+                SharedQueryError::Projection {
+                    target: target.clone(),
+                    source,
+                }
+            })?;
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "catalog_projection",
+                elapsed_us = elapsed_micros(projection_started),
+                target_key = ?target,
+                groups = catalog.course_groups.len(),
+                variants = catalog.course_variants.len(),
+                sections = catalog.sections.len(),
+            );
+            catalogs.push(catalog);
+        }
+        Ok(catalogs)
+    }
+
+    fn verify_current_versions(
+        storage: &OperationalStorage,
+        catalogs: &[NormalizedCatalogV1],
+    ) -> Result<(), SharedQueryError> {
+        for catalog in catalogs {
+            let state = storage
+                .target_state(&catalog.target)
+                .map_err(|source| map_storage_error(catalog.target.clone(), None, source))?;
+            let current = state
+                .as_ref()
+                .map(|state| state.current_content_version)
+                .filter(|version| *version != 0);
+            if current != Some(catalog.content_version.get()) {
+                return Err(SharedQueryError::PublicationChanged {
+                    target: catalog.target.clone(),
+                    expected: catalog.content_version.get(),
+                    current,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn map_storage_error(
+        target: TermCampusKey,
+        expected: Option<u64>,
+        source: StorageError,
+    ) -> SharedQueryError {
+        match source {
+            StorageError::Fts5Unavailable => SharedQueryError::FtsUnavailable { target },
+            StorageError::CatalogTargetNotPublished => {
+                SharedQueryError::TargetNotPublished { target }
+            }
+            StorageError::CatalogContentVersionMismatch { requested, current } => {
+                SharedQueryError::PublicationChanged {
+                    target,
+                    expected: expected.unwrap_or(requested),
+                    current: Some(current),
+                }
+            }
+            source => SharedQueryError::Storage { target, source },
+        }
+    }
+
+    fn contains_selected_option(
+        options: &BTreeMap<String, FilterOptionV2>,
+        selected: &str,
+    ) -> bool {
+        options.contains_key(&selected.to_lowercase())
+    }
+
+    fn collect_invalid_tokens(
+        options: &BTreeMap<String, FilterOptionV2>,
+        values: &[FilterTokenV1],
+        field: FilterFieldId,
+    ) -> Vec<InvalidDynamicFilterValueV3> {
+        values
+            .iter()
+            .filter(|value| !contains_selected_option(options, value.as_str()))
+            .map(|value| InvalidDynamicFilterValueV3 {
+                field,
+                value: value.as_str().to_owned(),
+            })
+            .collect()
+    }
+
+    fn validate_dynamic_filter_values(
+        storage: &mut OperationalStorage,
+        catalogs: &[NormalizedCatalogV1],
+        filters: &NormalizedFilterValuesV1,
+    ) -> Result<(), SharedQueryError> {
+        if let Some(invalid) = collect_invalid_dynamic_filter_values(storage, catalogs, filters)?
+            .into_iter()
+            .next()
+        {
+            return Err(SharedQueryError::InvalidFilterOption {
+                field: invalid.field,
+                value: invalid.value,
+            });
+        }
+        Ok(())
+    }
+
+    fn collect_invalid_dynamic_filter_values(
+        storage: &mut OperationalStorage,
+        catalogs: &[NormalizedCatalogV1],
+        filters: &NormalizedFilterValuesV1,
+    ) -> Result<Vec<InvalidDynamicFilterValueV3>, SharedQueryError> {
+        let catalog_refs = catalogs.iter().collect::<Vec<_>>();
+        collect_invalid_dynamic_filter_values_with(&catalog_refs, filters, |catalog, keyword| {
+            storage
+                .published_course_fts_term_exists(
+                    &catalog.target,
+                    catalog.content_version.get(),
+                    keyword,
+                )
+                .map_err(|source| {
+                    map_storage_error(
+                        catalog.target.clone(),
+                        Some(catalog.content_version.get()),
+                        source,
+                    )
+                })
+        })
+    }
+
+    fn collect_invalid_dynamic_filter_values_with(
+        catalogs: &[&NormalizedCatalogV1],
+        filters: &NormalizedFilterValuesV1,
+        mut keyword_exists: impl FnMut(&NormalizedCatalogV1, &str) -> Result<bool, SharedQueryError>,
+    ) -> Result<Vec<InvalidDynamicFilterValueV3>, SharedQueryError> {
+        let mut invalid_values = Vec::new();
+        if let Some(keywords) = filters.keywords() {
+            for keyword in keywords.tokens() {
+                let mut found = false;
+                for catalog in catalogs {
+                    if catalog.course_groups.iter().any(|group| {
+                        group
+                            .key
+                            .course_string()
+                            .as_str()
+                            .eq_ignore_ascii_case(keyword)
+                    }) {
+                        found = true;
+                        break;
+                    }
+                    found = keyword_exists(catalog, keyword)?;
+                    if found {
+                        break;
+                    }
+                }
+                if !found {
+                    invalid_values.push(InvalidDynamicFilterValueV3 {
+                        field: FilterFieldId::CourseText,
+                        value: keyword.clone(),
+                    });
+                }
+            }
+        }
+
+        let subject_options = catalogs
+            .iter()
+            .flat_map(|catalog| &catalog.course_variants)
+            .filter_map(|variant| known_value(&variant.subject_code))
+            .map(|value| value.as_str())
+            .collect::<BTreeSet<_>>();
+        invalid_values.extend(
+            filters
+                .subjects()
+                .iter()
+                .filter(|value| !subject_options.contains(value.as_str()))
+                .map(|value| InvalidDynamicFilterValueV3 {
+                    field: FilterFieldId::CourseSubject,
+                    value: value.as_str().to_owned(),
+                }),
+        );
+
+        invalid_values.extend(collect_invalid_tokens(
+            &collect_catalog_options(catalogs, FilterOptionsFieldV2::CourseLevel, None),
+            filters.levels(),
+            FilterFieldId::CourseLevel,
+        ));
+        let band_options =
+            collect_catalog_options(catalogs, FilterOptionsFieldV2::CourseNumberBand, None);
+        for band in filters.course_number_bands() {
+            if !contains_selected_option(&band_options, &band.to_string()) {
+                invalid_values.push(InvalidDynamicFilterValueV3 {
+                    field: FilterFieldId::CourseNumberBand,
+                    value: band.to_string(),
+                });
+            }
+        }
+
+        // Core codes are mixed-case in the feed ("AHo") while a request's codes
+        // are canonical uppercase; the engine compares them case-insensitively,
+        // so the validator must too.
+        let core_options = catalogs
+            .iter()
+            .flat_map(|catalog| &catalog.course_variants)
+            .filter_map(|variant| known_value(&variant.core_codes))
+            .flatten()
+            .map(|value| value.to_ascii_uppercase())
+            .collect::<BTreeSet<_>>();
+        invalid_values.extend(
+            filters
+                .core()
+                .codes
+                .iter()
+                .filter(|value| !core_options.contains(value.as_str()))
+                .map(|value| InvalidDynamicFilterValueV3 {
+                    field: FilterFieldId::CourseCoreCode,
+                    value: value.as_str().to_owned(),
+                }),
+        );
+
+        invalid_values.extend(collect_invalid_tokens(
+            &collect_catalog_options(catalogs, FilterOptionsFieldV2::Instructor, None),
+            filters.instructors(),
+            FilterFieldId::SectionInstructor,
+        ));
+        invalid_values.extend(collect_invalid_tokens(
+            &collect_catalog_options(catalogs, FilterOptionsFieldV2::MeetingLocation, None),
+            &filters.meeting_locations().locations,
+            FilterFieldId::SectionMeetingLocation,
+        ));
+        invalid_values.extend(collect_invalid_tokens(
+            &collect_catalog_options(catalogs, FilterOptionsFieldV2::ExamCode, None),
+            filters.exam_codes(),
+            FilterFieldId::SectionExam,
+        ));
+        invalid_values.sort();
+        invalid_values.dedup();
+        Ok(invalid_values)
+    }
 
     fn target(campus: &str) -> TermCampusKey {
         TermCampusKey::try_new("92026", campus).expect("synthetic target")
@@ -1379,33 +1358,6 @@ mod tests {
         assert_eq!(response.target_versions.len(), 1);
         assert_eq!(response.target_versions[0].target, nb);
         assert_eq!(response.target_versions[0].content_version.get(), 1);
-    }
-
-    #[test]
-    fn dynamic_filter_revalidation_distinguishes_published_and_removed_values() {
-        let (mut storage, nb, _) = fixture_storage();
-        let mut input =
-            FilterValuesInputV1::for_term(TermId::try_from("92026").expect("synthetic term"));
-        input.campuses = vec![CampusCode::try_from("NB").expect("synthetic campus")];
-        input.instructors = vec![FilterTokenV1::try_from("Pat Smith").expect("valid token")];
-        let valid = NormalizedFilterValuesV1::try_new(input.clone()).expect("valid filters");
-        SharedQueryService::new(&mut storage)
-            .validate_dynamic_filter_options(std::slice::from_ref(&nb), &valid)
-            .expect("published instructor remains valid");
-
-        input.instructors =
-            vec![FilterTokenV1::try_from("Removed Instructor").expect("valid token")];
-        let invalid = NormalizedFilterValuesV1::try_new(input).expect("valid filters");
-        let error = SharedQueryService::new(&mut storage)
-            .validate_dynamic_filter_options(std::slice::from_ref(&nb), &invalid)
-            .expect_err("removed instructor must be rejected");
-        assert!(matches!(
-            error,
-            SharedQueryError::InvalidFilterOption {
-                field: FilterFieldId::SectionInstructor,
-                ref value,
-            } if value == "Removed Instructor"
-        ));
     }
 
     #[test]

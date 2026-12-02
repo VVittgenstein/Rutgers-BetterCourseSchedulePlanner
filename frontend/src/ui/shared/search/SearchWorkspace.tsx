@@ -11,7 +11,7 @@ import {
 
 import { ActionButton, StatePanel } from '../design-system';
 import { isMessageKey, type MessageKey } from '../i18n/contract';
-import { filterSerializationIssueMessageKeys } from '../i18n/presenter';
+import { deterministicTermLabel, filterSerializationIssueMessageKeys } from '../i18n/presenter';
 import { useBcspI18n } from '../i18n/runtime';
 import {
   FilterSerializationError,
@@ -39,7 +39,7 @@ import {
   type ServiceStatus,
 } from '../product';
 import type { ShellDataState } from '../shell';
-import { RouterLink, useAppRouter } from '../routing';
+import { RouterLink, courseGroupIdentity, sectionHref, useAppRouter } from '../routing';
 import { FilterPanel } from './filters';
 import {
   SearchSessionProvider,
@@ -49,16 +49,15 @@ import {
 } from './SearchSession';
 import {
   QueryScopeControl,
-  deterministicTermLabel,
   type QueryScopeUnavailableActionRenderer,
 } from './QueryScopeControl';
 import {
+  ChangedFiltersNotice,
   CourseDetailView,
   CourseResultsView,
   SectionDetailView,
 } from './results';
 import { SearchWorkspaceStyles } from './searchStyles';
-import { SearchControlMotionStyles } from './searchControlMotionStyles';
 import { EmptyResultDiagnosis } from './EmptyResultDiagnosis';
 import {
   relaxFilters,
@@ -120,7 +119,6 @@ type SectionDetailState =
   | { readonly kind: 'READY'; readonly response: SectionDetailResponseV1 };
 
 interface CourseDetailReturnTarget {
-  readonly buttonIndex: number;
   readonly element: HTMLElement | null;
   readonly key: CourseGroupKey;
 }
@@ -209,6 +207,19 @@ function sameFilterDefinition(left: FilterStateV1, right: FilterStateV1 | null):
     }
     throw error;
   }
+}
+
+function effectiveFilters(filters: FilterStateV1): FilterStateV1 {
+  return {
+    ...filters,
+    core: filters.core.codes.length ? filters.core : { codes: [], mode: 'ANY' },
+    meetingLocations: filters.meetingLocations.locations.length ? filters.meetingLocations : { locations: [], mode: 'ANY_MEETING' },
+    includeIncomplete: {
+      prerequisite: filters.prerequisite !== 'ANY' && filters.includeIncomplete.prerequisite,
+      modality: filters.modalities.length > 0 && filters.includeIncomplete.modality,
+      synchronicity: filters.synchronicities.length > 0 && filters.includeIncomplete.synchronicity,
+    },
+  };
 }
 
 const TARGET_BOUND_FIELDS: readonly { readonly stableId: FilterFieldId; readonly values: (filters: FilterStateV1) => readonly string[] }[] = [
@@ -303,10 +314,6 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
-function sectionHref(key: SectionKey): string {
-  return `/sections/${encodeURIComponent(key.term)}/${encodeURIComponent(key.campus)}/${encodeURIComponent(key.index)}`;
-}
-
 function parseSectionRoute(pathname: string): SectionKey | null | 'INVALID' {
   if (!pathname.startsWith('/sections/')) return null;
   const segments = pathname.split('/');
@@ -399,14 +406,16 @@ function RetryAction({
 }) {
   const i18n = useBcspI18n();
   const remaining = useSecondsUntil(retryAt);
+  const initialSeconds = useMemo(() => retryAt === null ? 0 : Math.max(0, Math.ceil((retryAt - monotonicNow()) / 1000)), [retryAt]);
   return (
-    <ActionButton disabled={remaining > 0} onClick={onRetry} tone="accent">
+    <ActionButton className="bcsp-search-state__retry" disabled={remaining > 0} onClick={onRetry} tone="accent">
       {i18n.t('action.retry')}
-      {remaining > 0 ? (
-        <span aria-hidden="true">
-          {i18n.t('search.retry_wait', { seconds: i18n.formatNumber(remaining) })}
+      {retryAt !== null && (
+        <span aria-hidden="true" className="bcsp-search-state__countdown"
+          data-width-label={i18n.t('search.retry_wait', { seconds: i18n.formatNumber(initialSeconds) })}>
+          <span>{remaining > 0 ? i18n.t('search.retry_wait', { seconds: i18n.formatNumber(remaining) }) : ''}</span>
         </span>
-      ) : null}
+      )}
     </ActionButton>
   );
 }
@@ -414,12 +423,14 @@ function RetryAction({
 function SearchState({
   failure,
   kind,
+  scopeApplied = true,
   message,
   onBack,
   onRetry,
 }: {
   readonly failure?: RequestFailure | undefined;
   readonly kind: QueryState['kind'];
+  readonly scopeApplied?: boolean;
   readonly message?: string | undefined;
   /** Shown for a failed course detail: back to the result list it was opened from. */
   readonly onBack?: (() => void) | undefined;
@@ -430,13 +441,13 @@ function SearchState({
   if (kind === 'IDLE') {
     return (
       <StatePanel
-        detail={t('search.start_body')}
+        detail={t(scopeApplied ? 'search.start_body' : 'filter.apply_scope_detail')}
         heading={t('search.start_title')}
         kind="empty"
       />
     );
   }
-  const compact = (
+  const statePanel = (
     state: 'loading' | 'empty' | 'error',
     heading: string,
     detail: string,
@@ -450,7 +461,7 @@ function SearchState({
       role={state === 'error' ? 'alert' : 'status'}
     >
       <span aria-hidden="true" className="bcsp-search-state__marker">
-        {state === 'loading' ? '⟳' : state === 'error' ? '!' : '–'}
+        {state === 'loading' ? '' : state === 'error' ? '!' : '–'}
       </span>
       <span className="bcsp-search-state__copy">
         <h4>{heading}</h4>
@@ -460,13 +471,13 @@ function SearchState({
     </section>
   );
   if (kind === 'LOADING') {
-    return compact('loading', t('search.loading_title'), t('search.loading_body'));
+    return statePanel('loading', t('search.loading_title'), t('search.loading_body'));
   }
   if (kind === 'VALIDATION_ERROR' || kind === 'INVALID_OPTION') {
-    return compact('error', t('search.validation_title'), message ?? t('search.validation_body'));
+    return statePanel('error', t('search.validation_title'), message ?? t('search.validation_body'));
   }
   if (kind === 'ERROR') {
-    return compact(
+    return statePanel(
       'error',
       t('search.error_title'),
       t(failure?.messageKey ?? 'search.error_body'),
@@ -483,7 +494,7 @@ function SearchState({
     );
   }
   if (kind === 'NOT_READY') {
-    return compact('loading', t('app.loading_title'), t('service.search_not_ready'));
+    return statePanel('loading', t('app.loading_title'), t('service.search_not_ready'));
   }
   return null;
 }
@@ -568,7 +579,7 @@ function DirectSectionRoute({
           </RouterLink>
           {sectionKey === 'INVALID' ? null : (
             <p className="bcsp-search-workspace__route-meta">
-              {`${deterministicTermLabel(sectionKey.term, i18n)} · ${sectionKey.campus} · ${sectionKey.index}`}
+              {deterministicTermLabel(sectionKey.term, i18n)} · <samp>{sectionKey.campus} · {sectionKey.index}</samp>
             </p>
           )}
         </div>
@@ -585,11 +596,9 @@ function DirectSectionRoute({
             <StatePanel
               action={(
                 <>
-                  {/* One primary action per panel: Retry when a request failed,
-                      Back when the address itself is malformed. */}
                   <ActionButton
                     onClick={() => returnTo('/')}
-                    tone={state.failure === null ? 'accent' : 'default'}
+                    tone="default"
                   >
                     {t('action.back')}
                   </ActionButton>
@@ -631,7 +640,7 @@ function SearchWorkspaceController({
 }: SearchWorkspaceProps) {
   const i18n = useBcspI18n();
   const filterFormId = useId();
-  const { navigate, pathname } = useAppRouter();
+  const { navigate, pathname, courseEntry, isCurrentCourse, openCourseEntry, closeCourseEntry, clearCourseEntry } = useAppRouter();
   const session = useSearchSession();
   const directSection = useMemo(() => parseSectionRoute(pathname), [pathname]);
   const resolvedSession = useMemo(
@@ -647,6 +656,7 @@ function SearchWorkspaceController({
   const detailAbort = useRef<AbortController | null>(null);
   const scopeApplyAbort = useRef<AbortController | null>(null);
   const filtersRef = useRef<HTMLElement | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
   const submitSlotRef = useRef<HTMLDivElement | null>(null);
   // The Search cell renders inline for the first commit and moves into the
   // sticky rail footer once the slot element exists (spec 0 #5, 7 #6).
@@ -654,6 +664,9 @@ function SearchWorkspaceController({
   const resultsRef = useRef<HTMLElement | null>(null);
   const resultsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const pendingFocus = useRef<PendingSearchFocus>(null);
+  const previousCourseEntry = useRef<typeof courseEntry>(null);
+  const detailScroll = useRef<{ top: number; appliedAt: number | null } | null>(null);
+  const listScroll = useRef<number | null>(null);
   const courseDetailReturnTarget = useRef<CourseDetailReturnTarget | null>(null);
   const externalFiltersSignature = useRef<string | null>(null);
   const observedInitialFilters = useRef(false);
@@ -668,19 +681,56 @@ function SearchWorkspaceController({
     scopeApplyAbort.current = null;
     pendingFocus.current = null;
     courseDetailReturnTarget.current = null;
-  }, []);
+    previousCourseEntry.current = null;
+    clearCourseEntry();
+  }, [clearCourseEntry]);
   const searchDataReady = isSearchDataReady(serviceStatus, appliedScope ?? undefined);
   const searchAvailable = searchDataReady
     && appliedScope !== null;
   const previousSearchAvailable = useRef(searchAvailable);
 
-  useEffect(() => () => invalidateScopeBoundWork(), [invalidateScopeBoundWork]);
+  useEffect(() => () => {
+    searchAbort.current?.abort();
+    detailAbort.current?.abort();
+    scopeApplyAbort.current?.abort();
+  }, []);
 
   useLayoutEffect(() => {
     const filtersElement = filtersRef.current;
     if (filtersElement === null) return;
     filtersElement.scrollTop = session.restoreFilterScrollTop();
   }, [session.restoreFilterScrollTop]);
+
+  useLayoutEffect(() => {
+    const workspace = workspaceRef.current;
+    const rail = filtersRef.current;
+    if (workspace === null || rail === null || workspace.closest('[hidden]')) return;
+
+    const measure = () => {
+      if (workspace.closest('[hidden]')) return;
+      const stickyTop = Number.parseFloat(window.getComputedStyle(rail).top);
+      if (!Number.isFinite(stickyTop)) {
+        workspace.style.removeProperty('--bcsp-rail-offset');
+        return;
+      }
+      const documentTop = workspace.getBoundingClientRect().top + window.scrollY;
+      workspace.style.setProperty('--bcsp-rail-offset', `${Math.max(0, Math.ceil(documentTop - stickyTop))}px`);
+    };
+    // The shell and readiness region publish their measured sticky heights on the root,
+    // including when the readiness region mounts or disappears.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    const heading = workspace.closest('.bcsp-workspace')?.querySelector('.bcsp-workspace__heading');
+    if (heading) observer?.observe(heading);
+    const offsets = new MutationObserver(measure);
+    offsets.observe(document.documentElement, { attributeFilter: ['style'] });
+    window.addEventListener('resize', measure);
+    measure();
+    return () => {
+      observer?.disconnect();
+      offsets.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [pathname]);
 
   useLayoutEffect(() => {
     setSearchSlot(submitSlotRef.current);
@@ -761,19 +811,17 @@ function SearchWorkspaceController({
     if (pendingFocus.current === 'COURSE_TRIGGER') {
       const returnTarget = courseDetailReturnTarget.current;
       const resultButtons = [...results.querySelectorAll<HTMLElement>('.search-results__button')];
-      const matchingGroup = returnTarget === null
-        ? undefined
-        : [...results.querySelectorAll<HTMLElement>('[data-course-group]')]
-          .find((group) => group.dataset.courseGroup === returnTarget.key.courseString);
-      const restored = returnTarget?.element?.isConnected === true
-        ? returnTarget.element
-        : matchingGroup?.querySelector<HTMLElement>('.search-results__button')
-          ?? resultButtons[returnTarget?.buttonIndex ?? -1]
-          ?? null;
+      const key = returnTarget ? courseGroupIdentity(returnTarget.key) : null;
+      const original = returnTarget?.element;
+      const restored = original?.isConnected && original.dataset.courseKey === key
+        ? original : resultButtons.find((button) => button.dataset.courseKey === key);
       pendingFocus.current = null;
-      if (restored !== null) {
+      if (restored) {
         restored.focus({ preventScroll: true });
-        restored.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+        if (listScroll.current !== null) {
+          globalThis.scrollTo?.({ left: 0, top: listScroll.current, behavior: 'auto' });
+          listScroll.current = null;
+        } else restored.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
         return;
       }
     }
@@ -792,6 +840,8 @@ function SearchWorkspaceController({
     detailAbort.current?.abort();
     const abort = new AbortController();
     searchAbort.current = abort;
+    previousCourseEntry.current = null;
+    clearCourseEntry();
     pendingFocus.current = 'OUTPUT';
     setCourseDetail({ kind: 'CLOSED' });
     setQuery({ kind: 'LOADING' });
@@ -799,7 +849,15 @@ function SearchWorkspaceController({
     try {
       request = buildRequest();
       session.recordSubmission(request);
-      const response = await runtime.product.searchCourses(request, abort.signal);
+      let response = await runtime.product.searchCourses(request, abort.signal);
+      while (!abort.signal.aborted && searchAbort.current === abort && response.page.total > 0 && !response.items.length) {
+        const lastPage = Math.ceil(response.page.total / request.page.pageSize);
+        // Only retry a strictly lower valid page. The total can shrink again in flight.
+        if (lastPage < 1 || lastPage >= request.page.page) break;
+        request = { ...request, page: { ...request.page, page: lastPage } };
+        session.recordSubmission(request);
+        response = await runtime.product.searchCourses(request, abort.signal);
+      }
       if (!abort.signal.aborted && searchAbort.current === abort) {
         session.recordSuccess(request, response);
         setQuery({ kind: 'COURSES' });
@@ -821,27 +879,29 @@ function SearchWorkspaceController({
               failure: requestFailure(error),
               retry: request === null ? null : { definition, request },
             });
+    } finally {
+      if (searchAbort.current === abort) searchAbort.current = null;
     }
-  }, [runtime, session.recordSubmission, session.recordSuccess]);
+  }, [clearCourseEntry, runtime, session.recordSubmission, session.recordSuccess]);
 
   const runSearch = useCallback(async (
     page = 1,
     fromSuccessfulRequest = false,
     overrideFilters?: FilterStateV1,
   ) => {
+    if (fromSuccessfulRequest && searchAbort.current !== null) return;
     if (!searchDataReady || (!fromSuccessfulRequest && !searchAvailable)) {
       setQuery({ kind: 'NOT_READY' });
       return;
     }
     // The `filters` closure is stale right after setDraftFilters, so a
     // relaxation passes the definition it just dispatched.
-    const definition = overrideFilters ?? filters;
     const successfulRequest = session.state.lastSuccessfulRequest;
+    const definition = fromSuccessfulRequest && successfulRequest ? successfulRequest.filters.values : overrideFilters ?? filters;
     await executeSearch(() => (fromSuccessfulRequest && successfulRequest !== null
       ? {
         ...successfulRequest,
         page: { ...successfulRequest.page, page },
-        sort: { ...successfulRequest.sort },
       }
       : createCourseQueryRequestV1(definition, { page, pageSize: 25 })), definition);
   }, [
@@ -862,63 +922,110 @@ function SearchWorkspaceController({
   }, [executeSearch, searchDataReady]);
 
   /** Fetches course detail for `key`; the return target is left as it is. */
-  const loadCourseDetail = useCallback((key: CourseGroupKey) => {
+  const loadCourseDetail = useCallback((entry: NonNullable<typeof courseEntry>, restore = false) => {
+    if (!isCurrentCourse(entry)) return;
+    const key = entry.key;
     detailAbort.current?.abort();
     const abort = new AbortController();
     detailAbort.current = abort;
-    pendingFocus.current = 'OUTPUT';
+    pendingFocus.current = restore ? null : 'OUTPUT';
+    detailScroll.current = restore && entry.restoreScroll !== null
+      ? { top: entry.restoreScroll, appliedAt: null } : null;
+    const current = () => !abort.signal.aborted && detailAbort.current === abort && isCurrentCourse(entry);
     setCourseDetail({ kind: 'LOADING' });
     void runtime.product.courseDetail(
       { contractVersion: 3, key },
       abort.signal,
     ).then((response) => {
-      if (!abort.signal.aborted) setCourseDetail({ kind: 'READY', response });
+      if (current()) setCourseDetail({ kind: 'READY', response });
     }).catch((error: unknown) => {
-      if (!abort.signal.aborted) setCourseDetail({ kind: 'ERROR', failure: requestFailure(error), key });
+      if (current()) setCourseDetail({ kind: 'ERROR', failure: requestFailure(error), key });
     });
-  }, [runtime]);
+  }, [runtime, isCurrentCourse]);
+
+  useLayoutEffect(() => {
+    const position = detailScroll.current;
+    if (!position || !courseEntry || !isCurrentCourse(courseEntry)) return;
+    if (courseDetail.kind === 'LOADING') {
+      window.scrollTo?.({ behavior: 'auto', left: 0, top: position.top });
+      position.appliedAt = window.scrollY;
+    } else if (courseDetail.kind === 'READY' || courseDetail.kind === 'ERROR') {
+      // Retry a scroll clamped by the shorter loading view, unless the reader moved.
+      if (window.scrollY !== position.top && (position.appliedAt === null || window.scrollY === position.appliedAt)) {
+        window.scrollTo?.({ behavior: 'auto', left: 0, top: position.top });
+      }
+      detailScroll.current = null;
+    }
+  }, [courseDetail.kind, courseEntry, isCurrentCourse]);
 
   const openCourseDetail = useCallback((key: CourseGroupKey) => {
     const results = resultsRef.current;
     const activeElement = globalThis.document?.activeElement;
-    const resultButtons = results === null
-      ? []
-      : [...results.querySelectorAll<HTMLElement>('.search-results__button')];
     const trigger = activeElement instanceof HTMLElement && results?.contains(activeElement) === true
       ? activeElement
       : null;
     courseDetailReturnTarget.current = {
-      buttonIndex: trigger === null ? -1 : resultButtons.indexOf(trigger),
       element: trigger,
       key,
     };
-    loadCourseDetail(key);
-  }, [loadCourseDetail]);
+    openCourseEntry(key);
+  }, [openCourseEntry]);
+
+  useEffect(() => {
+    const previous = previousCourseEntry.current;
+    previousCourseEntry.current = courseEntry;
+    if (courseEntry !== null) {
+      if (courseDetailReturnTarget.current === null || courseGroupIdentity(courseDetailReturnTarget.current.key) !== courseGroupIdentity(courseEntry.key)) {
+        courseDetailReturnTarget.current = { key: courseEntry.key, element: null };
+      }
+      loadCourseDetail(courseEntry, courseEntry.restoreScroll !== null);
+    } else if (previous) {
+      detailAbort.current?.abort();
+      if (workspaceRef.current && !workspaceRef.current.closest('[hidden]')) {
+        listScroll.current = previous.listScroll;
+        pendingFocus.current = 'COURSE_TRIGGER';
+      }
+      setCourseDetail({ kind: 'CLOSED' });
+    }
+  }, [courseEntry, loadCourseDetail, pathname]);
 
   /** Back to the result list; focus returns to the control that opened the detail. */
   const closeCourseDetail = useCallback(() => {
-    pendingFocus.current = 'COURSE_TRIGGER';
-    setCourseDetail({ kind: 'CLOSED' });
-  }, []);
+    closeCourseEntry();
+  }, [closeCourseEntry]);
 
-  const loadFilterOptions = useCallback((
+  const optionTerm = appliedScope?.term;
+  // Status may announce a version before its prepared dictionaries can be served.
+  const optionTargetsKey = JSON.stringify([...(appliedScope?.campuses ?? [])].sort().map((campus) => {
+    const versions = [
+      serviceStatus?.targets.find(({ target }) => target.term === optionTerm && target.campus === campus)?.catalogContentVersion,
+      shellState.discovery.coreCodeDictionaries?.find(({ target }) => target.term === optionTerm && target.campus === campus)?.contentVersion,
+    ].filter((version): version is number => typeof version === 'number');
+    return [campus, versions.length ? Math.max(...versions) : null];
+  }));
+  const optionTargets = useMemo(() => JSON.parse(optionTargetsKey) as [string, number | null][], [optionTargetsKey]);
+  const loadFilterOptions = useCallback(async (
     field: FilterOptionsFieldV2,
     optionQuery?: string,
     signal?: AbortSignal,
   ) => {
-    if (filters.term === null || filters.campuses.length === 0) {
-      return Promise.reject(new Error('Filter options require a selected target.'));
-    }
-    const response = runtime.product.filterOptions?.({
+    if (!optionTerm || optionTargets.length === 0) throw new Error('Filter options require a selected target.');
+    const response = await runtime.product.filterOptions?.({
       contractVersion: 3,
-      term: filters.term,
-      campuses: filters.campuses,
+      term: optionTerm,
+      campuses: optionTargets.map(([campus]) => campus),
       field,
       ...(optionQuery === undefined || optionQuery.trim() === '' ? {} : { query: optionQuery }),
       ...(field === 'COURSE_NUMBER_BAND' ? {} : { limit: 50 }),
     }, signal);
-    return response ?? Promise.reject(new Error('Filter options are unavailable.'));
-  }, [filters.campuses, filters.term, runtime]);
+    if (!response) throw new Error('Filter options are unavailable.');
+    const published = response.targetVersions;
+    const current = response.field === field && published.length === optionTargets.length
+      && optionTargets.every(([campus, expected]) => published.some(({ target, contentVersion }) =>
+        target.term === optionTerm && target.campus === campus && (expected === null || contentVersion === expected)));
+    if (!current) throw new Error('Filter options do not match the selected Catalog publication.');
+    return response;
+  }, [optionTargets, optionTerm, runtime]);
 
   const applyScope = useCallback((scope: SearchScope) => {
     scopeApplyAbort.current?.abort();
@@ -1003,7 +1110,9 @@ function SearchWorkspaceController({
     });
 
   const retainedResponse = session.state.lastSuccessfulResponse;
-  const empty = retainedResponse !== null && retainedResponse.items.length === 0;
+  const draftChanged = session.state.lastSuccessfulRequest !== null
+    && !sameFilterDefinition(effectiveFilters(filters), effectiveFilters(session.state.lastSuccessfulRequest.filters.values));
+  const empty = retainedResponse !== null && retainedResponse.page.total === 0;
   // Diagnose only a genuinely empty page-1 result (page.total, not items.length:
   // an out-of-range page also has no items) while the scope is still searchable.
   const diagnosisRequest = query.kind === 'COURSES'
@@ -1024,6 +1133,7 @@ function SearchWorkspaceController({
   const failedSearch = query.kind === 'ERROR' ? query.retry : null;
   const searchFeedback = (
     <SearchState
+      scopeApplied={appliedScope !== null}
       failure={searchFailure}
       kind={query.kind}
       message={queryMessage}
@@ -1041,13 +1151,12 @@ function SearchWorkspaceController({
   if (courseDetail.kind === 'LOADING') {
     results = <SearchState kind="LOADING" />;
   } else if (courseDetail.kind === 'ERROR') {
-    const failedCourse = courseDetail.key;
     results = (
       <SearchState
         failure={courseDetail.failure}
         kind="ERROR"
         onBack={closeCourseDetail}
-        onRetry={() => loadCourseDetail(failedCourse)}
+        onRetry={() => { if (courseEntry) loadCourseDetail(courseEntry); }}
       />
     );
   } else if (courseDetail.kind === 'READY') {
@@ -1055,7 +1164,7 @@ function SearchWorkspaceController({
       <>
         <div className="bcsp-search-workspace__detail-actions">
           <ActionButton onClick={closeCourseDetail} tone="quiet">
-            <span aria-hidden="true">←</span> {i18n.t('action.back')}
+            <span aria-hidden="true">←</span> {i18n.t('search.back_to_results')}
           </ActionButton>
           <p className="bcsp-search-workspace__route-meta">{i18n.t('search.course_detail_title')}</p>
         </div>
@@ -1074,6 +1183,7 @@ function SearchWorkspaceController({
     results = (
       <>
         {retainedFeedback}
+        {draftChanged ? <ChangedFiltersNotice formId={filterFormId} changed disabled={!searchAvailable || query.kind === 'LOADING'} /> : null}
         <EmptySearchState />
         <EmptyResultDiagnosis
           disabled={query.kind !== 'COURSES'}
@@ -1088,8 +1198,18 @@ function SearchWorkspaceController({
       <>
         {retainedFeedback}
         <CourseResultsView
+          filtersChanged={draftChanged}
+          searchFormId={filterFormId}
+          searchDisabled={!searchAvailable || query.kind === 'LOADING'}
           expandedSectionDisclosures={session.state.expandedSectionDisclosures}
           onCourseDetail={openCourseDetail}
+          onEditFilters={() => {
+            const rail = filtersRef.current;
+            if (rail === null) return;
+            rail.scrollTop = 0;
+            rail.querySelector<HTMLElement>('#bcsp-search-filter-title')?.focus({ preventScroll: true });
+            rail.scrollIntoView?.({ block: 'start', behavior: 'auto' });
+          }}
           onPageChange={(page) => void runSearch(page, true)}
           onSectionDisclosureChange={session.setSectionDisclosureExpanded}
           onSectionNavigate={(key) => navigate(sectionHref(key))}
@@ -1111,6 +1231,8 @@ function SearchWorkspaceController({
     <div
       className="bcsp-search-workspace"
       data-search-mode="courses"
+      data-has-results={retainedResponse !== null || undefined}
+      ref={workspaceRef}
     >
       <SearchWorkspaceStyles />
       <section
@@ -1160,7 +1282,7 @@ function SearchWorkspaceController({
           allows an intro, it does not require one), so the rail keeps only its title.
         */}
         <header className="bcsp-search-workspace__header">
-          <h3 id="bcsp-search-filter-title">{i18n.t('search.filters_title')}</h3>
+          <h3 id="bcsp-search-filter-title" tabIndex={-1}>{i18n.t('search.filters_title')}</h3>
         </header>
         <div className="bcsp-search-workspace__scope">
           {externalScopeRejected ? (
@@ -1199,8 +1321,14 @@ function SearchWorkspaceController({
           disabled={query.kind === 'LOADING' || !searchAvailable}
           discovery={shellState.discovery}
           formId={filterFormId}
-          loadOptions={loadFilterOptions}
+          loadOptions={optionTerm && optionTargets.length ? loadFilterOptions : undefined}
+          serviceStatus={serviceStatus}
           onChange={(next) => {
+            detailAbort.current?.abort();
+            detailAbort.current = null;
+            detailScroll.current = null;
+            previousCourseEntry.current = null;
+            clearCourseEntry();
             session.setDraftFilters(next, true);
             onFiltersChange?.(next);
             setQuery({ kind: 'IDLE' });
@@ -1239,7 +1367,6 @@ function SearchWorkspaceController({
           {results}
         </div>
       </section>
-      <SearchControlMotionStyles />
     </div>
     </div>
     </>

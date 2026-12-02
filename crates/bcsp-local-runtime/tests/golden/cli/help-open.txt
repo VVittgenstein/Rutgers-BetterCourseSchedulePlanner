@@ -1,7 +1,9 @@
-RBCSP.exe open <status> [options]
+RBCSP.exe open <status|target> [options]
 
 Commands:
   open status  Report whether sections have open seats, when that was observed
                and how fresh it is.
+  open target  Read refresh, scheduler, breaker and freshness data for one
+               target.
 
 RBCSP.exe help open <command> prints the options of one command.

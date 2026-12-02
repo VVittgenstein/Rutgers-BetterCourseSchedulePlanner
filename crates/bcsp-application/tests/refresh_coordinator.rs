@@ -318,12 +318,12 @@ impl RefreshUpstream for FakeUpstreamHandle {
 }
 
 struct Fixture {
-    _directory: TempDir,
     storage: Arc<Mutex<OperationalStorage>>,
     target: TermCampusKey,
     section: SectionKey,
     open_request: OpenSectionsRequest,
     catalog_response: bcsp_application::CatalogPullResponse,
+    _directory: TempDir,
 }
 
 #[derive(Clone)]
@@ -383,12 +383,12 @@ fn fixture() -> Fixture {
         selector_confirms_target: true,
     };
     Fixture {
-        _directory: directory,
         storage,
         target,
         section,
         open_request,
         catalog_response,
+        _directory: directory,
     }
 }
 

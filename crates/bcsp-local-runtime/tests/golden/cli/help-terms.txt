@@ -1,0 +1,6 @@
+RBCSP.exe terms <pull> [options]
+
+Commands:
+  terms pull  Request course data for a manual term in the local window.
+
+RBCSP.exe help terms <command> prints the options of one command.

@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 
@@ -89,7 +89,7 @@ describe('RC3 course workspace contract', () => {
 
   it('uses a case-insensitive searchable dictionary and keyboard selection for instructors', async () => {
     const loadOptions = vi.fn(async (field: FilterOptionsFieldV2, query?: string) => ({
-      contractVersion: 2 as const,
+      contractVersion: 3 as const,
       field,
       options: field === 'INSTRUCTOR' && query?.toLocaleLowerCase() === 'smi'
         ? [{ value: 'Smith, Jane', label: 'Smith, Jane' }]
@@ -97,23 +97,30 @@ describe('RC3 course workspace contract', () => {
       targetVersions: [],
       truncated: false,
     }));
+    const submit = vi.fn();
     function Controlled() {
-      const [value, setValue] = useState({ ...createNeutralFilterState('92026'), campuses: ['NB'] });
+      const [value, setValue] = useState<ReturnType<typeof createNeutralFilterState>>({ ...createNeutralFilterState('92026'), campuses: ['NB'] });
       return <FilterPanel discovery={discovery} loadOptions={loadOptions} onChange={setValue}
-        onSubmit={vi.fn()} schema={schema} value={value} />;
+        onSubmit={submit} schema={schema} value={value} />;
     }
     render(<BcspI18nProvider initialLocale="en-US"><Controlled /></BcspI18nProvider>);
     const instructor = screen.getByRole('combobox', { name: 'Instructor' });
     fireEvent.change(instructor, { target: { value: 'SMI' } });
     await screen.findByRole('option', { name: /Smith, Jane/u });
     expect(loadOptions).toHaveBeenCalledWith('INSTRUCTOR', 'SMI', expect.any(AbortSignal));
+    const active = document.getElementById(instructor.getAttribute('aria-activedescendant')!);
+    expect(active?.getAttribute('data-active')).toBe('true');
+    expect(active?.getAttribute('aria-selected')).toBe('false');
     fireEvent.keyDown(instructor, { key: 'Enter' });
     await waitFor(() => expect(screen.getAllByText('Smith, Jane').length).toBeGreaterThan(0));
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getAllByRole('spinbutton')[0]!, { key: 'Enter' });
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it('localizes published U/G course-level values in the active interface language', async () => {
     const loadOptions = vi.fn(async (field: FilterOptionsFieldV2) => ({
-      contractVersion: 2 as const,
+      contractVersion: 3 as const,
       field,
       options: field === 'COURSE_LEVEL'
         ? [
@@ -156,4 +163,44 @@ describe('RC3 course workspace contract', () => {
     expect(isSearchDataReady(status, { term: '92026', campuses: ['NB', 'NK'] })).toBe(false);
     expect(SEARCH_WORKSPACE_CSS).toContain('clamp(26rem, 28vw, 34rem)');
   });
+});
+
+it('keeps the listbox ID through debounce, failure and retry; chooses only on a primary click', async () => {
+  const onChange = vi.fn();
+  const submit = vi.fn();
+  let reject!: (error: Error) => void;
+  const load = vi.fn(async (field: FilterOptionsFieldV2, query?: string) => {
+    if (field === 'INSTRUCTOR' && query === 'bad') await new Promise<void>((_, fail) => { reject = fail; });
+    return { contractVersion: 3 as const, field, options: [{ value: 'Smith', label: 'Smith' }], targetVersions: [], truncated: false };
+  });
+  render(<BcspI18nProvider initialLocale="en-US"><FilterPanel schema={schema} discovery={discovery}
+    value={{ ...createNeutralFilterState('92026'), campuses: ['NB'] }} loadOptions={load} onChange={onChange} onSubmit={submit} /></BcspI18nProvider>);
+  const input = screen.getByRole('combobox', { name: 'Instructor' });
+  fireEvent.focus(input); fireEvent.change(input, { target: { value: 'bad' } });
+  const list = document.getElementById(input.getAttribute('aria-controls')!)!;
+  expect(input.getAttribute('aria-expanded')).toBe('true');
+  expect(list.getAttribute('aria-busy')).toBe('true');
+  await waitFor(() => expect(reject).toBeTypeOf('function'));
+  await act(async () => reject(new Error('offline')));
+  expect(document.getElementById(input.getAttribute('aria-controls')!)).toBe(list);
+  expect(document.getElementById(input.getAttribute('aria-describedby')!)?.textContent).toBeTruthy();
+  fireEvent.change(input, { target: { value: 'sm' } });
+  const option = await screen.findByRole('option', { name: 'Smith' });
+  for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+    expect(fireEvent.keyDown(input, { key: 'Enter', ...init })).toBe(true);
+  }
+  expect(fireEvent.mouseDown(option, { button: 2 })).toBe(true);
+  fireEvent.click(option, { button: 2 });
+  expect(fireEvent.mouseDown(option, { button: 0 })).toBe(false);
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.click(option);
+  expect(onChange.mock.calls[0]?.[0].instructors).toEqual(['Smith']);
+  const index = screen.getByLabelText('Section indexes');
+  fireEvent.change(index, { target: { value: '12345' } });
+  for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+    expect(fireEvent.keyDown(index, { key: 'Enter', ...init })).toBe(true);
+  }
+  expect(onChange).toHaveBeenCalledTimes(1); expect(submit).not.toHaveBeenCalled();
+  fireEvent.keyDown(index, { key: 'Enter' });
+  expect(onChange.mock.calls[1]?.[0].sectionIndexes).toEqual(['12345']);
 });

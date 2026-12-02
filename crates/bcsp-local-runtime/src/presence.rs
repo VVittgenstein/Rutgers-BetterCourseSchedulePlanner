@@ -1,27 +1,8 @@
-//! Page presence, and the countdown that follows the last page out.
+//! Registered browser pages and watch connections determine the local process lifetime.
 //!
-//! The local build is a program the user starts by opening a page. When every
-//! page is gone there is nobody to ring, and a process that keeps polling
-//! Rutgers for a browser nobody has open is doing work for no one. So the
-//! runtime waits a minute and exits.
-//!
-//! Presence is deliberately its OWN connection, and not the watch socket. A
-//! watch socket only exists once the user has started watching something; a
-//! page that is merely browsing has none. Counting watch connections would
-//! mean a user reading a course list watched the program exit under them.
-//!
-//! It is equally deliberately not part of the desired-watch audience. Watch
-//! Disconnect is a statement about alerts; closing the last tab is a
-//! statement about the program. The two are counted separately because they
-//! answer different questions, and one of them tears down physical watches
-//! while the other does not.
-//!
-//! All of the above is the BROWSER runtime, the one the user starts with no
-//! arguments. A HEADLESS runtime is started for a client that has no page,
-//! so "the last page left" cannot be what ends it. It runs no countdown at
-//! all; it exits once nothing has used it for its idle period -- no page, no
-//! watch connection and no API request, all three at once, where a request
-//! still being answered counts until it is answered.
+//! A browser instance starts its 60-second countdown once a page has registered and
+//! both counts reach zero. Either kind of connection cancels the countdown. A
+//! headless instance uses its configured idle period and also tracks API requests.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -306,6 +287,7 @@ struct Registry {
     /// open its console with an alarming line about pages that never existed,
     /// and would race the browser it just asked the operating system to open.
     ever_counted_a_page: bool,
+    watch_leases: usize,
     generation: u64,
     /// The whole second the countdown last reported, so the console shows a
     /// countdown rather than a four-times-a-second stutter.
@@ -351,6 +333,24 @@ pub struct LocalPresenceRoute {
     console: Option<std::sync::Arc<crate::LocalConsole>>,
     /// Present on a headless runtime, where it replaces the countdown.
     idle: Option<IdleExitRule>,
+    shutdown_requested: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub(crate) struct WatchPresenceLease(Arc<LocalPresenceRoute>);
+
+impl Drop for WatchPresenceLease {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let exit = {
+            let mut registry = self.0.lock();
+            registry.watch_leases -= 1;
+            registry.mark_occupied(now);
+            self.0.reconcile(&mut registry, now)
+        };
+        if exit {
+            (self.0.request_exit)();
+        }
+    }
 }
 
 impl LocalPresenceRoute {
@@ -361,6 +361,7 @@ impl LocalPresenceRoute {
                 tabs: HashMap::new(),
                 phase: LocalPresencePhase::Running,
                 ever_counted_a_page: false,
+                watch_leases: 0,
                 generation: 0,
                 announced_second: None,
                 sealed: false,
@@ -372,7 +373,30 @@ impl LocalPresenceRoute {
             request_exit: Box::new(request_exit),
             console: None,
             idle: None,
+            shutdown_requested: Box::new(|| false),
         }
+    }
+
+    pub(crate) fn with_shutdown_check(
+        mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.shutdown_requested = Box::new(check);
+        self
+    }
+
+    pub(crate) fn try_enter_watch_connection(self: &Arc<Self>) -> Option<WatchPresenceLease> {
+        let mut registry = self.lock();
+        if registry.sealed
+            || registry.phase == LocalPresencePhase::Exiting
+            || (self.shutdown_requested)()
+        {
+            return None;
+        }
+        registry.watch_leases += 1;
+        registry.mark_occupied(Instant::now());
+        self.reconcile(&mut registry, Instant::now());
+        Some(WatchPresenceLease(self.clone()))
     }
 
     /// Makes this the presence route of a headless runtime.
@@ -458,6 +482,7 @@ impl LocalPresenceRoute {
             due_at: if registry.sealed
                 || registry.phase == LocalPresencePhase::Exiting
                 || state.pages > 0
+                || registry.watch_leases > 0
                 || watch_connections > 0
             {
                 None
@@ -515,10 +540,11 @@ impl LocalPresenceRoute {
             return false;
         }
         let pages = registry.pages();
+        let occupied = pages > 0 || registry.watch_leases > 0;
         match registry.phase {
             LocalPresencePhase::Exiting => false,
             LocalPresencePhase::Running => {
-                if pages > 0 {
+                if occupied {
                     return false;
                 }
                 if !registry.ever_counted_a_page {
@@ -542,15 +568,17 @@ impl LocalPresenceRoute {
                 false
             }
             LocalPresencePhase::CountingDown { generation, due_at } => {
-                if pages > 0 {
+                if occupied {
                     // A page came back. The countdown that was running is
                     // invalidated by the generation bump, so an expiry
                     // already on its way cannot apply.
                     registry.generation += 1;
                     registry.announced_second = None;
                     registry.phase = LocalPresencePhase::Running;
-                    tracing::info!(pages, "a page returned; the exit countdown is cancelled");
-                    self.report(&crate::LocalConsoleEvent::ExitCancelled { pages });
+                    if pages > 0 {
+                        tracing::info!(pages, "a page returned; the exit countdown is cancelled");
+                        self.report(&crate::LocalConsoleEvent::ExitCancelled { pages });
+                    }
                     return false;
                 }
                 if now < due_at {
@@ -773,7 +801,7 @@ impl LocalPresenceRoute {
             let mut registry = self.lock();
             if registry.sealed || registry.phase == LocalPresencePhase::Exiting {
                 false
-            } else if registry.pages() > 0 || watch_connections > 0 {
+            } else if registry.pages() > 0 || registry.watch_leases > 0 || watch_connections > 0 {
                 registry.mark_occupied(now);
                 false
             } else {
@@ -917,6 +945,46 @@ mod tests {
             ))
             .expect("hello frame"),
         );
+    }
+
+    #[test]
+    fn expiry_and_watch_admission_have_one_linearization_point() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..24 {
+            let route = Arc::new(LocalPresenceRoute::new(|| {}));
+            let now = Instant::now();
+            {
+                let mut state = route.lock();
+                state.ever_counted_a_page = true;
+                state.phase = LocalPresencePhase::CountingDown {
+                    generation: state.generation,
+                    due_at: now,
+                };
+            }
+            let gate = Arc::new(Barrier::new(2));
+            let peer = route.clone();
+            let start = gate.clone();
+            let attach = std::thread::spawn(move || {
+                start.wait();
+                peer.try_enter_watch_connection()
+            });
+            gate.wait();
+            route.after_change(now);
+            let lease = attach.join().unwrap();
+            assert_eq!(
+                route.state().phase,
+                if lease.is_some() {
+                    LocalPresencePhase::Running
+                } else {
+                    LocalPresencePhase::Exiting
+                }
+            );
+            if lease.is_none() {
+                assert!(route.try_enter_watch_connection().is_none());
+            }
+        }
+        let route = Arc::new(LocalPresenceRoute::new(|| {}).with_shutdown_check(|| true));
+        assert!(route.try_enter_watch_connection().is_none());
     }
 
     #[test]

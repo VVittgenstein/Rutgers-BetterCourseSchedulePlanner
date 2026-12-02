@@ -1,0 +1,15 @@
+RBCSP.exe watch <list|add|remove|wait|events|ack|dismiss|resume|reset-audible> [options]
+
+Commands:
+  watch list           List desired watches and their current physical state.
+  watch add            Save a watch policy for one or more sections.
+  watch remove         Remove desired watches using their current revisions.
+  watch wait           Wait for fresh evidence that any requested section is
+                       open.
+  watch events         Stream watch events until the deadline.
+  watch ack            Acknowledge a continuous episode or all active episodes.
+  watch dismiss        Dismiss a specific alert.
+  watch resume         Resume a timed-out continuous episode.
+  watch reset-audible  Reset the audible count of an active watch.
+
+RBCSP.exe help watch <command> prints the options of one command.

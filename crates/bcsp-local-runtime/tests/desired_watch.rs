@@ -132,14 +132,25 @@ impl WatchAdmissionSource for Admission {
     }
 }
 
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
+struct WatchDirectory(std::path::PathBuf);
+impl Drop for WatchDirectory {
+    fn drop(&mut self) {
+        cleanup::remove_directory(&self.0);
+    }
+}
+
 struct Fixture {
-    _directory: TempDir,
     path: std::path::PathBuf,
     admission: Admission,
     watch: Arc<SharedWatchSocket>,
     faults: Arc<OwnerFaults>,
     coordinator: Arc<DesiredWatchCoordinator>,
     route: LocalWatchRoute,
+    // Fields drop in declaration order. Close every SQLite handle first.
+    _directory: WatchDirectory,
 }
 
 impl Fixture {
@@ -175,7 +186,7 @@ impl Fixture {
         );
         let route = LocalWatchRoute::new(watch.clone(), coordinator.clone());
         Self {
-            _directory: directory,
+            _directory: WatchDirectory(directory.keep()),
             path,
             admission,
             watch,

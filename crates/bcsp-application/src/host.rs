@@ -206,6 +206,16 @@ pub trait RouteExtension: Send + Sync + 'static {
 pub trait WebSocketExtension: Send + Sync + 'static {
     fn connect(&self, connection_id: TraceId, outbound: OutboundSender) -> bool;
 
+    /// Offered subprotocols are available before the extension activates an audience.
+    fn connect_with_protocols(
+        &self,
+        connection_id: TraceId,
+        outbound: OutboundSender,
+        _offered: &str,
+    ) -> bool {
+        self.connect(connection_id, outbound)
+    }
+
     fn transport_activity(&self, _connection_id: TraceId) {}
 
     fn receive_text(&self, connection_id: TraceId, message: &str);
@@ -316,6 +326,8 @@ impl LoopbackServer {
         &self.nonce
     }
 
+    /// The browser entry URL contains only the loopback origin and root path.
+    /// The session nonce is held in memory and supplied through local bootstrap.
     pub fn browser_url(&self) -> String {
         format!("{}/", self.origin)
     }
@@ -557,8 +569,10 @@ async fn handle_watch_socket(
     };
     let mut source = SystemTraceIdSource;
     let connection_id = source.next_trace_id();
-    shared_websocket_upgrade(upgrade, SHARED_WATCH_SUBPROTOCOL)
-        .on_upgrade(move |socket| serve_websocket(socket, extension, connection_id))
+    let offered = header_text(request.headers(), SEC_WEBSOCKET_PROTOCOL).unwrap_or_default();
+    shared_websocket_upgrade(upgrade, SHARED_WATCH_SUBPROTOCOL).on_upgrade(move |socket| {
+        serve_websocket_with_protocols(socket, extension, connection_id, offered)
+    })
 }
 
 async fn handle_secondary_socket(
@@ -600,15 +614,25 @@ pub fn shared_websocket_upgrade(
 /// Target hosts own their Origin and session admission policy, then hand the
 /// admitted socket to this one shared transport implementation.
 pub async fn serve_websocket(
-    mut socket: WebSocket,
+    socket: WebSocket,
     extension: Arc<dyn WebSocketExtension>,
     connection_id: TraceId,
 ) {
+    serve_websocket_with_protocols(socket, extension, connection_id, String::new()).await;
+}
+
+async fn serve_websocket_with_protocols(
+    mut socket: WebSocket,
+    extension: Arc<dyn WebSocketExtension>,
+    connection_id: TraceId,
+    offered: String,
+) {
     let (outbound, mut outbound_messages) = OutboundSender::unbounded_pair();
     let connect_extension = Arc::clone(&extension);
-    let connected =
-        tokio::task::spawn_blocking(move || connect_extension.connect(connection_id, outbound))
-            .await;
+    let connected = tokio::task::spawn_blocking(move || {
+        connect_extension.connect_with_protocols(connection_id, outbound, &offered)
+    })
+    .await;
     if !matches!(connected, Ok(true)) {
         return;
     }

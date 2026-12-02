@@ -1,0 +1,103 @@
+RBCSP.exe terms pull <TERM> [options]
+
+Request course data for a manual term in the local window.
+
+Arguments:
+  TERM  The term: a term ID such as 92026, current or next as the instance's
+        term window names them, or a season and year such as fall-2026. The
+        instance prepares the course data of the current and the next term by
+        itself; another term of its window can be requested with RBCSP.exe
+        terms pull <TERM> (TERM_NOT_PULLED until then).
+
+Global options:
+  --view summary|full       summary keeps the fields a caller needs, every
+                            open-status time included; full prints the
+                            instance's data unchanged. One of summary, full.
+                            Default summary.
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --no-start                Fail with INSTANCE_NOT_RUNNING instead of starting
+                            an instance when none is running.
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --wait-ready DURATION     How long to keep asking, every 2 seconds, while the
+                            instance is still listing the terms and campuses
+                            Rutgers offers or preparing the course data a
+                            command needs. A term the instance prepares only
+                            once it is pulled in the page is not waited for.
+                            --timeout still bounds the whole command. Default
+                            30s. From 0s to 24h.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  Term, disposition and targetCount. Full includes the response contract
+  version.
+
+Maps to:
+  - POST /api/v1/local/terms/pull
+
+Examples:
+  RBCSP.exe terms pull summer-2026
+
+Error codes:
+  INSTANCE_PACKAGE_UNVERIFIED  Exit 3. Close the older instance from its own
+                               console and start the executable in this
+                               package.
+  INTERNAL_ERROR (local)       Exit 1. The instance failed while answering;
+                               repeat the command once, and report the traceId
+                               if it fails again.
+  USAGE_ERROR                  Exit 2. Correct the argument named in details
+                               and repeat the command; RBCSP.exe help <command>
+                               lists every option.
+  INSTANCE_NOT_RUNNING         Exit 3. No instance is running and --no-start
+                               was given; run RBCSP.exe instance start, or
+                               repeat the command without --no-start.
+  INSTANCE_START_FAILED        Exit 3. The headless instance could not be
+                               launched through powershell.exe; start RBCSP.exe
+                               yourself, or run RBCSP.exe serve --headless as a
+                               background job, then repeat the command.
+  INSTANCE_START_TIMEOUT       Exit 3. The instance did not answer before the
+                               start timeout and may still be starting; run
+                               RBCSP.exe instance status after
+                               retryAfterSeconds, or repeat the command with a
+                               longer --start-timeout.
+  INSTANCE_UNREACHABLE         Exit 3. The instance stopped answering; run
+                               RBCSP.exe instance status, then repeat the
+                               command.
+  INSTANCE_EXITED              Exit 3. The instance exited while the command
+                               ran; repeat the command, which starts a new
+                               instance unless --no-start is given.
+  RESPONSE_MALFORMED           Exit 1. The instance answered in a form this
+                               RBCSP.exe cannot decode, which happens when
+                               RBCSP.exe was replaced while an older instance
+                               kept running; run RBCSP.exe instance stop, or
+                               end the RBCSP process if that fails too, then
+                               repeat the command.
+  INTERNAL                     Exit 1. The command line failed unexpectedly;
+                               report message together with the output of
+                               RBCSP.exe version.
+  OUTPUT_TOO_LARGE             Exit 4. The result is larger than --max-bytes;
+                               repeat the command with a larger --max-bytes, or
+                               ask for less: a smaller --page-size or --limit,
+                               or the summary view.
+  TERM_OUT_OF_RANGE (local)    Exit 4. Choose a manual term in the local
+                               window. The current and next terms are managed
+                               automatically and require no manual pull.
+  TERM_NOT_PUBLISHED (local)   Exit 4. Rutgers may not have published the term,
+                               or the saved discovery list may be stale. Check
+                               service status and refresh discovery.
+  STORAGE_BUSY (local)         Exit 6. The data folder is busy with another
+                               write; wait retryAfterSeconds and repeat the
+                               command.

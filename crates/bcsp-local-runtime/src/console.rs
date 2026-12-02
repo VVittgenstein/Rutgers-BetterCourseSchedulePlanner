@@ -9,7 +9,7 @@
 //! Two things it deliberately is not. It is not a log of everything: nothing
 //! on a polling or per-tick path may write here, or the one line that matters
 //! scrolls away between two ticks of a four-times-a-second timer. And it never
-//! prints a session nonce, a browser URL carrying one, a header, or a request
+//! prints a session nonce, a header, or a request
 //! body -- a console is a place people paste screenshots from.
 
 use std::sync::Arc;
@@ -103,8 +103,7 @@ impl LocalConsoleSink for StdoutSink {
 /// place, and so adding a line means deciding what it says in both languages.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LocalConsoleEvent {
-    /// The runtime is up and serving on `origin` (never the browser URL: that
-    /// one carries the session nonce).
+    /// The runtime is serving at the loopback origin. The session nonce stays in memory.
     Started {
         origin: String,
     },
@@ -150,8 +149,7 @@ pub enum LocalConsoleEvent {
         target: String,
     },
     /// `RBCSP_SKIP_BROWSER_LAUNCH=1` asked the runtime not to open a browser.
-    /// This is the one line that carries the session URL, because the person
-    /// who set that variable has to open the page themselves.
+    /// The console prints the loopback entry URL so the user can open it manually.
     BrowserLaunchSkipped {
         url: String,
     },
@@ -266,16 +264,16 @@ impl LocalConsole {
                 "RBCSP 已停止。已保存的监控意图会保留到下次启动。".to_owned()
             }
             (LocalConsoleLocale::EnUs, LocalConsoleEvent::AlertsAttached) => {
-                "A page is listening for alerts".to_owned()
+                "A watch connection opened".to_owned()
             }
             (LocalConsoleLocale::ZhCn, LocalConsoleEvent::AlertsAttached) => {
-                "有页面正在接收提醒".to_owned()
+                "监看连接已建立".to_owned()
             }
             (LocalConsoleLocale::EnUs, LocalConsoleEvent::AlertsDetached) => {
-                "No page is listening for alerts".to_owned()
+                "The last watch connection closed".to_owned()
             }
             (LocalConsoleLocale::ZhCn, LocalConsoleEvent::AlertsDetached) => {
-                "没有页面在接收提醒".to_owned()
+                "最后一个监看连接已关闭".to_owned()
             }
             (LocalConsoleLocale::EnUs, LocalConsoleEvent::WatchArmed { section }) => {
                 format!("Watching {section}")
@@ -533,7 +531,7 @@ mod tests {
                 target: "92026 NB".to_owned(),
             },
             LocalConsoleEvent::BrowserLaunchSkipped {
-                url: "http://127.0.0.1:1234/?session=abc".to_owned(),
+                url: "http://127.0.0.1:1234/".to_owned(),
             },
         ];
         let (english, english_lines) = console(LocalConsoleLocale::EnUs);
@@ -661,8 +659,7 @@ mod tests {
 
     #[test]
     fn nothing_the_console_prints_carries_a_session() {
-        // The browser URL carries the session nonce, so the console is given
-        // the ORIGIN. This pins the distinction rather than trusting it.
+        // The browser entry URL contains only the loopback address and port.
         let (console, recorder) = console(LocalConsoleLocale::EnUs);
         console.report(&LocalConsoleEvent::Started {
             origin: "http://127.0.0.1:1234".to_owned(),

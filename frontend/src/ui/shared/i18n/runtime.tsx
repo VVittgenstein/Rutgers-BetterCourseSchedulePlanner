@@ -30,7 +30,7 @@ export interface BcspI18nRuntime {
   readonly locale: SupportedLocale;
   readonly changeLocale: (locale: SupportedLocale) => Promise<void>;
   readonly t: (
-    key: MessageKey,
+    key: MessageKey | 'result.credits_value' | 'result.sections_expand' | 'result.sections_collapse' | 'result.page_summary' | 'search.diagnosis.count_unit',
     values?: Readonly<Record<string, string | number>>,
   ) => string;
   readonly formatNumber: (

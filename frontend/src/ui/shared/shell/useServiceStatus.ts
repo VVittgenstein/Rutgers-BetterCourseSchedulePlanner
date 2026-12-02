@@ -46,25 +46,16 @@ function pageIsHidden(): boolean {
 
 function discoveryRevision(snapshot: ServiceStatus | null): string {
   if (snapshot === null) return 'unobserved';
-  if (isServiceStatusV2(snapshot)) {
-    return JSON.stringify({
-      availability: snapshot.discovery.availability,
-      contentVersion: snapshot.discovery.lastSuccess?.contentVersion ?? null,
-      targets: snapshot.targets.map(({ target, catalogContentVersion, usable }) => ({
-        target,
-        catalogContentVersion,
-        usable,
-      })),
-    });
-  }
+  const targets = snapshot.targets.map((target) => ({
+    term: target.target.term,
+    campus: target.target.campus,
+    catalogContentVersion: target.catalogContentVersion,
+    usable: 'usable' in target ? target.usable : target.searchAvailable,
+  })).sort((left, right) => left.term.localeCompare(right.term) || left.campus.localeCompare(right.campus));
   return JSON.stringify({
     availability: snapshot.discovery.availability,
     contentVersion: snapshot.discovery.lastSuccess?.contentVersion ?? null,
-    targets: snapshot.targets.map(({ target, catalogContentVersion, searchAvailable }) => ({
-      target,
-      catalogContentVersion,
-      searchAvailable,
-    })),
+    targets,
   });
 }
 

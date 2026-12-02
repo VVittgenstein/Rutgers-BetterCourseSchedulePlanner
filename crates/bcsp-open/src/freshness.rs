@@ -221,4 +221,64 @@ mod tests {
             );
         }
     }
+    proptest::proptest! {
+        #[test]
+        fn only_a_valid_publication_renews_freshness_after_error_or_expiry(
+            start in -2_000_000_000i64..2_000_000_000,
+            events in proptest::collection::vec((
+                proptest::sample::select(vec![
+                    OpenRefreshClassification::Failed, OpenRefreshClassification::UnsafeEmpty,
+                    OpenRefreshClassification::SuspectPartialSnapshot, OpenRefreshClassification::ValidEmptyNoRows,
+                    OpenRefreshClassification::ValidApplied,
+                ]),
+                0..500i64, 1..3600u32, 0..90i64,
+            ), 1..65),
+        ) {
+            let mut completed = at(start);
+            let mut published: Option<LastValidOpenPoint> = None;
+            for (step, (classification, lag, interval, latency)) in events.into_iter().enumerate() {
+                completed += Duration::seconds(lag);
+                let seq = OpenSequence::try_from(step as u64 + 1).unwrap();
+                let valid = matches!(
+                    classification,
+                    OpenRefreshClassification::ValidEmptyNoRows | OpenRefreshClassification::ValidApplied
+                );
+                if valid {
+                    published = Some(LastValidOpenPoint {
+                        attempt_sequence: seq,
+                        completed_at: completed,
+                        observed_at: completed - Duration::seconds(latency),
+                        requested_effective_interval_seconds: interval,
+                    });
+                }
+                let latest = Some(LatestOpenAttemptPoint {
+                    attempt_sequence: seq,
+                    completed_at: completed,
+                    classification,
+                });
+                let current = project_open_freshness(completed, published, latest, None).unwrap();
+                let Some(last) = published else {
+                    proptest::prop_assert_eq!(current.state, OpenFreshnessState::Unknown);
+                    proptest::prop_assert!(current.fresh_until.is_none());
+                    continue;
+                };
+                let deadline = last.completed_at
+                    + Duration::seconds(2 * i64::from(last.requested_effective_interval_seconds) + 15);
+                proptest::prop_assert_eq!(current.observed_at, Some(last.observed_at));
+                proptest::prop_assert_eq!(current.fresh_until, Some(deadline));
+                proptest::prop_assert_eq!(current.state == OpenFreshnessState::Fresh, valid);
+                let later = project_open_freshness(
+                    deadline.max(completed) + Duration::seconds(1),
+                    published,
+                    latest,
+                    None,
+                )
+                .unwrap();
+                proptest::prop_assert_eq!(later.state, OpenFreshnessState::Stale);
+                proptest::prop_assert!(
+                    later.last_known_good_age_seconds >= current.last_known_good_age_seconds
+                );
+            }
+        }
+    }
 }

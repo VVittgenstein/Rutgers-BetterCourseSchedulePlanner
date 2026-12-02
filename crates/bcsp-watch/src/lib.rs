@@ -7,7 +7,6 @@ mod clock;
 mod effect;
 mod facade;
 mod manager;
-mod selection;
 mod state;
 
 pub use clock::{WatchClock, WatchInstant};
@@ -16,4 +15,3 @@ pub use facade::{
     WatchManager, WatchManagerError, WatchPublishOutcome, WatchStartAdmission, WatchStartOutcome,
     WatchTickOutcome,
 };
-pub use selection::{MAX_SELECTED_SECTIONS, SectionSelection, SelectionChange, SelectionError};

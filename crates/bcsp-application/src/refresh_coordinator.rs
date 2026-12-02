@@ -1309,6 +1309,7 @@ where
                 EmptySnapshotDecision::RetainLastKnownGood
             };
             let observation_id = command.observation_id;
+            let target = command.target.clone();
             storage.stage_catalog_refresh(command)?;
             match storage.candidate_open_catalog_snapshot(&observation_id, empty_decision)? {
                 Some(candidate) => Ok(PreparedCompleteSnapshot::Candidate {
@@ -1318,7 +1319,7 @@ where
                 None => {
                     let barrier = prepared_rebuild
                         .as_ref()
-                        .map(PreparedServingRebuildDemand::begin_publication)
+                        .map(|demand| demand.begin_target_publication(target))
                         .transpose()?;
                     let outcome = storage.publish_staged_refresh(
                         &observation_id,
@@ -1858,10 +1859,12 @@ where
             error_code: "COMPLETE_SNAPSHOT_COMMIT_FAILED".to_owned(),
             diagnostic_token: None,
         });
-        let publication_barrier = if candidate.is_some() {
+        let publication_barrier = if let Some(context) = &candidate {
             self.prepared_rebuild
                 .as_ref()
-                .map(PreparedServingRebuildDemand::begin_publication)
+                .map(|demand| {
+                    demand.begin_target_publication(context.candidate.catalog.target.clone())
+                })
                 .transpose()
                 .map_err(|_| StorageError::InvalidCommand {
                     field: "prepared_serving_publication_barrier",
@@ -1936,7 +1939,11 @@ where
         if candidate.is_none()
             && let Some(barrier) = self.open_publication_barrier.take()
         {
-            barrier.commit();
+            if result.open.observation_commit.is_some() {
+                barrier.commit();
+            } else {
+                barrier.commit_without_readiness_change();
+            }
         }
         self.open_attempt_target = None;
         // Maintenance is only SIGNALLED here. This runs synchronously inside
@@ -1999,12 +2006,12 @@ where
             && candidate.is_none()
             && let Some(barrier) = self.open_publication_barrier.take()
         {
-            barrier.commit();
+            barrier.commit_without_readiness_change();
         }
         if result.is_ok()
             && let Some(barrier) = candidate_open_barrier
         {
-            barrier.commit();
+            barrier.commit_without_readiness_change();
         }
         if result.is_ok() {
             self.open_attempt_target = None;

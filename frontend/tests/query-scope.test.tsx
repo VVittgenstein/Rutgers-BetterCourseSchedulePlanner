@@ -136,7 +136,7 @@ function status(
     automaticTermSummaries: [currentTerm, nextTerm].map((term) => ({
       term,
       readyTargetCount: targets.filter((entry) => entry.target.term === term && entry.usable).length,
-      totalTargetCount: targets.filter((entry) => entry.target.term === term).length,
+      totalTargetCount: targets.filter((entry) => entry.target.term === term).length || 3,
     })),
     operations: [],
     targets,
@@ -281,6 +281,7 @@ const staleRequest: CourseQueryRequestV1 = {
     contractVersion: 3,
     values: {
       ...createNeutralFilterState('12026'),
+      term: '12026',
       campuses: ['NB'],
     },
   },
@@ -350,10 +351,10 @@ describe('RC3 query scope contract', () => {
       enabled: false, kind: 'PULL', reason: 'PULL_ACTIVE',
     });
     expect(resolveQueryScopeAction({
-      ...baseInput, term: { ...past, publication: 'UNPUBLISHED' },
+      ...baseInput, term: { ...past, publication: 'UNPUBLISHED' as const },
     })).toMatchObject({ enabled: false, kind: 'PULL', reason: 'PULL_UNPUBLISHED' });
     expect(resolveQueryScopeAction({
-      ...baseInput, term: { ...past, publication: 'UNKNOWN' },
+      ...baseInput, term: { ...past, publication: 'UNKNOWN' as const },
     })).toMatchObject({ enabled: false, kind: 'PULL', reason: 'PULL_PUBLICATION_UNKNOWN' });
 
     const activeTargets = ['NB', 'NK', 'CM'].map((campus) => target(past.term, campus, {
@@ -546,7 +547,7 @@ describe('RC3 query scope contract', () => {
   it('uses a localized term label when an unpublished visible term has no Discovery target', () => {
     const terms = [
       visible('72026', 0),
-      { ...visible('92026', 1), publication: 'UNPUBLISHED' },
+      { ...visible('92026', 1), publication: 'UNPUBLISHED' as const },
     ];
     render(
       <ScopeHarness
@@ -969,7 +970,7 @@ describe('RC3 query scope contract', () => {
   it('keeps unpublished and unknown Local Pull visible and disabled without a nearby reason', () => {
     const terms = [
       visible('02026', -2, true), visible('12026', -1, true), visible('72026', 0),
-      visible('92026', 1), { ...visible('02027', 2, true), publication: 'UNPUBLISHED' },
+      visible('92026', 1), { ...visible('02027', 2, true), publication: 'UNPUBLISHED' as const },
     ];
     const view = render(
       <ScopeHarness

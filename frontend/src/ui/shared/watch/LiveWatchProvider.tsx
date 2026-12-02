@@ -1,3 +1,4 @@
+import type { IntentText } from './intentLabels';
 import {
   createContext,
   useCallback,
@@ -51,6 +52,7 @@ import {
 } from './readiness';
 
 import {
+  canStartIntent,
   findIntentEntry,
   samePolicy,
   watchIntentState,
@@ -143,6 +145,8 @@ export type WatchNoticeCode =
   | 'SELECTION_BLOCKED';
 
 export interface WatchNotice {
+  readonly maximum?: number | undefined;
+  readonly audible?: { readonly count: number; readonly limit: number } | undefined;
   readonly id: number;
   readonly code: WatchNoticeCode;
   readonly tone: 'STATUS' | 'ALERT';
@@ -151,6 +155,7 @@ export interface WatchNotice {
 }
 
 export interface LiveWatchValue {
+  readonly intentText?: IntentText | undefined;
   readonly selected: readonly SectionKey[];
   readonly maximumSelectedSections: number;
   readonly pending: readonly SectionKey[];
@@ -581,6 +586,7 @@ function cueSubject(cue: WatchAudioCueV1, episodeByWatch: ReadonlyMap<string, st
 }
 
 export interface LiveWatchProviderProps {
+  readonly intentText?: IntentText | undefined;
   readonly children: ReactNode;
   readonly runtime: ProductRuntimePort;
   readonly audio?: WatchAudioController | undefined;
@@ -623,6 +629,7 @@ export function LiveWatchProvider({
   children,
   clock,
   intent,
+  intentText,
   initialSelected = [],
   initialWatchableTerms,
   initialVolume = 70,
@@ -981,15 +988,15 @@ export function LiveWatchProvider({
     code: WatchNoticeCode,
     tone: WatchNotice['tone'],
     sectionKey?: SectionKey,
-    detail?: string,
+    info?: string | Pick<WatchNotice, 'audible' | 'maximum'>,
   ) => {
     noticeId.current += 1;
     const notice: WatchNotice = {
       id: noticeId.current,
+      ...(typeof info === 'string' ? { detail: info } : info),
       code,
       tone,
       ...(sectionKey === undefined ? {} : { sectionKey }),
-      ...(detail === undefined ? {} : { detail }),
     };
     setNotices((current) => [...current.slice(-5), notice]);
   }, []);
@@ -1305,6 +1312,7 @@ export function LiveWatchProvider({
               : 'COMMAND_FAILED',
           'ALERT',
           section,
+          result.maximum === null ? undefined : { maximum: result.maximum },
         );
         return result.snapshot === null ? 'REREAD' as const : 'REFUSED' as const;
       } catch {
@@ -1387,7 +1395,7 @@ export function LiveWatchProvider({
                 : 'COMMAND_FAILED',
             'ALERT',
             undefined,
-            result.maximum === null ? undefined : String(result.maximum),
+            result.maximum === null ? undefined : { maximum: result.maximum },
           );
           return result.snapshot === null ? 'REREAD' as const : 'REFUSED' as const;
         } catch {
@@ -1839,7 +1847,9 @@ export function LiveWatchProvider({
       } else if (disposition.disposition === 'SILENT_MAX_AUDIBLE') {
         if (!announcedAudioCaps.current.has(disposition.activeWatchId)) {
           announcedAudioCaps.current.add(disposition.activeWatchId);
-          addNotice('AUDIO_CAP_REACHED', 'ALERT', disposition.sectionKey, `${disposition.audibleCount}/${disposition.maxAudible}`);
+          addNotice('AUDIO_CAP_REACHED', 'ALERT', disposition.sectionKey, {
+            audible: { count: disposition.audibleCount, limit: disposition.maxAudible },
+          });
         }
       } else if (disposition.disposition === 'CONTINUOUS_MIXER_ACTIVE') {
         continuousEpisodeIdsRef.current = disposition.episodeIds;
@@ -2167,10 +2177,7 @@ export function LiveWatchProvider({
       return;
     }
     if (selectedRef.current.some((value) => sameSection(value, sectionKey))) return;
-    if (selectedRef.current.length >= selectionLimit) {
-      addNotice('SELECTION_LIMIT', 'ALERT', sectionKey, String(selectionLimit));
-      return;
-    }
+    if (selectedRef.current.length >= selectionLimit) return;
     const next = [...selectedRef.current, sectionKey];
     selectedRef.current = next;
     setSelected(next);
@@ -2276,7 +2283,7 @@ export function LiveWatchProvider({
       }
       const wanted = selectedRef.current.filter((sectionKey) => {
         const entry = findIntentEntry(basis, sectionKey);
-        return entry === null || entry.policy === null;
+        return canStartIntent(entry);
       });
       if (wanted.length === 0) return;
       startingRef.current = true;
@@ -2780,7 +2787,8 @@ export function LiveWatchProvider({
   // a memo keyed on the last event would answer with the clock as it was when
   // that event happened, which in a throttled tab can be minutes ago.
   // `contactEvaluatedAt` is only what guarantees a render eventually happens.
-  const contactFresh = isWatchContactFresh(lastContactAt, Math.max(now(), contactEvaluatedAt));
+  const hasContact = watchCoverage.wanted > 0 && lastContactAt !== null;
+  const contactFresh = hasContact && isWatchContactFresh(lastContactAt, Math.max(now(), contactEvaluatedAt));
   const readiness = useMemo<WatchReadinessState>(() => evaluateWatchReadiness({
     wanted: watchCoverage.wanted,
     armed: watchCoverage.armed,
@@ -2793,7 +2801,7 @@ export function LiveWatchProvider({
     // there would latch the page yellow for good: nothing on that target ever
     // lifts it.
     connectionCutoff: intent !== undefined && socketCutoff,
-    hasContact: lastContactAt !== null,
+    hasContact,
     contactFresh,
     intentUnreadable: intent !== undefined && intentStatus !== 'READY' && intentStatus !== 'DISABLED',
     audio: audioState === 'MUTED' ? null : audioState,
@@ -2808,7 +2816,7 @@ export function LiveWatchProvider({
     contactFresh,
     intent,
     intentStatus,
-    lastContactAt,
+    hasContact,
     muted,
     notificationPermission,
     notificationsEnabled,
@@ -2947,6 +2955,7 @@ export function LiveWatchProvider({
   }, [connection, refreshTelemetryWith]);
 
   const value = useMemo<LiveWatchValue>(() => ({
+    intentText,
     selected,
     maximumSelectedSections: selectionLimit,
     pending,
@@ -3017,6 +3026,7 @@ export function LiveWatchProvider({
     acknowledgeAll,
     effectiveActive,
     isRemovable,
+    intentText,
     alerts,
     audioState,
     batchStatuses,

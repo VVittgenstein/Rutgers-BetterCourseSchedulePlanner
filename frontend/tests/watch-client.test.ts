@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { WsServerEnvelope } from '../src/ui/shared/product/contracts/common';
+import type { WsClientEnvelope, WsServerEnvelope } from '../src/ui/shared/product/contracts/common';
 import type { WatchClientCommandV1, WatchServerEventV1 } from '../src/ui/shared/product/contracts/watch';
 import {
   WATCH_SUBPROTOCOL,
@@ -54,6 +54,8 @@ class FakeSocket implements WatchSocket {
 
 describe('WatchClient', () => {
   it('uses the session query, accepts same-message sibling events, and rejects exact replays', () => {
+    const outgoing = readGolden<WsClientEnvelope<unknown>>('ws-client-envelope-v1.json');
+    const incoming = readGolden<WsServerEnvelope<unknown>>('ws-server-envelope-v1.json');
     const command = readGolden<WatchClientCommandV1>('watch-client-start-v1.json');
     const event = readGolden<WatchServerEventV1>('watch-server-start-result-v1.json');
     const episode = readGolden<WatchServerEventV1>('watch-server-episode-v1.json');
@@ -98,14 +100,12 @@ describe('WatchClient', () => {
     expect(client.state).toBe('OPEN');
     expect(client.send(command)).toBe('00000000-0000-4000-8000-000000000001');
     expect(JSON.parse(socket.sent[0] ?? '')).toEqual({
-      protocolVersion: 1,
-      messageId: '00000000-0000-4000-8000-000000000001',
+      ...outgoing,
       payload: command,
     });
 
     const envelope: WsServerEnvelope<WatchServerEventV1> = {
-      protocolVersion: 1,
-      messageId: '00000000-0000-4000-8000-000000000001',
+      ...incoming,
       payload: event,
     };
     socket.message(JSON.stringify(envelope));

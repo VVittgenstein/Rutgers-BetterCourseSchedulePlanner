@@ -102,7 +102,10 @@ export function LocalProductBootstrap({
             fetch: request,
             ...(messageId === undefined ? {} : { messageId }),
             session: () => sessionBootstrap.sessionNonce,
-            ...(socket === undefined ? {} : { socket }),
+            socket: (url, protocols) => {
+              const offered = [...protocols, 'bcsp.audio.v1'];
+              return socket ? socket(url, offered) : new WebSocket(url, offered);
+            },
           });
         } catch {
           throw new ProductBootstrapError('RUNTIME_FAILED');

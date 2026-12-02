@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import axe from 'axe-core';
+import { readFileSync } from 'node:fs';
 import {
   act,
   cleanup,
@@ -331,7 +332,7 @@ function productApi(overrides: Partial<ProductApiPort> = {}): ProductApiPort {
     openSectionStatus: vi.fn(async ({ sectionKey }) => sectionStatus(sectionKey)),
     openStatus: vi.fn(async ({ batch }) => batchStatus(batch)),
     searchCourses: unused,
-    searchSections: unused,
+
     sectionDetail: unused,
     ...overrides,
   } as ProductApiPort;
@@ -497,6 +498,16 @@ function emitVisibleAlert(
   });
 }
 
+function openTelemetry(): HTMLElement {
+  const region = screen.getByRole('region', { name: 'Freshness / lag / circuit / counters' });
+  const disclosure = region.querySelector('details');
+  if (!disclosure) throw new Error('Missing telemetry disclosure');
+  expect(disclosure.open).toBe(false);
+  fireEvent.click(within(region).getByText('Freshness / lag / circuit / counters'));
+  expect(disclosure.open).toBe(true);
+  return region;
+}
+
 function metricValue(label: string): string | null | undefined {
   const status = screen.getByLabelText('Watch session status');
   const term = within(status).getByText(label);
@@ -524,7 +535,7 @@ describe('Watch workspace product flow', () => {
     );
 
     const oldAdd = screen.getByRole('button', { name: /Section 00002/u }) as HTMLButtonElement;
-    expect(oldAdd.disabled).toBe(false, 'an existing selection remains removable');
+    expect(oldAdd.disabled).toBe(false);
     expect(screen.getAllByText('Outside watch range').length).toBeGreaterThan(0);
     expect(screen.getByText(/selection is retained so you can remove it/u)).toBeTruthy();
     const start = screen.getByRole('button', { name: /Start selected · 0/u }) as HTMLButtonElement;
@@ -532,9 +543,8 @@ describe('Watch workspace product flow', () => {
     fireEvent.click(oldAdd);
     expect(screen.queryByText(/selection is retained so you can remove it/u)).toBeNull();
 
-    const oldUnselected = screen.getByRole('button', { name: /Section 00002/u }) as HTMLButtonElement;
-    expect(oldUnselected.disabled).toBe(true);
-    fireEvent.click(oldUnselected);
+    expect(screen.queryByRole('button', { name: /Section 00002/u })).toBeNull();
+    expect(screen.getByRole('link', { name: /Go to Watch desk/u })).toBeTruthy();
     expect(screen.getByLabelText('0 of 9 selected')).toBeTruthy();
   });
 
@@ -547,15 +557,16 @@ describe('Watch workspace product flow', () => {
       'zh-CN',
     );
 
-    expect(screen.getByRole('heading', { name: '实时监看控制台' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '已选课节' })).toBeTruthy();
     expect(screen.getByText('提醒方式')).toBeTruthy();
     expect(screen.getByRole('checkbox', { name: '此页面听不见时改用浏览器消息' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', {
-      name: '将课节 00001 加入监看列表',
+      name: '加入监看 课节 00001',
     }));
     expect(screen.getByLabelText('已选 1 / 9')).toBeTruthy();
     expect(screen.getByText('00001')).toBeTruthy();
-    expect(screen.getByText('2026-9 / NB')).toBeTruthy();
+    expect(screen.getByRole('link', { name: '00001' }).getAttribute('href')).toBe('/sections/2026-9/NB/00001');
+    expect(document.querySelector('.watch-workspace__item .watch-workspace__meta')?.textContent).toBe('2026-9 · NB');
   });
 
   it('selects the first nine Sections and explicitly rejects the tenth without replacement', async () => {
@@ -564,24 +575,25 @@ describe('Watch workspace product flow', () => {
 
     for (const sectionKey of sections.slice(0, 9)) {
       fireEvent.click(screen.getByRole('button', {
-        name: `Add Section ${sectionKey.index} to the watch list`,
+        name: `Add to watch Section ${sectionKey.index}`,
       }));
     }
 
     expect(screen.getByLabelText('9 of 9 selected')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', {
-      name: 'Add Section 00010 to the watch list',
+      name: 'Add to watch Section 00010',
     }));
 
-    expect(await screen.findByRole('heading', { name: 'Selection limit reached' })).toBeTruthy();
-    expect(screen.getByText(/00010 \/ 2026-9 \/ NB/u)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Selection limit reached' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Add to watch Section 00010' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Watch list full (9/9)')).toBeTruthy();
     for (const sectionKey of sections.slice(0, 9)) {
       expect(screen.getByRole('button', {
-        name: `Remove Section ${sectionKey.index} from the watch list`,
+        name: `Remove from watch Section ${sectionKey.index}`,
       }).getAttribute('aria-pressed')).toBe('true');
     }
     expect(screen.getByRole('button', {
-      name: 'Add Section 00010 to the watch list',
+      name: 'Add to watch Section 00010',
     }).getAttribute('aria-pressed')).toBe('false');
     expect(screen.getByLabelText('9 of 9 selected')).toBeTruthy();
   });
@@ -590,11 +602,11 @@ describe('Watch workspace product flow', () => {
     const sectionKey = section(1);
     const { audio, container, watch } = renderWatch([sectionKey]);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
-    expect(metricValue('Selected')).toBe('1');
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
+    expect(screen.getByLabelText('1 of 9 selected').textContent).toBe('1/9');
     expect(metricValue('Active')).toBe('0');
     expect(container.querySelector('[data-state="SELECTED"]')?.textContent).toBe('Added · not watching');
-    expect(screen.getByRole('link', { name: 'Go to Watch desk to configure alerts and start' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Go to Watch desk' })).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Start selected/u }));
     await waitFor(() => expect(watch.commands).toHaveLength(1));
@@ -610,14 +622,14 @@ describe('Watch workspace product flow', () => {
       }],
     }]);
     expect(audio.unlockCalls).toHaveBeenCalledOnce();
-    expect(metricValue('Selected')).toBe('1');
+    expect(screen.getByLabelText('1 of 9 selected').textContent).toBe('1/9');
     expect(metricValue('Active')).toBe('0');
     expect(container.querySelector('.watch-workspace__item [data-state="SELECTED"]')?.textContent)
       .toBe('Starting watch');
 
     act(() => watch.emit(activeStart(sectionKey, 1)));
     await waitFor(() => expect(metricValue('Active')).toBe('1'));
-    expect(metricValue('Selected')).toBe('1');
+    expect(screen.getByLabelText('1 of 9 selected').textContent).toBe('1/9');
     expect(container.querySelector('.watch-workspace__item [data-state="READY"]')?.textContent)
       .toBe('Watching');
     expect(screen.getByText(/One-shot .* max 3 .* 600s/u)).toBeTruthy();
@@ -667,7 +679,7 @@ describe('Watch workspace product flow', () => {
     const sectionKey = section(1);
     const { watch } = renderWatch([sectionKey]);
     fireEvent.click(screen.getByRole('button', {
-      name: 'Add Section 00001 to the watch list',
+      name: 'Add to watch Section 00001',
     }));
     const maximum = screen.getByRole('spinbutton', {
       name: 'Maximum audible cues per Section',
@@ -686,10 +698,25 @@ describe('Watch workspace product flow', () => {
   it('keeps the empty Watch path compact until a Section or alert needs batch actions', () => {
     renderWatch([]);
 
-    expect(screen.getByRole('heading', { name: 'Live watch console' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Selected Sections' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Start selected/u })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Apply policy to active' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Acknowledge all' })).toBeNull();
+  });
+
+  it('orders alerts, selected Sections, policy and telemetry and reserves the primary action for starting', () => {
+    const view = renderWatch([section(1)]);
+    const workspace = view.container.querySelector('.watch-workspace')!;
+    const sections = [...workspace.querySelectorAll('section[aria-labelledby]')];
+    expect(sections.map((panel) => panel.getAttribute('aria-labelledby'))).toEqual([
+      'watch-alerts-title', 'watch-selected-title', 'watch-mode-title', 'watch-telemetry-title',
+    ]);
+    expect(sections[0]?.getAttribute('data-empty')).toBe('true');
+    expect(sections[3]?.querySelector('details')?.open).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
+    expect(workspace.querySelectorAll('.bcsp-action--accent:not(:disabled)')).toHaveLength(1);
+    expect(workspace.querySelector('.bcsp-action--accent')).toBe(screen.getByRole('button', { name: /Start selected/u }));
+    expect(sections[1]?.querySelector('header .watch-workspace__status-strip')).toBeTruthy();
   });
 
   it('uses plain-language connection state and keeps WebSocket in diagnostics', () => {
@@ -710,7 +737,7 @@ describe('Watch workspace product flow', () => {
     audio.unlockCalls.mockResolvedValueOnce('BLOCKED');
     const view = renderWatch([sectionKey], new FakeWatchClient(), audio);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
     fireEvent.click(screen.getByRole('button', { name: /Start selected/u }));
     await waitFor(() => expect(view.watch.commands).toHaveLength(1));
     act(() => view.watch.emit(activeStart(sectionKey, 1)));
@@ -724,7 +751,7 @@ describe('Watch workspace product flow', () => {
     const first = section(1);
     const second = section(2);
     const { watch } = renderWatch([first, second]);
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
     fireEvent.click(screen.getByRole('radio', { name: 'Continuous episode alarm' }));
 
     const start = screen.getByRole('button', { name: /Start selected/u });
@@ -761,7 +788,7 @@ describe('Watch workspace product flow', () => {
     act(() => watch.emit(activeStart(first, 1)));
     await waitFor(() => expect(metricValue('Active')).toBe('1'));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00002 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00002' }));
     fireEvent.change(duration, { target: { value: 'UNLIMITED' } });
     fireEvent.click(screen.getByRole('button', { name: /Start selected/u }));
     expect(watch.commands[1]).toEqual({
@@ -784,13 +811,11 @@ describe('Watch workspace product flow', () => {
     renderWatch(sections);
     for (const sectionKey of sections) {
       fireEvent.click(screen.getByRole('button', {
-        name: `Add Section ${sectionKey.index} to the watch list`,
+        name: `Add to watch Section ${sectionKey.index}`,
       }));
     }
 
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    const telemetry = openTelemetry();
     await waitFor(() => {
       expect(telemetry.querySelectorAll('.watch-telemetry__batch')).toHaveLength(3);
     });
@@ -836,16 +861,14 @@ describe('Watch workspace product flow', () => {
       { openStatus },
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
     await waitFor(() => expect(openStatus).toHaveBeenCalledOnce());
     expect(openStatus.mock.calls[0]![0]).toStrictEqual({
       contractVersion: 1,
       batch: { term: sectionKey.term, campus: sectionKey.campus },
     });
 
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    const telemetry = openTelemetry();
     expect(within(telemetry).queryByText(
       /Select a Section to read its current BCSP Open status/u,
     )).toBeNull();
@@ -885,10 +908,8 @@ describe('Watch workspace product flow', () => {
       { openStatus },
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
+    const telemetry = openTelemetry();
     const message = await within(telemetry).findByText(
       'The server rejected the live status request (HTTP 400, MALFORMED_REQUEST). '
       + 'This is a client-side defect; retrying will not recover it. Please update the app.',
@@ -928,10 +949,8 @@ describe('Watch workspace product flow', () => {
       { openSectionStatus },
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
+    const telemetry = openTelemetry();
     expect(await within(telemetry).findByText(
       'Live status is temporarily unavailable; no result is available yet.',
     )).toBeTruthy();
@@ -957,13 +976,11 @@ describe('Watch workspace product flow', () => {
   it('clears telemetry after the final Section is removed', async () => {
     const sectionKey = section(1);
     renderWatch([sectionKey]);
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00001 to the watch list' }));
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00001' }));
+    const telemetry = openTelemetry();
     await waitFor(() => expect(telemetry.querySelectorAll('.watch-telemetry__batch')).toHaveLength(1));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Remove Section 00001 from the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from watch Section 00001' }));
     await waitFor(() => expect(telemetry.querySelectorAll('.watch-telemetry__batch')).toHaveLength(0));
     expect(within(telemetry).getByText(/Select a Section to read its current BCSP Open status/u)).toBeTruthy();
   });
@@ -986,6 +1003,14 @@ describe('Watch workspace product flow', () => {
         sectionKey,
       },
     });
+  });
+
+  it.each(['en-US', 'zh-CN'] as const)('shows the initial audio state once in %s', (locale) => {
+    renderWatch([], new FakeWatchClient(), new FakeAudioController(), locale);
+    const label = locale === 'en-US' ? 'Muted' : '已静音';
+    const line = [...document.querySelectorAll('.watch-workspace__inline-status')].find((el) =>
+      el.textContent.includes(locale === 'en-US' ? 'mixer' : '混音器'));
+    expect(line?.textContent.toLowerCase().split(label.toLowerCase())).toHaveLength(2);
   });
 
   it('auto-dismisses STATUS toasts after visible time while pausing for hover, focus, and hidden documents', () => {
@@ -1089,7 +1114,7 @@ describe('Watch workspace product flow', () => {
 
     // And a Start pressed while off never asks the browser for permission.
     const askedBefore = notifications.asked.length;
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00002 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00002' }));
     fireEvent.click(screen.getByRole('button', { name: /Start selected/u }));
     await waitFor(() => expect(watch.commands.some((command) => command.type === 'START_WATCH')).toBe(true));
     expect(notifications.asked).toHaveLength(askedBefore);
@@ -1160,8 +1185,8 @@ describe('Watch workspace product flow', () => {
     const stale = section(2, 'NK');
     const unknown = section(3, 'CM');
     const view = renderWatch([stale, unknown]);
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00002 to the watch list' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Add Section 00003 to the watch list' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00002' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to watch Section 00003' }));
     fireEvent.click(screen.getByRole('radio', { name: 'Continuous episode alarm' }));
     fireEvent.click(screen.getByRole('checkbox', {
       name: /I understand that CONTINUOUS sound persists/u,
@@ -1176,9 +1201,7 @@ describe('Watch workspace product flow', () => {
       emitVisibleAlert(view.watch, continuousEpisode(unknown, 2, 'TIMED_OUT'), 2);
     });
 
-    const telemetry = screen.getByRole('region', {
-      name: 'Freshness / lag / circuit / counters',
-    });
+    const telemetry = openTelemetry();
     await waitFor(() => {
       expect(telemetry.querySelector('[data-freshness="STALE"]')).toBeTruthy();
       expect(telemetry.querySelector('[data-freshness="UNKNOWN"]')).toBeTruthy();
@@ -1255,10 +1278,107 @@ describe('Watch workspace stylesheet', () => {
     );
   });
 
+  it('assigns the toast indicator by event code independently of its live-region role', () => {
+    const colors = new Map<string, string>();
+    for (const rule of WATCH_WORKSPACE_CSS.matchAll(/([^{}]+)\{[^{}]*border-left:\s*(1|3)px solid var\(--bcsp-([\w-]+)\);[^{}]*\}/gu)) {
+      for (const code of rule[1]!.matchAll(/\.watch-toast\[data-code='([A-Z_]+)'\]/gu)) {
+        colors.set(code[1]!, rule[2] + 'px ' + rule[3]);
+      }
+    }
+    expect(Object.fromEntries(colors)).toEqual({
+      WATCH_ALERT_OPEN: '3px ok-mark',
+      SELECTION_SAVE_FAILED: '3px danger-mark', START_REJECTED: '3px danger-mark',
+      COMMAND_FAILED: '3px danger-mark', CONNECTION_LOST: '3px danger-mark',
+      AUDIO_BLOCKED: '3px danger-mark', AUDIO_FAILED: '3px danger-mark',
+      SELECTION_LIMIT: '3px warn', SELECTION_BLOCKED: '3px warn',
+      TERM_OUT_OF_RANGE: '3px warn', AUDIO_CAP_REACHED: '3px warn',
+      WATCH_STOPPED: '1px line-control', AUDIO_CUE_QUEUED: '1px line-control',
+    });
+  });
+
+  it('distinguishes closed Sections from failures and leaves neutral badges hollow', () => {
+    expect(WATCH_WORKSPACE_CSS).toMatch(/\.watch-workspace__badge\[data-state='CLOSED'\]\s*\{[^}]*--bcsp-mark: var\(--bcsp-danger-mark\); color: var\(--bcsp-ink-2\)/u);
+    expect(WATCH_WORKSPACE_CSS).toMatch(/\.watch-workspace__badge, \.watch-readiness__badge\s*\{[^}]*background: transparent;/u);
+    expect(WATCH_WORKSPACE_CSS).toMatch(/\.watch-readiness__badge::before\s*\{[^}]*border: 1px solid var\(--bcsp-mark, var\(--bcsp-line-strong\)\);[^}]*background: var\(--bcsp-mark, transparent\);/u);
+  });
+
   it('pulses the watching dot only when motion is allowed', () => {
     expect(WATCH_WORKSPACE_CSS).toContain('@keyframes bcsp-pulse');
     expect(WATCH_WORKSPACE_CSS).toMatch(
       /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.watch-workspace__badge::before[^}]*animation:\s*none/u,
     );
   });
+});
+
+it('renders batch telemetry from the Rust attempt and applied observation records', async () => {
+  const golden = (name: string) => JSON.parse(readFileSync(process.cwd() + '/../crates/bcsp-contracts/tests/golden/' + name + '.json', 'utf8'));
+  const status: OpenRefreshStatusV1 = golden('open-refresh-status-v1');
+  const attempt: import('../src/ui/shared/product').OpenPullAttemptV1 = golden('open-pull-attempt-v1');
+  const applied: import('../src/ui/shared/product').OpenRefreshObservationV1 = golden('open-refresh-observation-v1');
+  const key = { ...status.batch, index: '00001' };
+  renderWatch([key], new FakeWatchClient(), new FakeAudioController(), 'en-US', {
+    openStatus: async () => ({ ...status, latestAttempt: attempt, lastValidObservation: applied }),
+  }, [key.term], [key]);
+  const telemetry = openTelemetry();
+  await within(telemetry).findByText(/Failed ·/u);
+  const batch = telemetry.querySelector('.watch-telemetry__batch')!;
+  expect(batch.textContent).toContain(status.batch.term + ' / ' + status.batch.campus);
+  const fact = (label: string) => [...batch.querySelectorAll('dt')].find((node) => node.textContent === label)?.nextElementSibling?.textContent;
+  expect(fact('Run counters')).toBe('9 attempted / 7 succeeded / 2 failed / 1 empty');
+  expect(fact('Scheduler lag')).toBe(applied.schedule.schedulerLagMilliseconds + 'ms');
+  expect(fact('Last attempt')).toMatch(/^Failed · /u);
+  expect(fact('Last valid')).toBe(new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'medium' }).format(Date.parse(applied.observedAt)));
+});
+
+it('shows the full 255-Section desk before another Section can be added', () => {
+  const keys = Array.from({ length: 255 }, (_, i) => section(i + 1));
+  render(<AppRouterProvider initialPath="/"><BcspI18nProvider initialLocale="en-US">
+    <LiveWatchProvider runtime={runtime(new FakeWatchClient())} maximumSelectedSections={255} initialSelected={keys}>
+      <SectionSelectionAction sectionKey={section(256)} /><WatchToastRegion />
+    </LiveWatchProvider>
+  </BcspI18nProvider></AppRouterProvider>);
+  const add = screen.getByRole('button', { name: 'Add to watch Section 00256' }) as HTMLButtonElement;
+  expect(add.disabled).toBe(true); expect(add.getAttribute('aria-label')).toBeNull();
+  expect(screen.getByText('Watch list full (255/255)')).toBeTruthy();
+  fireEvent.click(add);
+  expect(screen.getByRole('link').getAttribute('href')).toBe('/watch');
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('retains an unsubmitted policy edit across incoming settings and does not echo an external update', () => {
+  const r = runtime(new FakeWatchClient());
+  const save = vi.fn();
+  const tree = (maxAudible: number) => <AppRouterProvider initialPath="/"><BcspI18nProvider initialLocale="en-US">
+    <LiveWatchProvider runtime={r}><WatchWorkspace maximumAudible={255} onPolicyChange={save} initialPolicy={{
+      notificationMode: 'ONE_SHOT', maxAudible, continuousDuration: { kind: 'FINITE', seconds: 600 },
+    }} /></LiveWatchProvider>
+  </BcspI18nProvider></AppRouterProvider>;
+  const view = render(tree(3));
+  const input = screen.getByRole('spinbutton') as HTMLInputElement;
+  view.rerender(tree(8)); expect(input.value).toBe('8');
+  fireEvent.change(input, { target: { value: '256' } });
+  expect(document.getElementById(input.getAttribute('aria-describedby')!)?.textContent).toContain('255');
+  view.rerender(tree(9)); expect(input.value).toBe('256'); expect(save).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: '12' } }); expect(save).toHaveBeenCalledTimes(1);
+  view.rerender(tree(12)); view.rerender(tree(20));
+  expect(input.value).toBe('20'); expect(save).toHaveBeenCalledTimes(1);
+});
+
+it('preserves an out-of-range state at capacity and still permits removal of the existing selection', () => {
+  const old = { ...section(1), term: '12020' };
+  const other = { ...old, index: '99999' };
+  const r = runtime(new FakeWatchClient());
+  render(<AppRouterProvider initialPath="/"><BcspI18nProvider initialLocale="en-US">
+    <LiveWatchProvider runtime={r} maximumSelectedSections={1} initialSelected={[old]} initialWatchableTerms={['92026']}>
+      <div aria-label="old selection"><SectionSelectionAction sectionKey={old} /></div>
+      <div aria-label="unavailable candidate"><SectionSelectionAction sectionKey={other} /></div>
+    </LiveWatchProvider>
+  </BcspI18nProvider></AppRouterProvider>);
+  const existing = within(screen.getByLabelText('old selection'));
+  expect(existing.getByText('Outside watch range').dataset.state).toBe('OUT_OF_RANGE');
+  expect(existing.getByRole('button').hasAttribute('disabled')).toBe(false);
+  const candidate = within(screen.getByLabelText('unavailable candidate'));
+  expect(candidate.getByText('Outside watch range')).toBeTruthy();
+  expect(candidate.queryByRole('button')).toBeNull();
+  expect(screen.queryByText(/Watch list full/u)).toBeNull();
 });

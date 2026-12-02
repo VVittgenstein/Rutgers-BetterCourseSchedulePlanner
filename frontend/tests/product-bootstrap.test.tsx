@@ -9,7 +9,6 @@ import { PublicProductBootstrap } from '../src/ui/public/product/PublicProductBo
 import {
   createCourseQueryRequestV1,
   createNeutralFilterState,
-  createSectionQueryRequestV1,
   parseProductSessionBootstrap,
   ProductBootstrapError,
   useProductRuntimeState,
@@ -170,7 +169,7 @@ describe('product bootstrap contract', () => {
     (runtime as ProductRuntimePort).watch.connect();
     expect(socketFactory).toHaveBeenCalledWith(
       `wss://planner.invalid/api/v1/watch?session=${FIRST_SESSION}`,
-      [WATCH_SUBPROTOCOL],
+      [WATCH_SUBPROTOCOL, 'bcsp.audio.v1'],
     );
 
     view.unmount();
@@ -254,8 +253,8 @@ describe('product bootstrap contract', () => {
         await waitFor(() => expect(screen.getByTestId('runtime-state').textContent).toBe('READY'));
         if (runtime === null) throw new Error('runtime was not published');
         await act(async () => {
-          await (runtime as ProductRuntimePort).product.searchSections(
-            createSectionQueryRequestV1(createNeutralFilterState('T2026F')),
+          await (runtime as ProductRuntimePort).product.searchCourses(
+            createCourseQueryRequestV1(createNeutralFilterState('T2026F')),
           );
         });
         view.unmount();

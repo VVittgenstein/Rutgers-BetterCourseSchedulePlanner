@@ -4,11 +4,9 @@ use std::time::{Duration, Instant};
 
 use bcsp_catalog::{ProjectionError, to_catalog_discovery_response_v1};
 use bcsp_contracts::{
-    CatalogDiscoveryResponseV1, CourseDetailRequestV1, CourseDetailResponseV1,
-    CourseQueryRequestV1, CourseQueryResponseV1, FilterSchemaV1, LiveOpenEvidenceV1,
-    LiveOpenStateV1, MatchReasonCode, OpenCircuitState, OpenCircuitStatusV1, OpenSchedulerLane,
-    OpenSchedulerStatusV1, OpenState, SectionDetailRequestV1, SectionDetailResponseV1,
-    SectionQueryRequestV1, SectionQueryResponseV1, TermCampusKey, filter_schema_v1,
+    CatalogDiscoveryResponseV1, FilterSchemaV1, LiveOpenEvidenceV1, LiveOpenStateV1,
+    MatchReasonCode, OpenCircuitState, OpenCircuitStatusV1, OpenSchedulerLane,
+    OpenSchedulerStatusV1, OpenState, TermCampusKey, filter_schema_v1,
 };
 use bcsp_open::{
     GeneralOpenInterval, OpenCounterAudience, OpenProjectionError, OpenProjectionRuntime,
@@ -19,7 +17,7 @@ use bcsp_query::OpenEvidence;
 use thiserror::Error;
 use time::OffsetDateTime;
 
-use crate::{SharedQueryError, SharedQueryService};
+use crate::SharedQueryError;
 
 /// The refresh values consumed by shared Catalog/Open services.
 ///
@@ -257,6 +255,10 @@ where
     C: ApplicationClock,
     P: RefreshPolicyProvider,
 {
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
     pub fn now(&self) -> OffsetDateTime {
         self.clock.now()
     }
@@ -312,131 +314,29 @@ where
         policy: RefreshPolicy,
     ) -> Result<ProjectedOpenStatusV1, SharedRuntimeError> {
         let runtime = self.projection_runtime_at(self.clock.now(), policy, snapshot);
-        project_open_status(storage, target, &runtime).map_err(|source| {
-            SharedRuntimeError::OpenProjection {
-                target: target.clone(),
-                source,
-            }
+        let started = Instant::now();
+        let projected = project_open_status(storage, target, &runtime);
+        tracing::debug!(
+            target: "bcsp_performance",
+            phase = "open_status_projection",
+            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            target_key = ?target,
+        );
+        projected.map_err(|source| SharedRuntimeError::OpenProjection {
+            target: target.clone(),
+            source,
         })
-    }
-
-    pub fn course_search(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &CourseQueryRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-    ) -> Result<CourseQueryResponseV1, SharedRuntimeError> {
-        let policy = self.refresh_policy()?;
-        self.course_search_with_policy(storage, targets, request, runtime_for, policy)
-    }
-
-    pub(crate) fn course_search_with_policy(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &CourseQueryRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-        policy: RefreshPolicy,
-    ) -> Result<CourseQueryResponseV1, SharedRuntimeError> {
-        self.ensure_catalogs_published(storage, targets)?;
-        let (now, evidence) =
-            self.query_evidence_with_policy(storage, targets, runtime_for, policy)?;
-        SharedQueryService::new(storage)
-            .course_search(targets, request, now, &evidence)
-            .map_err(SharedRuntimeError::Query)
-    }
-
-    pub fn section_search(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &SectionQueryRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-    ) -> Result<SectionQueryResponseV1, SharedRuntimeError> {
-        let policy = self.refresh_policy()?;
-        self.section_search_with_policy(storage, targets, request, runtime_for, policy)
-    }
-
-    pub(crate) fn section_search_with_policy(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &SectionQueryRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-        policy: RefreshPolicy,
-    ) -> Result<SectionQueryResponseV1, SharedRuntimeError> {
-        self.ensure_catalogs_published(storage, targets)?;
-        let (now, evidence) =
-            self.query_evidence_with_policy(storage, targets, runtime_for, policy)?;
-        SharedQueryService::new(storage)
-            .section_search(targets, request, now, &evidence)
-            .map_err(SharedRuntimeError::Query)
-    }
-
-    pub fn course_detail(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &CourseDetailRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-    ) -> Result<CourseDetailResponseV1, SharedRuntimeError> {
-        let policy = self.refresh_policy()?;
-        self.course_detail_with_policy(storage, targets, request, runtime_for, policy)
-    }
-
-    pub(crate) fn course_detail_with_policy(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &CourseDetailRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-        policy: RefreshPolicy,
-    ) -> Result<CourseDetailResponseV1, SharedRuntimeError> {
-        self.ensure_catalogs_published(storage, targets)?;
-        let (now, evidence) =
-            self.query_evidence_with_policy(storage, targets, runtime_for, policy)?;
-        SharedQueryService::new(storage)
-            .course_detail(targets, request, now, &evidence)
-            .map_err(SharedRuntimeError::Query)
-    }
-
-    pub fn section_detail(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &SectionDetailRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-    ) -> Result<SectionDetailResponseV1, SharedRuntimeError> {
-        let policy = self.refresh_policy()?;
-        self.section_detail_with_policy(storage, targets, request, runtime_for, policy)
-    }
-
-    pub(crate) fn section_detail_with_policy(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        request: &SectionDetailRequestV1,
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-        policy: RefreshPolicy,
-    ) -> Result<SectionDetailResponseV1, SharedRuntimeError> {
-        self.ensure_catalogs_published(storage, targets)?;
-        let (now, evidence) =
-            self.query_evidence_with_policy(storage, targets, runtime_for, policy)?;
-        SharedQueryService::new(storage)
-            .section_detail(targets, request, now, &evidence)
-            .map_err(SharedRuntimeError::Query)
     }
 
     pub fn filter_schema(&self) -> FilterSchemaV1 {
         filter_schema_v1()
     }
 
-    pub fn catalog_discovery(
+    pub(crate) fn catalog_discovery_selector_at(
         &self,
         storage: &mut OperationalStorage,
+        observed_at: OffsetDateTime,
     ) -> Result<CatalogDiscoveryResponseV1, SharedRuntimeError> {
-        let observed_at = self.clock.now();
         let discovery_load_started = Instant::now();
         let published = storage
             .published_discovery_snapshot()
@@ -457,92 +357,7 @@ where
                 .unwrap_or(u64::MAX),
             targets = selector.targets.len(),
         );
-        let mut catalogs = Vec::new();
-        for target in selector.targets.iter().map(|target| &target.key) {
-            let catalog_load_started = Instant::now();
-            if let Some(catalog) = storage
-                .published_catalog_snapshot(target)
-                .map_err(SharedRuntimeError::CatalogDiscoveryStorage)?
-            {
-                catalogs.push(catalog);
-            }
-            tracing::debug!(
-                target: "bcsp_performance",
-                phase = "sqlite_discovery_catalog_load",
-                elapsed_us = u64::try_from(catalog_load_started.elapsed().as_micros())
-                    .unwrap_or(u64::MAX),
-                target_key = ?target,
-            );
-        }
-        // Round 3 exposes dictionaries target by target. The product route applies the strict
-        // complete-snapshot gate to this merge, so an unrequested or failed Campus cannot leak
-        // options while a READY Campus no longer waits for unrelated terms or Campuses.
-        let projection_started = Instant::now();
-        let response = to_catalog_discovery_response_v1(&published, &catalogs, observed_at)
-            .map_err(SharedRuntimeError::CatalogDiscoveryProjection)?;
-        tracing::debug!(
-            target: "bcsp_performance",
-            phase = "discovery_full_projection",
-            elapsed_us = u64::try_from(projection_started.elapsed().as_micros())
-                .unwrap_or(u64::MAX),
-            catalogs = catalogs.len(),
-        );
-        Ok(response)
-    }
-
-    fn ensure_catalogs_published(
-        &self,
-        storage: &OperationalStorage,
-        targets: &[TermCampusKey],
-    ) -> Result<(), SharedRuntimeError> {
-        for target in targets {
-            let state = storage.target_state(target).map_err(|source| {
-                SharedRuntimeError::Query(SharedQueryError::Storage {
-                    target: target.clone(),
-                    source,
-                })
-            })?;
-            if !state.is_some_and(|state| state.current_content_version > 0) {
-                return Err(SharedRuntimeError::Query(
-                    SharedQueryError::TargetNotPublished {
-                        target: target.clone(),
-                    },
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn query_evidence_with_policy(
-        &self,
-        storage: &mut OperationalStorage,
-        targets: &[TermCampusKey],
-        runtime_for: impl Fn(&TermCampusKey) -> OpenRuntimeSnapshot,
-        policy: RefreshPolicy,
-    ) -> Result<(OffsetDateTime, Vec<OpenEvidence>), SharedRuntimeError> {
-        let now = self.clock.now();
-        let mut evidence = Vec::new();
-        for target in targets {
-            let snapshot = runtime_for(target);
-            let runtime = self.projection_runtime_at(now, policy, &snapshot);
-            let projection_started = Instant::now();
-            let projected = project_open_status(storage, target, &runtime).map_err(|source| {
-                SharedRuntimeError::OpenProjection {
-                    target: target.clone(),
-                    source,
-                }
-            })?;
-            tracing::debug!(
-                target: "bcsp_performance",
-                phase = "open_projection",
-                elapsed_us = u64::try_from(projection_started.elapsed().as_micros())
-                    .unwrap_or(u64::MAX),
-                target_key = ?target,
-                sections = projected.sections.len(),
-            );
-            evidence.extend(projected.sections.into_iter().map(open_evidence));
-        }
-        Ok((now, evidence))
+        Ok(selector)
     }
 
     fn projection_runtime_at(

@@ -1,3 +1,4 @@
+import type { IntentText } from './intentLabels';
 import { useEffect, useRef } from 'react';
 
 
@@ -6,13 +7,13 @@ import { useLiveWatch, type LiveWatchValue } from './LiveWatchProvider';
 import type { WatchNotificationRequest } from './notification';
 import type { WatchReadinessAction, WatchReadinessReason } from './readiness';
 
-function reasonText(reason: WatchReadinessReason, i18n: BcspI18nRuntime): string {
+function reasonText(reason: WatchReadinessReason, i18n: BcspI18nRuntime, intentText?: IntentText): string {
   return {
     NOT_WATCHING: i18n.t('watch.readiness.reason.not_watching'),
     DISCONNECTED: i18n.t('watch.readiness.reason.disconnected'),
     RECONNECTING: i18n.t('watch.readiness.reason.reconnecting'),
     CONTACT_STALE: i18n.t('watch.readiness.reason.contact_stale'),
-    INTENT_UNREADABLE: i18n.t('watch.readiness.reason.intent_unreadable'),
+    INTENT_UNREADABLE: intentText?.('read_failed') ?? i18n.t('common.unknown'),
     PREPARING: i18n.t('watch.readiness.reason.preparing'),
     AUDIO_BLOCKED: i18n.t('watch.readiness.reason.audio_blocked'),
     AUDIO_FAILED: i18n.t('watch.readiness.reason.audio_failed'),
@@ -97,7 +98,7 @@ export function WatchReadinessRegion() {
 
   if (stopped) return null;
   const ready = readiness.level === 'READY';
-  const reason = readiness.reason === null ? null : reasonText(readiness.reason, i18n);
+  const reason = readiness.reason === null ? null : reasonText(readiness.reason, i18n, watch.intentText);
   const action = actionText(readiness.action, i18n);
   const summary = ready
     ? (readiness.fallbackInUse

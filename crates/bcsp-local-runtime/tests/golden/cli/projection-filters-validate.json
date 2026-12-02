@@ -1,0 +1,13 @@
+{
+  "contractVersion": 3,
+  "invalidValues": [],
+  "targetVersions": [
+    {
+      "contentVersion": 1,
+      "target": {
+        "campus": "NB",
+        "term": "<term>"
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+RBCSP.exe settings <get> [options]
+
+Commands:
+  settings get  Read local settings.
+
+RBCSP.exe help settings <command> prints the options of one command.

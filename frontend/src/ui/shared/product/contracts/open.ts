@@ -189,3 +189,43 @@ export interface OpenObservationV1 {
   readonly schedulerLagMilliseconds: number;
   readonly counterSnapshot: OpenCounterSnapshotV1;
 }
+
+interface OpenRefreshRecord {
+  readonly contractVersion: ContractVersionV1;
+  readonly batch: TermCampusKey;
+  readonly attemptSequence: number;
+  readonly catalogContentVersion: number;
+  readonly startedAt: IsoDateTime;
+  readonly http: {
+    readonly statusCode: number | null;
+    readonly decodedBytes: number | null;
+    readonly decodedBodySha256: string | null;
+    readonly contentType: string | null;
+    readonly etag: string | null;
+    readonly cacheControl: string | null;
+    readonly date: string | null;
+    readonly ageSeconds: number | null;
+    readonly lastModified: string | null;
+    readonly retryAfter: string | null;
+  };
+  readonly counts: Readonly<Record<'canonicalOpenIndexes' | 'duplicateIndexes' | 'catalogSections'
+    | 'matchedOpenSections' | 'closedSections' | 'orphanIndexes', number>>;
+  readonly schedule: Pick<OpenSchedulerStatusV1, 'lane' | 'requestedGeneralIntervalSeconds'
+    | 'requestedEffectiveIntervalSeconds' | 'schedulerLagMilliseconds' | 'actualStartToStartIntervalMilliseconds'>
+    & { readonly dueAt: IsoDateTime };
+}
+
+export interface OpenPullAttemptV1 extends OpenRefreshRecord, OpenAttemptPointV1 {
+  readonly attemptId: TraceId;
+  readonly canonicalSetHash: string | null;
+  readonly stateHash: string | null;
+  readonly lastKnownGoodAgeSeconds: number | null;
+}
+
+export interface OpenRefreshObservationV1 extends OpenRefreshRecord, OpenObservationPointV1 {
+  readonly classification: 'VALID_APPLIED' | 'VALID_EMPTY_NO_ROWS';
+  readonly completedAt: IsoDateTime;
+  readonly bodyChanged: boolean;
+  readonly stateChanged: boolean;
+  readonly lastKnownGoodAgeSeconds: number;
+}

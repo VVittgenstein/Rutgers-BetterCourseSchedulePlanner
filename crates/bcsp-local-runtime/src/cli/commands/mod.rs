@@ -3,6 +3,7 @@
 mod catalog;
 mod courses;
 mod describe;
+mod diagnostics;
 mod filters;
 mod help;
 mod instance;
@@ -12,6 +13,8 @@ mod sections;
 mod serve;
 mod service;
 mod version;
+mod watch;
+mod watch_wait;
 
 #[cfg(test)]
 mod requests;
@@ -48,6 +51,21 @@ pub(crate) fn run(invocation: &Invocation<'_>, progress: &mut Progress<'_>) -> O
         CommandId::CoursesShow => Outcome::Document(courses::show(invocation, progress)),
         CommandId::SectionsSearch => Outcome::Document(sections::search(invocation, progress)),
         CommandId::SectionsShow => Outcome::Document(sections::show(invocation, progress)),
+        CommandId::TermsPull
+        | CommandId::History
+        | CommandId::SettingsGet
+        | CommandId::FiltersSchema
+        | CommandId::FiltersValidate
+        | CommandId::OpenTarget => Outcome::Document(diagnostics::run(invocation, progress)),
+        CommandId::WatchList | CommandId::WatchAdd | CommandId::WatchRemove => {
+            Outcome::Document(watch::run(invocation, progress))
+        }
+        CommandId::WatchWait
+        | CommandId::WatchEvents
+        | CommandId::WatchAck
+        | CommandId::WatchDismiss
+        | CommandId::WatchResume
+        | CommandId::WatchResetAudible => Outcome::Document(watch_wait::run(invocation, progress)),
         CommandId::OpenStatus => Outcome::Document(open::status(invocation, progress)),
     }
 }

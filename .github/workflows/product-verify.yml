@@ -74,7 +74,33 @@ jobs:
         run: npm --prefix frontend run verify
 
       - name: Verify Rust behavior
+        env:
+          BCSP_CI_NO_RUTGERS: "1"
+          RBCSP_SKIP_BROWSER_LAUNCH: "1"
         run: cargo test --workspace --locked
+
+      - name: Prepare Chromium for the embedded browser test
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright
+        run: |
+          test -s dist/local/local.html
+          ./node_modules/.bin/playwright install --with-deps chromium
+          browser="$(node -p "require('playwright').chromium.executablePath()")"
+          test -x "$browser"
+          echo "EMBEDDED_CHROMIUM=$browser" >> "$GITHUB_ENV"
+          echo "EMBEDDED_NODE=$(node -p 'process.execPath')" >> "$GITHUB_ENV"
+
+      - name: Test the embedded local product with Chromium offline
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CARGO_NET_OFFLINE: "true"
+          BCSP_CI_NO_RUTGERS: "1"
+          RBCSP_SKIP_BROWSER_LAUNCH: "1"
+          BCSP_NODE_EXECUTABLE: ${{ env.EMBEDDED_NODE }}
+          BCSP_BROWSER_EXECUTABLE: ${{ env.EMBEDDED_CHROMIUM }}
+        run: cargo test -p bcsp-local-runtime --test embedded_browser --locked --offline -- --ignored
 
       - name: Check Rust warnings and all target features
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

@@ -1,0 +1,394 @@
+{
+  "contractVersion": 3,
+  "fields": [
+    {
+      "canonicalNeutral": {
+        "kind": "REQUIRED"
+      },
+      "chipOrder": 0,
+      "default": "REQUIRED",
+      "i18nKey": "filter.flt-c01",
+      "neutral": "REQUIRED",
+      "normalization": [
+        "CANONICAL_IDENTITY"
+      ],
+      "queryEncoding": "EXACT_ONE",
+      "requestField": "term",
+      "scope": "COURSE",
+      "stableId": "FLT-C01",
+      "validation": [
+        "REQUIRED",
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "TERM_ID"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 1,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c02",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "CANONICAL_IDENTITY",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXACT_ANY",
+      "requestField": "campuses",
+      "scope": "COURSE",
+      "stableId": "FLT-C02",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "CAMPUS_CODE_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 2,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c03",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "CANONICAL_IDENTITY",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXACT_ANY",
+      "requestField": "subjects",
+      "scope": "COURSE",
+      "stableId": "FLT-C03",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "SUBJECT_CODE_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 3,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c04",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "TRIM_AND_COLLAPSE_WHITESPACE",
+        "SORT_DEDUPLICATE",
+        "TOKEN_AND"
+      ],
+      "queryEncoding": "KEYWORD_TOKEN_AND_EXACT_IDENTIFIER_PRIORITY",
+      "requestField": "keywords",
+      "scope": "COURSE",
+      "stableId": "FLT-C04",
+      "validation": [
+        "DYNAMIC_DICTIONARY",
+        "NONEMPTY_WHEN_ACTIVE",
+        "MAX32_TEXT_TOKENS",
+        "MAX128_TOKEN_BYTES",
+        "TOKEN_CONTAINS_ALPHANUMERIC"
+      ],
+      "valueKind": "KEYWORD_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 4,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c05",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXACT_ANY",
+      "requestField": "courseNumberBands",
+      "scope": "COURSE",
+      "stableId": "FLT-C05",
+      "validation": [
+        "NONNEGATIVE_HUNDRED_BAND"
+      ],
+      "valueKind": "COURSE_NUMBER_BAND"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 5,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c06",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "TRIM",
+        "ASCII_UPPERCASE",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXACT_ANY",
+      "requestField": "levels",
+      "scope": "COURSE",
+      "stableId": "FLT-C06",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "LEVEL_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": null
+      },
+      "chipOrder": 6,
+      "default": "UNBOUNDED_RANGE",
+      "i18nKey": "filter.flt-c07",
+      "neutral": "UNBOUNDED_RANGE",
+      "normalization": [
+        "CREDIT_HUNDREDTHS"
+      ],
+      "queryEncoding": "INCLUSIVE_RANGE",
+      "requestField": "credits",
+      "scope": "COURSE",
+      "stableId": "FLT-C07",
+      "validation": [
+        "ORDERED_INCLUSIVE_RANGE"
+      ],
+      "valueKind": "CREDIT_RANGE"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": {
+          "codes": [],
+          "mode": "ANY"
+        }
+      },
+      "chipOrder": 7,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-c08",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "TRIM",
+        "ASCII_UPPERCASE",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXPLICIT_ANY_ALL",
+      "requestField": "core",
+      "scope": "COURSE",
+      "stableId": "FLT-C08",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "CORE_CODE_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": "ANY"
+      },
+      "chipOrder": 8,
+      "default": "ANY",
+      "i18nKey": "filter.flt-c09",
+      "neutral": "ANY",
+      "normalization": [],
+      "queryEncoding": "TERNARY_PRESENCE",
+      "requestField": "prerequisite",
+      "scope": "COURSE",
+      "stableId": "FLT-C09",
+      "validation": [],
+      "valueKind": "PREREQUISITE_PRESENCE"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 9,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s01",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "CANONICAL_IDENTITY",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "sectionIndexes",
+      "scope": "SECTION",
+      "stableId": "FLT-S01",
+      "validation": [
+        "SECTION_INDEX_IDENTITY"
+      ],
+      "valueKind": "SECTION_INDEX_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 10,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s03",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "openStatuses",
+      "scope": "SECTION",
+      "stableId": "FLT-S03",
+      "validation": [],
+      "valueKind": "OPEN_STATUS_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 11,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s04a",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "modalities",
+      "scope": "SECTION",
+      "stableId": "FLT-S04a",
+      "validation": [],
+      "valueKind": "MODALITY_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 12,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s04b",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "synchronicities",
+      "scope": "SECTION",
+      "stableId": "FLT-S04b",
+      "validation": [],
+      "valueKind": "SYNCHRONICITY_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 13,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s05",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "TRIM_AND_COLLAPSE_WHITESPACE",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "instructors",
+      "scope": "SECTION",
+      "stableId": "FLT-S05",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "INSTRUCTOR_NAME_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 14,
+      "default": "EMPTY_WINDOWS",
+      "i18nKey": "filter.flt-s06",
+      "neutral": "EMPTY_WINDOWS",
+      "normalization": [
+        "MINUTE_OF_DAY",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_AVAILABILITY_ALL",
+      "requestField": "availability",
+      "scope": "SECTION",
+      "stableId": "FLT-S06",
+      "validation": [
+        "ORDERED_MINUTE_INTERVAL"
+      ],
+      "valueKind": "AVAILABILITY_WINDOWS"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": {
+          "locations": [],
+          "mode": "ANY_MEETING"
+        }
+      },
+      "chipOrder": 15,
+      "default": "EMPTY_COMPOSITE",
+      "i18nKey": "filter.flt-s07",
+      "neutral": "EMPTY_COMPOSITE",
+      "normalization": [
+        "TRIM",
+        "ASCII_UPPERCASE",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "EXPLICIT_ANY_ALL",
+      "requestField": "meetingLocations",
+      "scope": "SECTION",
+      "stableId": "FLT-S07",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "MEETING_LOCATION_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": []
+      },
+      "chipOrder": 16,
+      "default": "EMPTY_SET",
+      "i18nKey": "filter.flt-s09",
+      "neutral": "EMPTY_SET",
+      "normalization": [
+        "TRIM",
+        "ASCII_UPPERCASE",
+        "SORT_DEDUPLICATE"
+      ],
+      "queryEncoding": "SAME_SECTION_EXACT_ANY",
+      "requestField": "examCodes",
+      "scope": "SECTION",
+      "stableId": "FLT-S09",
+      "validation": [
+        "DYNAMIC_DICTIONARY"
+      ],
+      "valueKind": "EXAM_CODE_SET"
+    },
+    {
+      "canonicalNeutral": {
+        "kind": "JSON",
+        "value": "ANY"
+      },
+      "chipOrder": 17,
+      "default": "ANY",
+      "i18nKey": "filter.flt-s10",
+      "neutral": "ANY",
+      "normalization": [],
+      "queryEncoding": "TERNARY_PRESENCE",
+      "requestField": "permission",
+      "scope": "SECTION",
+      "stableId": "FLT-S10",
+      "validation": [],
+      "valueKind": "PERMISSION_REQUIREMENT"
+    }
+  ]
+}

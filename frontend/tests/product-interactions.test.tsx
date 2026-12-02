@@ -2,6 +2,7 @@
 
 import { useState, type ComponentProps } from 'react';
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,6 +11,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createNeutralFilterState, toFilterRequestV1 } from '../src/ui/shared/product';
 import { SavedViewsPage } from '../src/ui/local/pages/SavedViewsPage';
 import { SettingsPage } from '../src/ui/local/pages/SettingsPage';
 import type {
@@ -36,18 +38,18 @@ const SETTINGS: LocalSettings = {
 
 const STORED_SETTINGS: StoredSettings = { revision: 4, value: SETTINGS };
 
-const VIEW = {
+const VIEW: SavedViewDefinition = {
   id: '10000000-0000-4000-8000-000000000001',
   name: 'Morning CS options',
   schemaVersion: 1,
   revision: 2,
   content: {
     status: 'COMPATIBLE',
-    filters: { contractVersion: 2, values: {} },
+    filters: toFilterRequestV1({ ...createNeutralFilterState('92026'), campuses: ['NB'] }),
   },
   createdAt: Date.parse('2026-07-14T08:00:00Z'),
   updatedAt: Date.parse('2026-07-15T08:00:00Z'),
-} as SavedViewDefinition;
+};
 
 function library(views: readonly SavedViewDefinition[] = [VIEW]): SavedViewLibrary {
   return {
@@ -66,10 +68,11 @@ function library(views: readonly SavedViewDefinition[] = [VIEW]): SavedViewLibra
 
 const noop = vi.fn(async () => undefined);
 
-function renderSettings(overrides: Partial<ComponentProps<typeof SettingsPage>> = {}) {
-  return render(
+function settingsTree(overrides: Partial<ComponentProps<typeof SettingsPage>>) {
+  return (
     <BcspI18nProvider initialLocale="en-US">
       <SettingsPage
+        stateRevision={9}
         onConfirmUserDataReset={noop}
         onDeleteAllSavedViews={noop}
         onPrepareUserDataReset={async () => ({
@@ -83,8 +86,12 @@ function renderSettings(overrides: Partial<ComponentProps<typeof SettingsPage>> 
         settings={STORED_SETTINGS}
         {...overrides}
       />
-    </BcspI18nProvider>,
+    </BcspI18nProvider>
   );
+}
+
+function renderSettings(overrides: Partial<ComponentProps<typeof SettingsPage>> = {}) {
+  return render(settingsTree(overrides));
 }
 
 interface SavedHarnessProps {
@@ -189,6 +196,30 @@ describe('P7.3-002 local interaction lifecycle', () => {
     expect(save.disabled).toBe(false);
   });
 
+  it('keeps the newer field baseline when an earlier save receipt arrives last', async () => {
+    let finish!: (receipt: StoredSettings) => void;
+    const pending = new Promise<StoredSettings>((resolve) => { finish = resolve; });
+    const onUpdateSettings = vi.fn(async (_value: LocalSettings) => pending);
+    const view = renderSettings({ onUpdateSettings });
+    const catalog = screen.getByRole('spinbutton', { name: 'Catalog refresh interval (minutes)' }) as HTMLInputElement;
+    const interval = screen.getByRole('spinbutton', { name: 'Watch fast-lane interval (seconds)' }) as HTMLInputElement;
+    const save = screen.getByRole('button', { name: 'Save settings' }) as HTMLButtonElement;
+    const state = screen.getByText('No unsaved changes');
+    fireEvent.change(catalog, { target: { value: '64' } });
+    fireEvent.click(save);
+    expect(state.dataset.state).toBe('SAVING');
+    const newer = { revision: 6, value: { ...SETTINGS, catalogRefreshMinutes: 62, watchFastLaneSeconds: 12 } };
+    view.rerender(settingsTree({ onUpdateSettings, settings: newer }));
+    await act(async () => { finish({ revision: 5, value: { ...SETTINGS, catalogRefreshMinutes: 64 } }); });
+    expect(state.dataset.state).toBe('DIRTY');
+    expect(catalog.value).toBe('64');
+    expect(interval.value).toBe('12');
+    expect(save.disabled).toBe(false);
+    fireEvent.change(catalog, { target: { value: '62' } });
+    expect(state.dataset.state).toBe('UNCHANGED');
+    expect(save.disabled).toBe(true);
+  });
+
   it('moves focus into Settings confirmations and returns it when they close', async () => {
     renderSettings();
 
@@ -226,7 +257,7 @@ describe('P7.3-002 local interaction lifecycle', () => {
   });
 
   it('shows localized Saved-view migration fields while keeping stable IDs diagnostic-only', () => {
-    const reviewView = {
+    const reviewView: SavedViewDefinition = {
       ...VIEW,
       id: '10000000-0000-4000-8000-000000000002',
       name: 'Legacy subject view',
@@ -235,7 +266,7 @@ describe('P7.3-002 local interaction lifecycle', () => {
         rawSnapshot: { codecVersion: 2 },
         reasons: [{ stableId: 'FLT-C03', code: 'DYNAMIC_VALUE_UNAVAILABLE' }],
       },
-    } as SavedViewDefinition;
+    };
     render(<SavedHarness views={[reviewView]} />);
 
     const field = screen.getByText('Subject');

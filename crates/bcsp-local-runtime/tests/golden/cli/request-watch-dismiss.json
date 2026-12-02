@@ -1,0 +1,17 @@
+{
+  "messageId": "<uuid>",
+  "payload": {
+    "alert": {
+      "activeWatchId": "00000000-0000-4000-8000-000000001101",
+      "alertId": "00000000-0000-4000-8000-000000001103",
+      "episodeId": "00000000-0000-4000-8000-000000001102",
+      "sectionKey": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "92026"
+      }
+    },
+    "type": "DISMISS_ALERT"
+  },
+  "protocolVersion": 1
+}

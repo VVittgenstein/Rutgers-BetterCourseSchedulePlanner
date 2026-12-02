@@ -7,38 +7,57 @@ Usage:
   RBCSP.exe help [COMMAND...]
 
 Commands:
-  help                Print text help for every command, or for the command
-                      named.
-  describe            Print every command, option, exit code and error code as
-                      one JSON document.
-  version             Print the release and the version of every contract the
-                      output depends on.
-  instance status     Report whether the instance of this package is running,
-                      without starting one.
-  instance start      Make sure an instance is running, starting a headless one
-                      if none is.
-  instance stop       Ask the instance to exit in order, and wait until it has.
-  serve               Run a headless instance in this process until it exits.
-  service status      Report whether the instance's course data is ready, by
-                      term and campus.
-  catalog subjects    List the subject codes and names of a term, for
-                      --subject.
-  catalog core-codes  List the core curriculum codes of a term and what they
-                      stand for, for --core.
-  filters options     List the values a filter offers in a term: keywords,
-                      number bands, levels, instructors, locations or exam
-                      codes.
-  courses search      Search courses by filters, each with its section counts
-                      and a sample of sections with their open status.
-  courses show        Show one course: each variant with its title, credits,
-                      prerequisite and core codes, and each section with its
-                      meetings and open status.
-  sections search     Search sections by filters, each with its course,
-                      meetings, instructors and open status.
-  sections show       Show one section: its course, meetings, instructors,
-                      notes, special permission and open status.
-  open status         Report whether sections have open seats, when that was
-                      observed and how fresh it is.
+  help                 Print text help for every command, or for the command
+                       named.
+  describe             Print every command, option, exit code and error code as
+                       one JSON document.
+  version              Print the release and the version of every contract the
+                       output depends on.
+  instance status      Report whether the instance of this package is running,
+                       without starting one.
+  instance start       Make sure an instance is running, starting a headless
+                       one if none is.
+  instance stop        Ask the instance to exit in order, and wait until it
+                       has.
+  serve                Run a headless instance in this process until it exits.
+  service status       Report whether the instance's course data is ready, by
+                       term and campus.
+  catalog subjects     List the subject codes and names of a term, for
+                       --subject.
+  catalog core-codes   List the core curriculum codes of a term and what they
+                       stand for, for --core.
+  filters options      List the values a filter offers in a term: keywords,
+                       number bands, levels, instructors, locations or exam
+                       codes.
+  courses search       Search courses by filters, each with its section counts
+                       and a sample of sections with their open status.
+  courses show         Show one course: each variant with its title, credits,
+                       prerequisite and core codes, and each section with its
+                       meetings and open status.
+  sections search      Search sections by filters, each with its course,
+                       meetings, instructors and open status.
+  sections show        Show one section: its course, meetings, instructors,
+                       notes, special permission and open status.
+  open status          Report whether sections have open seats, when that was
+                       observed and how fresh it is.
+  watch list           List desired watches and their current physical state.
+  watch add            Save a watch policy for one or more sections.
+  watch remove         Remove desired watches using their current revisions.
+  watch wait           Wait for fresh evidence that any requested section is
+                       open.
+  terms pull           Request course data for a manual term in the local
+                       window.
+  history              Read the first page of episode history.
+  filters validate     Validate dynamic filters for a course search.
+  filters schema       Read the definitions of the 18 query filter fields.
+  open target          Read refresh, scheduler, breaker and freshness data for
+                       one target.
+  watch events         Stream watch events until the deadline.
+  watch ack            Acknowledge a continuous episode or all active episodes.
+  watch dismiss        Dismiss a specific alert.
+  watch resume         Resume a timed-out continuous episode.
+  watch reset-audible  Reset the audible count of an active watch.
+  settings get         Read local settings.
 
 Options follow the command, written --name value or --name=value. A repeatable
 option may be given several times and its values add up. Enumerated values
@@ -70,11 +89,12 @@ Global options (the help of each command lists the ones it accepts):
                             open-status time included; full prints the
                             instance's data unchanged. One of summary, full.
                             Default summary.
-  --max-bytes N             The largest JSON document the command writes. A
-                            longer list loses whole items from its end and says
-                            so in truncated; any other longer result fails with
-                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
-                            67108864.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
   --pretty                  Indent the JSON document.
   --utf8                    Write characters outside ASCII as UTF-8 instead of
                             \uXXXX escapes.
@@ -82,7 +102,8 @@ Global options (the help of each command lists the ones it accepts):
                             part of the interface.
 
 Output:
-  A command writes one JSON document and a line feed to stdout:
+  A JSON command ends with one result document and a line feed. watch events
+  and watch wait --stream write preceding events as JSON Lines:
   {"cliContract":1,"ok":true,"command":...,"data":...,"meta":...} on success,
   and {"cliContract":1,"ok":false,"command":...,"error":...,"meta":...} on
   failure, where error has code, retryable, hint and details. help succeeds
@@ -118,12 +139,12 @@ Exit codes:
   4  REJECTED                 Change the request: it was refused as given.
   5  NOT_FOUND                Change the key: the object it names does not
                               exist.
-  6  TEMPORARILY_UNAVAILABLE  Wait retryAfterSeconds, then repeat the same
-                              command.
-  7  WAIT_TIMEOUT             Decide whether to keep waiting. Reserved for the
-                              watch commands of a later phase.
-  8  WAIT_INTERRUPTED         Repeat the wait. Reserved for the watch commands
-                              of a later phase.
+  6  TEMPORARILY_UNAVAILABLE  Wait retryAfterSeconds when supplied. Otherwise
+                              retry later.
+  7  WAIT_TIMEOUT             Inspect the last observations and repeat the wait
+                              if needed.
+  8  WAIT_INTERRUPTED         Inspect the interruption reason before
+                              reconnecting.
 
 Typical tasks:
   See which terms the instance offers and whether their data is ready:

@@ -21,6 +21,7 @@ import type {
   FilterFieldSchemaV1,
   FilterOptionsFieldV2,
   FilterOptionsResponseV2,
+  ServiceStatus,
   FilterSchemaV1,
   FilterSerializationIssue,
   LiveOpenStateV1,
@@ -38,15 +39,16 @@ import {
 export interface FilterPanelProps {
   readonly schema: FilterSchemaV1;
   readonly discovery: CatalogDiscoveryResponseV1;
+  readonly serviceStatus?: ServiceStatus | null | undefined;
   readonly value: FilterStateV1;
   readonly onChange: (next: FilterStateV1) => void;
   readonly onSubmit: () => void;
   readonly formId?: string | undefined;
-  readonly loadOptions?: (
+  readonly loadOptions?: ((
     field: FilterOptionsFieldV2,
     query?: string,
     signal?: AbortSignal,
-  ) => Promise<FilterOptionsResponseV2>;
+  ) => Promise<FilterOptionsResponseV2>) | undefined;
   readonly disabled?: boolean;
   readonly searchAvailable?: boolean;
   readonly validationIssue?: {
@@ -254,11 +256,13 @@ function fieldSummary(
 
 function TokenListControl({
   label,
+  errorId,
   values,
   onChange,
   disabled,
   placeholder,
 }: {
+  readonly errorId?: string | undefined;
   readonly label: string;
   readonly values: readonly string[];
   readonly onChange: (values: readonly string[]) => void;
@@ -282,13 +286,15 @@ function TokenListControl({
       <div className="filter-panel__input-action">
         <input
           id={id}
+          aria-invalid={Boolean(errorId) || undefined}
+          aria-describedby={errorId}
           className="filter-panel__input"
           value={draft}
           placeholder={placeholder ?? i18n.t('filter.type_value')}
           disabled={disabled}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter') return;
+            if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
             event.preventDefault();
             add();
           }}
@@ -307,7 +313,7 @@ function TokenListControl({
         <ul className="filter-panel__token-list" aria-label={i18n.t('filter.values', { label })}>
           {values.map((value) => (
             <li key={value} className="filter-panel__token">
-              <samp>{value}</samp>
+              <span>{value}</span>
               <button
                 type="button"
                 disabled={disabled}
@@ -324,20 +330,29 @@ function TokenListControl({
   );
 }
 
+interface DictionaryObservation {
+  readonly service: FilterPanelProps['serviceStatus'];
+  readonly discovery: CatalogDiscoveryResponseV1;
+}
+
 function DictionaryPicker({
   disabled,
+  errorId,
   field,
   label,
   loadOptions,
+  observation,
   onChange,
   searchable = false,
   values,
   variant,
 }: {
+  readonly errorId?: string | undefined;
   readonly disabled: boolean;
   readonly field: FilterOptionsFieldV2;
   readonly label: string;
   readonly loadOptions?: FilterPanelProps['loadOptions'];
+  readonly observation: DictionaryObservation;
   readonly onChange: (values: readonly string[]) => void;
   readonly searchable?: boolean;
   readonly values: readonly string[];
@@ -347,44 +362,67 @@ function DictionaryPicker({
   const i18n = useBcspI18n();
   const inputId = useId();
   const listId = useId();
+  const failureId = useId();
   const [query, setQuery] = useState('');
   const [response, setResponse] = useState<FilterOptionsResponseV2 | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const keyboardNavigation = useRef(false);
+  const optionQuery = searchable ? query.trim() : undefined;
 
-  useEffect(() => {
-    if (disabled || loadOptions === undefined) {
-      setResponse(null);
+  const latestObservation = useRef(observation);
+  const retryFailed = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    latestObservation.current = observation;
+    retryFailed.current?.();
+  }, [observation]);
+
+  useLayoutEffect(() => {
+    setResponse(null);
+    setFailed(false);
+    setActiveIndex(0);
+    if (!loadOptions) {
       setLoading(false);
       return undefined;
     }
-    setResponse(null);
-    setLoading(true);
     const controller = new AbortController();
-    const timer = globalThis.setTimeout(() => {
+    const request = async () => {
+      retryFailed.current = null;
+      const startedAt = latestObservation.current;
       setFailed(false);
-      void loadOptions(field, searchable ? query : undefined, controller.signal)
-        .then((next) => {
-          if (controller.signal.aborted) return;
-          setResponse(next);
-          setActiveIndex(0);
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setFailed(true);
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setLoading(false);
-        });
-    }, searchable ? 180 : 0);
+      setLoading(true);
+      try {
+        const next = await loadOptions(field, optionQuery, controller.signal);
+        if (controller.signal.aborted) return;
+        setResponse(next);
+        setActiveIndex(0);
+        setLoading(false);
+      } catch {
+        if (controller.signal.aborted) return;
+        setFailed(true);
+        setLoading(false);
+        retryFailed.current = request;
+        // A poll or publication can arrive while a request is in flight.
+        if (startedAt !== latestObservation.current) void request();
+      }
+    };
+    setLoading(true);
+    const timer = globalThis.setTimeout(request, searchable ? 180 : 0);
     return () => {
+      retryFailed.current = null;
       controller.abort();
       globalThis.clearTimeout(timer);
     };
-  }, [disabled, field, loadOptions, query, searchable]);
+  }, [field, loadOptions, optionQuery, searchable]);
 
   const options = response?.options ?? [];
+  useEffect(() => {
+    if (keyboardNavigation.current && open && !disabled && response?.options[activeIndex]) {
+      document.getElementById(listId + '-option-' + activeIndex)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [open, disabled, response, activeIndex, listId]);
   const optionLabel = (value: string, fallback: string) => {
     if (field === 'COURSE_NUMBER_BAND') {
       const band = Number(value);
@@ -414,11 +452,13 @@ function DictionaryPicker({
         <div className="filter-panel__dictionary-input">
           <label className="filter-panel__sub-label" htmlFor={inputId}>{label}</label>
           <input
-            aria-activedescendant={open && options[activeIndex] !== undefined
+            aria-invalid={Boolean(errorId) || undefined}
+            aria-describedby={[errorId, failed && open && !disabled ? failureId : undefined].filter(Boolean).join(' ') || undefined}
+            aria-activedescendant={open && !disabled && options[activeIndex] !== undefined
               ? `${listId}-option-${activeIndex}`
               : undefined}
             aria-autocomplete="list"
-            aria-controls={listId}
+            aria-controls={open && !disabled ? listId : undefined}
             aria-expanded={open && !disabled}
             aria-haspopup="listbox"
             autoComplete="off"
@@ -430,8 +470,10 @@ function DictionaryPicker({
               setQuery(event.target.value);
               setOpen(true);
             }}
-            onFocus={() => setOpen(true)}
+            onFocus={() => { keyboardNavigation.current = false; setOpen(true); }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              keyboardNavigation.current = ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key);
               if (event.key === 'ArrowDown') {
                 event.preventDefault();
                 setOpen(true);
@@ -445,9 +487,9 @@ function DictionaryPicker({
               } else if (event.key === 'End' && open) {
                 event.preventDefault();
                 setActiveIndex(Math.max(0, options.length - 1));
-              } else if (event.key === 'Enter' && open && options[activeIndex] !== undefined) {
+              } else if (event.key === 'Enter' && open) {
                 event.preventDefault();
-                choose(options[activeIndex].value);
+                if (options[activeIndex]) choose(options[activeIndex].value);
               } else if (event.key === 'Escape') {
                 setOpen(false);
               }
@@ -459,14 +501,14 @@ function DictionaryPicker({
           />
         </div>
       ) : null}
-      <div className="filter-panel__dictionary-options" data-open={!searchable || open || undefined}>
+      <div className="filter-panel__dictionary-options" data-open={!searchable || (open && !disabled) || undefined}>
         {loading ? <p className="bcsp-field__helper" role="status">{i18n.t('filter.dictionary_loading')}</p> : null}
-        {!loading && failed ? <p className="bcsp-field__helper" role="alert">{i18n.t('filter.dictionary_error')}</p> : null}
-        {!loading && !failed && options.length === 0 ? (
+        {!loading && failed ? <p className="bcsp-field__helper" id={failureId} role="alert">{i18n.t('filter.dictionary_error')}</p> : null}
+        {!disabled && response !== null && !loading && !failed && options.length === 0 ? (
           <p className="bcsp-field__helper">{i18n.t('filter.dictionary_empty')}</p>
         ) : null}
-        {!loading && !failed && searchable ? (
-          <div aria-label={label} aria-multiselectable="true" id={listId} role="listbox">
+        {searchable ? (
+          <div aria-label={label} aria-busy={loading || undefined} aria-multiselectable="true" id={listId} role="listbox">
             {options.map((option, index) => (
               <div
                 aria-selected={values.includes(option.value)}
@@ -475,12 +517,12 @@ function DictionaryPicker({
                 id={`${listId}-option-${index}`}
                 key={option.value}
                 onMouseDown={(event) => {
-                  event.preventDefault();
-                  choose(option.value);
+                  if (event.button === 0) event.preventDefault();
                 }}
+                onClick={(event) => { if (event.button === 0) choose(option.value); }}
                 role="option"
               >
-                <span aria-hidden="true">{values.includes(option.value) ? '■' : '□'}</span>
+                <span aria-hidden="true" />
                 <span>{optionLabel(option.value, option.label)}</span>
               </div>
             ))}
@@ -515,10 +557,10 @@ function DictionaryPicker({
         <ul className="filter-panel__token-list" aria-label={i18n.t('filter.values', { label })}>
           {values.map((value) => (
             <li className="filter-panel__token" key={value}>
-              <samp>{optionLabel(
+              <span>{optionLabel(
                 value,
                 response?.options.find((option) => option.value === value)?.label ?? value,
-              )}</samp>
+              )}</span>
               <button
                 aria-label={i18n.t('filter.remove_value', { label, value })}
                 disabled={disabled}
@@ -701,14 +743,17 @@ function IncompleteToggle({
 
 function AvailabilityControl({
   value,
+  errorId,
   onChange,
   disabled,
 }: {
+  readonly errorId?: string | undefined;
   readonly value: FilterStateV1['availability'];
   readonly onChange: (value: FilterStateV1['availability']) => void;
   readonly disabled: boolean;
 }) {
   const i18n = useBcspI18n();
+  const localErrorId = useId();
   const [weekday, setWeekday] = useState<WeekdayV1>('MONDAY');
   const [start, setStart] = useState('09:00');
   const [end, setEnd] = useState('17:00');
@@ -749,6 +794,8 @@ function AvailabilityControl({
           <input
             className="filter-panel__input"
             type="time"
+            aria-invalid={Boolean(error || errorId) || undefined}
+            aria-describedby={error ? localErrorId : errorId}
             value={start}
             disabled={disabled}
             onChange={(event) => setStart(event.target.value)}
@@ -759,6 +806,8 @@ function AvailabilityControl({
           <input
             className="filter-panel__input"
             type="time"
+            aria-invalid={Boolean(error || errorId) || undefined}
+            aria-describedby={error ? localErrorId : errorId}
             value={end}
             disabled={disabled}
             onChange={(event) => setEnd(event.target.value)}
@@ -773,14 +822,14 @@ function AvailabilityControl({
           {i18n.t('filter.availability.add')}
         </button>
       </div>
-      {error === null ? null : <p className="bcsp-field__error" role="alert">{error}</p>}
+      {error === null ? null : <p className="bcsp-field__error" role="alert" id={localErrorId}>{error}</p>}
       {value.length > 0 ? (
         <ol className="filter-panel__window-list" aria-label={i18n.t('filter.availability.list')}>
           {value.map((window, index) => (
             <li key={`${window.weekday}:${window.startMinute}:${window.endMinute}`}>
-              <samp>
+              <span>
                 {optionText(window.weekday, i18n)} {timeFromMinute(window.startMinute)}–{timeFromMinute(window.endMinute)}
-              </samp>
+              </span>
               <button
                 type="button"
                 disabled={disabled}
@@ -804,7 +853,7 @@ export const FILTER_PANEL_CSS = String.raw`
    SEARCH_CONTROL_MOTION_CSS), inner scroll regions hide their scrollbar until
    hover / focus-within (spec 11.2), option groups fill their row (spec 11.1). */
 .filter-panel {
-  --bcsp-rail-strip-h: 3.25rem;
+  --bcsp-rail-strip-h: calc(var(--bcsp-control-h) + 0.75rem);
   display: grid;
   gap: 0;
   min-width: 0;
@@ -848,8 +897,8 @@ export const FILTER_PANEL_CSS = String.raw`
   grid-template-columns: auto auto minmax(0, 1fr) auto;
   gap: var(--bcsp-space-1);
   align-items: center;
-  min-height: var(--bcsp-rail-strip-h);
-  padding: 0.625rem var(--bcsp-space-4);
+  min-height: calc(var(--bcsp-control-h) + 0.75rem);
+  padding: 0.375rem var(--bcsp-space-4);
   border-bottom: 1px solid var(--bcsp-line);
   background: var(--bcsp-paper-raised);
 }
@@ -862,28 +911,31 @@ export const FILTER_PANEL_CSS = String.raw`
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
   font-weight: 400;
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
-  text-transform: none;
 }
 
 .filter-panel__active::after {
   grid-column: 2;
   grid-row: 1;
   display: inline-flex;
-  height: 1.375rem;
+  height: 1.125rem;
   align-items: center;
-  padding: 0 0.5rem;
-  border-radius: var(--bcsp-radius-pill);
+  padding: 0 0.375rem;
+  border-radius: var(--bcsp-radius-1);
   color: var(--bcsp-accent-text);
-  background: var(--bcsp-accent-tint);
+  background: transparent;
   font-size: var(--bcsp-text-micro);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   content: attr(data-count);
+  border: 1px solid var(--bcsp-accent-line);
+  font-family: var(--bcsp-font-mono);
+  font-variant-ligatures: none;
 }
 
+.filter-panel__active[data-count='0'] { column-gap: 0.5rem; }
+.filter-panel__active[data-count='0'] .filter-panel__active-title { color: var(--bcsp-ink-2); font-weight: 600; }
 .filter-panel__active[data-count='0']::after { display: none; }
 
 .filter-panel__active > .bcsp-action {
@@ -892,17 +944,15 @@ export const FILTER_PANEL_CSS = String.raw`
   justify-self: end;
 }
 
-.filter-panel__chips,
-.filter-panel__empty {
-  grid-column: 1 / -1;
-  grid-row: 2;
-}
+.filter-panel__chips { grid-column: 1 / -1; grid-row: 2; }
 
 .filter-panel__empty {
+  grid-column: 2 / -1;
+  grid-row: 1;
   margin: 0;
   color: var(--bcsp-ink-muted);
-  font-size: var(--bcsp-text-body);
-  line-height: var(--bcsp-lh-body);
+  font-size: var(--bcsp-text-meta);
+  line-height: var(--bcsp-lh-meta);
 }
 
 .filter-panel__chips {
@@ -940,7 +990,7 @@ export const FILTER_PANEL_CSS = String.raw`
   gap: 0.25rem;
   padding: 0 0.25rem 0 0.75rem;
   border: 0;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink-2);
   background: var(--bcsp-surface-2);
   font-family: var(--bcsp-font-sans);
@@ -959,7 +1009,6 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__chip-label strong {
   color: var(--bcsp-ink);
   font-weight: 600;
-  text-transform: none;
 }
 
 .filter-panel__chip-label strong::after { content: ': '; }
@@ -976,7 +1025,7 @@ export const FILTER_PANEL_CSS = String.raw`
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink-muted);
   background: transparent;
   font-family: var(--bcsp-font-sans);
@@ -985,12 +1034,7 @@ export const FILTER_PANEL_CSS = String.raw`
   cursor: pointer;
 }
 
-.filter-panel__token button {
-  width: 1.75rem;
-  height: 1.75rem;
-}
-
-/* 44px hit box around the 32px glyph: chips keep 12px gaps, so extensions never overlap. */
+/* Extend the remove target into the gap between adjacent chips. */
 .filter-panel__chip button::before,
 .filter-panel__token button::before,
 .filter-panel__window-list button::before {
@@ -1002,11 +1046,11 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__chip button:disabled,
 .filter-panel__token button:disabled,
 .filter-panel__window-list button:disabled {
-  color: var(--bcsp-ink-faint);
+  color: var(--bcsp-ink-disabled);
   cursor: not-allowed;
 }
 
-.filter-panel__chip--target { background: var(--bcsp-accent-tint); }
+.filter-panel__chip--target { background: var(--bcsp-surface-2); }
 
 .filter-panel__chip-pin {
   display: inline-flex;
@@ -1022,12 +1066,12 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__chip-pin::before {
   width: 0.375rem;
   height: 0.375rem;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   background: currentColor;
   content: '';
 }
 
-.filter-panel__token samp {
+.filter-panel__token > :first-child {
   padding: 0.25rem 0;
   font-size: var(--bcsp-text-data);
   font-variant-numeric: tabular-nums;
@@ -1057,37 +1101,39 @@ export const FILTER_PANEL_CSS = String.raw`
   top: var(--bcsp-rail-strip-h);
   z-index: var(--bcsp-z-sticky-sub);
   display: flex;
-  height: 2.5rem;
+  height: min(var(--bcsp-control-h), 2.5rem);
   align-items: center;
   justify-content: space-between;
   gap: var(--bcsp-space-2);
   padding: 0 var(--bcsp-space-4);
-  border-block: 1px solid var(--bcsp-line-soft);
-  background: var(--bcsp-surface-2);
+  background: var(--bcsp-paper-raised);
+  border-top: 1px solid var(--bcsp-line);
 }
 
 .filter-panel__group-title {
   margin: 0;
   font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-subtitle);
+  font-size: var(--bcsp-text-meta);
   font-weight: 600;
-  letter-spacing: 0;
-  line-height: var(--bcsp-lh-subtitle);
-  text-transform: none;
+  line-height: var(--bcsp-lh-meta);
+  color: var(--bcsp-ink-2);
 }
 
 .filter-panel__group-count {
   display: inline-flex;
-  height: 1.375rem;
+  height: 1.125rem;
   align-items: center;
-  padding: 0 0.5rem;
-  border-radius: var(--bcsp-radius-pill);
+  padding: 0 0.375rem;
+  border-radius: var(--bcsp-radius-1);
   color: var(--bcsp-accent-text);
-  background: var(--bcsp-accent-tint);
+  background: transparent;
   font-size: var(--bcsp-text-micro);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  border: 1px solid var(--bcsp-accent-line);
+  font-family: var(--bcsp-font-mono);
+  font-variant-ligatures: none;
 }
 
 .filter-panel__group[data-count='0'] .filter-panel__group-count { display: none; }
@@ -1114,8 +1160,9 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__row[data-filter-error='true'] {
   margin-inline: -0.75rem;
   padding-inline: 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--bcsp-radius-2);
   background: var(--bcsp-danger-tint);
+  --bcsp-ink-muted: var(--bcsp-ink-2);
 }
 
 .filter-panel__legend {
@@ -1127,12 +1174,11 @@ export const FILTER_PANEL_CSS = String.raw`
 }
 
 .filter-panel__label {
-  color: var(--bcsp-ink);
+  color: var(--bcsp-ink-2);
   font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-body);
+  font-size: var(--bcsp-text-meta);
   font-weight: 600;
-  letter-spacing: 0;
-  line-height: 1.25rem;
+  line-height: var(--bcsp-lh-meta);
 }
 
 .filter-panel__control {
@@ -1161,10 +1207,10 @@ export const FILTER_PANEL_CSS = String.raw`
   align-items: center;
   justify-content: center;
   margin-top: 0.0625rem;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-1);
   color: var(--bcsp-accent-ink);
-  background: var(--bcsp-danger);
-  font-size: 0.6875rem;
+  background: var(--bcsp-danger-fill);
+  font-size: var(--bcsp-text-micro);
   font-weight: 600;
   line-height: 1;
   content: '!';
@@ -1175,13 +1221,13 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__select {
   width: 100%;
   height: var(--bcsp-control-h);
-  padding: 0 0.75rem;
+  padding: 0 0.5rem;
   border: 1px solid var(--bcsp-line-strong);
   border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink);
-  background: var(--bcsp-paper-raised);
+  background: var(--bcsp-field);
   font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-body);
+  font-size: var(--bcsp-text-input);
   line-height: 1.25rem;
 }
 
@@ -1190,15 +1236,16 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__input:focus-visible,
 .filter-panel__select:focus-visible {
   border-color: var(--bcsp-focus);
-  outline-offset: 0;
+  outline-offset: 1px;
 }
 
 .filter-panel__input:disabled,
 .filter-panel__select:disabled {
-  color: var(--bcsp-ink-muted);
-  background: var(--bcsp-surface-3);
+  color: var(--bcsp-ink-disabled);
+  background: transparent;
   cursor: not-allowed;
   opacity: 1;
+  border-color: var(--bcsp-line);
 }
 
 [data-filter-error='true'] .filter-panel__input,
@@ -1226,6 +1273,7 @@ export const FILTER_PANEL_CSS = String.raw`
   transform: translateY(-70%) rotate(45deg);
   pointer-events: none;
   content: '';
+  color: var(--bcsp-ink-muted);
 }
 
 /* Search-style inputs: the magnifier is drawn on the wrapper, no image assets. */
@@ -1242,12 +1290,12 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__dictionary-input::before,
 .filter-panel__subject-search > label::before {
   position: absolute;
-  bottom: 1.125rem;
+  bottom: calc(var(--bcsp-control-h) / 2 - 0.125rem);
   left: 0.875rem;
   width: 0.5rem;
   height: 0.5rem;
   border: 1.5px solid var(--bcsp-ink-muted);
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   pointer-events: none;
   content: '';
 }
@@ -1255,7 +1303,7 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__dictionary-input::after,
 .filter-panel__subject-search > label::after {
   position: absolute;
-  bottom: 0.9375rem;
+  bottom: calc(var(--bcsp-control-h) / 2 - 0.3125rem);
   left: 1.4375rem;
   width: 0.3125rem;
   height: 1.5px;
@@ -1272,9 +1320,7 @@ export const FILTER_PANEL_CSS = String.raw`
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
   font-weight: 400;
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
-  text-transform: none;
 }
 
 .filter-panel__input-action {
@@ -1300,24 +1346,24 @@ export const FILTER_PANEL_CSS = String.raw`
   justify-content: center;
   gap: var(--bcsp-space-1);
   padding: 0 0.75rem;
-  border: 1px solid var(--bcsp-line-strong);
+  border: 1px solid var(--bcsp-line-control);
   border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink);
-  background: var(--bcsp-paper-raised);
+  background: var(--bcsp-surface-2);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-body);
-  font-weight: 600;
-  letter-spacing: 0;
+  font-weight: 400;
   line-height: 1.25rem;
-  text-transform: none;
   white-space: nowrap;
   cursor: pointer;
 }
 
+.filter-panel__minor-action:active:not(:disabled) { background: var(--bcsp-surface-3); }
+
 .filter-panel__minor-action:disabled {
-  color: var(--bcsp-ink-muted);
+  color: var(--bcsp-ink-disabled);
   border-color: var(--bcsp-line);
-  background: var(--bcsp-surface-3);
+  background: transparent;
   cursor: not-allowed;
 }
 
@@ -1350,20 +1396,21 @@ export const FILTER_PANEL_CSS = String.raw`
   min-height: var(--bcsp-control-h);
   align-items: center;
   gap: 0.625rem;
-  padding: 0.375rem 0.625rem;
+  padding: 0.125rem 0.5rem;
   border-radius: var(--bcsp-radius-2);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-body);
   line-height: 1.25rem;
   cursor: pointer;
+  color: var(--bcsp-ink-2);
 }
 
 .filter-panel__check input {
-  width: 1.125rem;
-  height: 1.125rem;
+  width: var(--bcsp-check-size);
+  height: var(--bcsp-check-size);
   flex: none;
   margin: 0;
-  accent-color: var(--bcsp-accent);
+  accent-color: var(--bcsp-accent-text);
 }
 
 .filter-panel__check > span {
@@ -1372,7 +1419,7 @@ export const FILTER_PANEL_CSS = String.raw`
 }
 
 .filter-panel__check input:checked + span { font-weight: 600; }
-.filter-panel__check:has(input:checked) { background: var(--bcsp-surface-selected); }
+.filter-panel__check:has(input:checked) { color: var(--bcsp-ink); }
 
 .filter-panel__check:has(input:focus-visible) {
   z-index: 1;
@@ -1381,7 +1428,7 @@ export const FILTER_PANEL_CSS = String.raw`
 }
 
 .filter-panel__check:has(input:disabled) {
-  color: var(--bcsp-ink-muted);
+  color: var(--bcsp-ink-disabled);
   cursor: not-allowed;
 }
 
@@ -1397,17 +1444,17 @@ export const FILTER_PANEL_CSS = String.raw`
   line-height: var(--bcsp-lh-meta);
 }
 
-/* Choice pills (fields 06 / 11 / 12 / 13): borderless surface-2 pills, checked -> accent tint. */
+/* Multi-select rows */
 .filter-panel__checks--pills .filter-panel__check {
   flex: 1 1 7rem;
-  padding: 0.375rem 0.875rem;
-  border: 1px solid transparent;
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-surface-2);
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--bcsp-line-control);
+  border-radius: var(--bcsp-radius-2);
+  background: transparent;
 }
 
 .filter-panel__checks--pills .filter-panel__check:has(input:checked) {
-  border-color: var(--bcsp-accent-tint-strong);
+  border-color: var(--bcsp-accent-line);
   color: var(--bcsp-ink);
   background: var(--bcsp-accent-tint);
 }
@@ -1416,15 +1463,15 @@ export const FILTER_PANEL_CSS = String.raw`
 .filter-panel__checks[role='radiogroup'] .filter-panel__check {
   flex: 1 1 10rem;
   align-items: flex-start;
-  padding: 0.75rem 0.875rem;
-  border: 1px solid var(--bcsp-line-strong);
+  padding: var(--bcsp-space-2) 0.5rem;
+  border: 1px solid var(--bcsp-line-control);
   border-radius: var(--bcsp-radius-3);
 }
 
 .filter-panel__checks[role='radiogroup'] .filter-panel__check input { margin-top: 0.0625rem; }
 
 .filter-panel__checks[role='radiogroup'] .filter-panel__check:has(input:checked) {
-  border-color: var(--bcsp-accent-text);
+  border-color: var(--bcsp-accent-line);
   color: var(--bcsp-ink);
   background: var(--bcsp-accent-tint);
 }
@@ -1460,7 +1507,7 @@ export const FILTER_PANEL_CSS = String.raw`
   line-height: var(--bcsp-lh-meta);
 }
 
-/* ---- Subject / core lists: 44px rows inside a scroll region ---- */
+/* Subject and core lists */
 .filter-panel__subject-picker {
   display: grid;
   gap: var(--bcsp-space-2);
@@ -1545,7 +1592,7 @@ export const FILTER_PANEL_CSS = String.raw`
   z-index: var(--bcsp-z-popover);
   margin-top: 0.25rem;
   padding: 0.25rem 0.5rem 0.25rem 0.25rem;
-  border: 1px solid var(--bcsp-line);
+  border: 1px solid var(--bcsp-line-control);
   border-radius: var(--bcsp-radius-3);
   background: var(--bcsp-paper-raised);
   box-shadow: var(--bcsp-elev-2);
@@ -1559,7 +1606,7 @@ export const FILTER_PANEL_CSS = String.raw`
   gap: 0.625rem;
   min-height: var(--bcsp-control-h);
   align-items: center;
-  padding: 0.375rem 0.625rem;
+  padding: 0.125rem 0.5rem;
   border-radius: var(--bcsp-radius-2);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-body);
@@ -1578,8 +1625,6 @@ export const FILTER_PANEL_CSS = String.raw`
   border-radius: var(--bcsp-radius-1);
   color: transparent;
   background: var(--bcsp-paper-raised);
-  font-size: 0;
-  line-height: 0;
 }
 
 .filter-panel__dictionary-option > span:last-child { overflow-wrap: anywhere; }
@@ -1590,15 +1635,15 @@ export const FILTER_PANEL_CSS = String.raw`
 }
 
 .filter-panel__dictionary-option[aria-selected='true'] > span:first-child {
-  border-color: var(--bcsp-accent);
-  background: var(--bcsp-accent);
+  border-color: var(--bcsp-accent-text);
+  background: var(--bcsp-accent-text);
 }
 
 .filter-panel__dictionary-option[aria-selected='true'] > span:first-child::after {
   width: 0.25rem;
   height: 0.5rem;
-  border-right: 2px solid var(--bcsp-accent-ink);
-  border-bottom: 2px solid var(--bcsp-accent-ink);
+  border-right: 2px solid var(--bcsp-paper);
+  border-bottom: 2px solid var(--bcsp-paper);
   transform: translateY(-1px) rotate(45deg);
   content: '';
 }
@@ -1616,22 +1661,31 @@ export const FILTER_PANEL_CSS = String.raw`
   height: 0;
 }
 
-.filter-panel__subject-list:hover,
 .filter-panel__subject-list:focus-within,
-.filter-panel__dictionary-options:hover,
 .filter-panel__dictionary-options:focus-within,
-.filter-panel__chips:hover,
 .filter-panel__chips:focus-within {
   scrollbar-width: thin;
   scrollbar-color: var(--bcsp-line-strong) transparent;
 }
 
-.filter-panel__subject-list:hover::-webkit-scrollbar,
+@media (hover: hover) and (pointer: fine) {
+  .filter-panel__subject-list:hover,
+  .filter-panel__dictionary-options:hover,
+  .filter-panel__chips:hover {
+    scrollbar-width: thin;
+    scrollbar-color: var(--bcsp-line-strong) transparent;
+  }
+}
+
 .filter-panel__subject-list:focus-within::-webkit-scrollbar,
-.filter-panel__dictionary-options:hover::-webkit-scrollbar,
 .filter-panel__dictionary-options:focus-within::-webkit-scrollbar,
-.filter-panel__chips:hover::-webkit-scrollbar,
 .filter-panel__chips:focus-within::-webkit-scrollbar { width: 8px; }
+
+@media (hover: hover) and (pointer: fine) {
+  .filter-panel__subject-list:hover::-webkit-scrollbar,
+  .filter-panel__dictionary-options:hover::-webkit-scrollbar,
+  .filter-panel__chips:hover::-webkit-scrollbar { width: 8px; }
+}
 
 .filter-panel__subject-list::-webkit-scrollbar-thumb,
 .filter-panel__dictionary-options::-webkit-scrollbar-thumb,
@@ -1693,12 +1747,12 @@ export const FILTER_PANEL_CSS = String.raw`
   align-items: center;
   gap: 0.25rem;
   padding: 0 0.25rem 0 0.75rem;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink-2);
   background: var(--bcsp-surface-2);
 }
 
-.filter-panel__window-list samp {
+.filter-panel__window-list li > span {
   font-size: var(--bcsp-text-data);
   font-variant-numeric: tabular-nums;
 }
@@ -1710,14 +1764,12 @@ export const FILTER_PANEL_CSS = String.raw`
   align-items: center;
   padding: 0 0.625rem;
   border: 0;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink-2);
   background: transparent;
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
   font-weight: 600;
-  letter-spacing: 0;
-  text-transform: none;
   cursor: pointer;
 }
 
@@ -1734,42 +1786,41 @@ export const FILTER_PANEL_CSS = String.raw`
   line-height: var(--bcsp-lh-meta);
 }
 
+@media (pointer: fine) {
+  .filter-panel__row { padding-block: 0.375rem 0.625rem; }
+  .filter-panel__chip, .filter-panel__token { min-height: 1.5rem; }
+  .filter-panel__chip button, .filter-panel__token button { width: 1.25rem; height: 1.25rem; }
+  .filter-panel__chip button::before, .filter-panel__token button::before { inset: -0.125rem; }
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .filter-panel__check:hover:not(:has(input:disabled)):not(:has(input:checked)) { background: var(--bcsp-surface-2); }
-  .filter-panel__checks--pills .filter-panel__check:hover:not(:has(input:disabled)):not(:has(input:checked)) { background: var(--bcsp-surface-3); }
+  .filter-panel__dictionary-option[aria-selected='true']:hover,
+  .filter-panel__checks--pills .filter-panel__check:has(input:checked):hover,
+  .filter-panel__checks[role='radiogroup'] .filter-panel__check:has(input:checked):hover {
+    --bcsp-focus: var(--bcsp-accent-text);
+    --bcsp-ink-muted: var(--bcsp-ink-2);
+    background: var(--bcsp-accent-tint-strong);
+  }
+  .filter-panel__check:hover:not(:has(input:disabled)):not(:has(input:checked)) { background: var(--bcsp-hover-soft); }
+  .filter-panel__checks--pills .filter-panel__check:hover:not(:has(input:disabled)):not(:has(input:checked)) { background: var(--bcsp-hover-soft); }
   .filter-panel__chip button:hover:not(:disabled),
   .filter-panel__token button:hover:not(:disabled),
   .filter-panel__window-list button:hover:not(:disabled) {
     color: var(--bcsp-accent-text);
     background: var(--bcsp-accent-tint);
   }
-  .filter-panel__minor-action:hover:not(:disabled) {
-    border-color: var(--bcsp-ink-muted);
-    background: var(--bcsp-surface-2);
+  .filter-panel__minor-action:hover:not(:disabled):not(:active) {
+    border-color: var(--bcsp-line-control);
+    background: var(--bcsp-control-hover);
   }
-  .filter-panel__clear-choice:hover:not(:disabled) {
+  .filter-panel__clear-choice:hover:not(:disabled):not(:active) {
+    background: var(--bcsp-hover);
     border-color: transparent;
     color: var(--bcsp-ink);
   }
-  .filter-panel__dictionary-option:hover:not([aria-selected='true']) { background: var(--bcsp-surface-2); }
+  .filter-panel__dictionary-option:hover:not([aria-selected='true']) { background: var(--bcsp-hover-soft); }
   .filter-panel__input:hover:not(:disabled):not(:focus-visible),
   .filter-panel__select:hover:not(:disabled):not(:focus-visible) { border-color: var(--bcsp-ink-muted); }
-}
-
-/* CJK floor: meta text never drops below 13px. */
-[data-bcsp-locale='zh-CN'] .filter-panel__active-title,
-[data-bcsp-locale='zh-CN'] .filter-panel__chip,
-[data-bcsp-locale='zh-CN'] .filter-panel__token,
-[data-bcsp-locale='zh-CN'] .filter-panel__sub-label,
-[data-bcsp-locale='zh-CN'] .filter-panel__subject-count,
-[data-bcsp-locale='zh-CN'] .filter-panel__validation-error,
-[data-bcsp-locale='zh-CN'] .filter-panel__check--explained small,
-[data-bcsp-locale='zh-CN'] .filter-panel__incomplete small,
-[data-bcsp-locale='zh-CN'] .filter-panel__footer-note,
-[data-bcsp-locale='zh-CN'] .filter-panel__group-count,
-[data-bcsp-locale='zh-CN'] .filter-panel__active::after {
-  font-size: 0.8125rem;
-  line-height: 1.25rem;
 }
 
 @container (max-width: 20rem) {
@@ -1796,11 +1847,13 @@ export function FilterPanel({
   onSubmit,
   formId,
   loadOptions,
+  serviceStatus,
   disabled = false,
   searchAvailable = true,
   validationIssue,
 }: FilterPanelProps) {
   const i18n = useBcspI18n();
+  const dictionaryObservation = useMemo(() => ({ service: serviceStatus, discovery }), [serviceStatus, discovery]);
   const formRef = useRef<HTMLFormElement>(null);
   const activeStripRef = useRef<HTMLElement>(null);
   const groupIdBase = useId();
@@ -1866,6 +1919,7 @@ export function FilterPanel({
     isMessageKey(field.i18nKey) ? i18n.t(field.i18nKey) : field.stableId;
 
   const subjectOptions = useMemo(() => {
+    if (!searchAvailable) return [];
     const subjects = new Map<string, string>();
     for (const subject of discovery.subjects) {
       if (value.term !== null && subject.target.term !== value.term) continue;
@@ -1878,7 +1932,7 @@ export function FilterPanel({
       query.length === 0
       || code.toLocaleLowerCase(i18n.locale).includes(query)
       || label.toLocaleLowerCase(i18n.locale).includes(query));
-  }, [discovery.subjects, i18n.locale, subjectQuery, value.campuses, value.term]);
+  }, [discovery.subjects, i18n.locale, searchAvailable, subjectQuery, value.campuses, value.term]);
   const selectedCoreTargets = useMemo(() => value.term === null
     ? []
     : value.campuses.map((campus) => `${value.term}\u0000${campus}`),
@@ -1959,6 +2013,7 @@ export function FilterPanel({
   });
 
   const controlFor = (field: FilterFieldSchemaV1): ReactNode => {
+    const errorId = invalidField?.stableId === field.stableId ? 'filter-panel-error-' + field.stableId : undefined;
     const label = labelFor(field);
     switch (field.requestField) {
       case 'term':
@@ -1983,7 +2038,7 @@ export function FilterPanel({
                 {i18n.t('filter.subject_count', { count: i18n.formatNumber(subjectOptions.length) })}
               </output>
             </div>
-            <div className="filter-panel__subject-list">
+            <div className="filter-panel__subject-list" tabIndex={disabled && subjectOptions.length > 0 ? 0 : undefined}>
               {subjectOptions.length === 0 ? (
                 <p className="bcsp-field__helper" role={!searchAvailable ? 'status' : undefined}>
                   {i18n.t(!searchAvailable ? 'filter.apply_scope_first' : 'filter.subject_empty')}
@@ -2007,25 +2062,27 @@ export function FilterPanel({
           </div>
         );
       case 'keywords':
-        return <DictionaryPicker disabled={disabled} field="KEYWORD" label={label}
-          loadOptions={loadOptions} searchable values={value.keywords}
+        return <DictionaryPicker errorId={errorId} disabled={disabled} field="KEYWORD" label={label}
+          loadOptions={loadOptions} observation={dictionaryObservation} searchable values={value.keywords}
           onChange={(next) => update('keywords', next)} />;
       case 'courseNumberBands':
         return <DictionaryPicker disabled={disabled} field="COURSE_NUMBER_BAND" label={label}
-          loadOptions={loadOptions} values={value.courseNumberBands.map(String)}
+          loadOptions={loadOptions} observation={dictionaryObservation} values={value.courseNumberBands.map(String)}
           onChange={(next) => update('courseNumberBands', next
             .map((entry) => Number(entry))
             .filter((entry) => Number.isSafeInteger(entry) && entry >= 0 && entry % 100 === 0)
             .sort((left, right) => left - right))} />;
       case 'levels':
         return <DictionaryPicker disabled={disabled} field="COURSE_LEVEL" label={label}
-          loadOptions={loadOptions} values={value.levels} variant="pills"
+          loadOptions={loadOptions} observation={dictionaryObservation} values={value.levels} variant="pills"
           onChange={(next) => update('levels', next)} />;
       case 'credits':
         return (
           <div className="filter-panel__credit-range">
             <label><span className="filter-panel__sub-label">{i18n.t('filter.minimum_credits')}</span>
               <input className="filter-panel__input" type="number" min="0" step="0.01"
+                aria-invalid={Boolean(errorId) || undefined}
+                aria-describedby={errorId}
                 value={formatCredit(value.credits?.minimumHundredths ?? null)} disabled={disabled}
                 onChange={(event) => {
                   const minimumHundredths = parseCredit(event.target.value);
@@ -2036,6 +2093,8 @@ export function FilterPanel({
             </label>
             <label><span className="filter-panel__sub-label">{i18n.t('filter.maximum_credits')}</span>
               <input className="filter-panel__input" type="number" min="0" step="0.01"
+                aria-invalid={Boolean(errorId) || undefined}
+                aria-describedby={errorId}
                 value={formatCredit(value.credits?.maximumHundredths ?? null)} disabled={disabled}
                 onChange={(event) => {
                   const maximumHundredths = parseCredit(event.target.value);
@@ -2114,7 +2173,7 @@ export function FilterPanel({
           value={value.prerequisite}
         />;
       case 'sectionIndexes':
-        return <TokenListControl label={i18n.t('filter.section_indexes')} values={value.sectionIndexes}
+        return <TokenListControl errorId={errorId} label={i18n.t('filter.section_indexes')} values={value.sectionIndexes}
           onChange={(next) => update('sectionIndexes', next)} disabled={disabled} placeholder={i18n.t('filter.five_digits')} />;
       case 'openStatuses':
         return <CheckboxSet label={label} options={OPEN_STATES} values={value.openStatuses} variant="pills"
@@ -2138,10 +2197,10 @@ export function FilterPanel({
         </div>;
       case 'instructors':
         return <DictionaryPicker disabled={disabled} field="INSTRUCTOR" label={label}
-          loadOptions={loadOptions} searchable values={value.instructors}
+          loadOptions={loadOptions} observation={dictionaryObservation} searchable values={value.instructors}
           onChange={(next) => update('instructors', next)} />;
       case 'availability':
-        return <AvailabilityControl value={value.availability}
+        return <AvailabilityControl errorId={errorId} value={value.availability}
           onChange={(next) => update('availability', next)} disabled={disabled} />;
       case 'meetingLocations':
         // One behaviour: every meeting the student travels to must be in the
@@ -2149,14 +2208,14 @@ export function FilterPanel({
         return (
           <div className="filter-panel__control">
             <DictionaryPicker disabled={disabled} field="MEETING_LOCATION" label={label}
-              loadOptions={loadOptions} values={value.meetingLocations.locations}
+              loadOptions={loadOptions} observation={dictionaryObservation} values={value.meetingLocations.locations}
               onChange={(locations) => update('meetingLocations', { ...value.meetingLocations, locations })} />
             <p className="bcsp-field__helper">{i18n.t('filter.meeting_location_helper')}</p>
           </div>
         );
       case 'examCodes':
         return <DictionaryPicker disabled={disabled} field="EXAM_CODE" label={label}
-          loadOptions={loadOptions} values={value.examCodes}
+          loadOptions={loadOptions} observation={dictionaryObservation} values={value.examCodes}
           onChange={(next) => update('examCodes', next)} />;
       case 'permission':
         return <EnumSelect<PermissionFilterV1> label={label} value={value.permission}
@@ -2209,8 +2268,16 @@ export function FilterPanel({
 
   return (
     <>
-      <style data-bcsp-filter-panel="">{FILTER_PANEL_CSS}</style>
-      <form ref={formRef} id={formId} className="filter-panel" aria-label={i18n.t('filter.form_label')} onSubmit={submit}>
+      <style data-bcsp-filter-panel="" href="bcsp-filter-panel" precedence="bcsp">{FILTER_PANEL_CSS}</style>
+      <form ref={formRef} id={formId} className="filter-panel" aria-label={i18n.t('filter.form_label')} onSubmit={submit}
+        onKeyDown={(event) => {
+          if (event.key !== 'Enter' || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          const input = event.target;
+          if (input instanceof HTMLInputElement && ['text', 'search', 'number'].includes(input.type)) {
+            event.preventDefault();
+            event.currentTarget.requestSubmit();
+          }
+        }}>
         <fieldset
           aria-busy={disabled && searchAvailable ? true : undefined}
           className="filter-panel__gate"
@@ -2232,7 +2299,7 @@ export function FilterPanel({
                   <li className={`filter-panel__chip${target ? ' filter-panel__chip--target' : ''}`}
                     key={field.stableId} data-filter-chip={field.stableId}>
                     <span className="filter-panel__chip-label"><strong>{labelFor(field)}</strong>{summary}</span>
-                    {target ? <span className="filter-panel__chip-pin" aria-label={i18n.t('filter.target_preserved')}>
+                    {target ? <span className="filter-panel__chip-pin" role="img" aria-label={i18n.t('filter.target_preserved')}>
                       {i18n.t('filter.target_tag')}
                     </span> : (
                       <button type="button" disabled={disabled}
@@ -2245,10 +2312,11 @@ export function FilterPanel({
               })}
             </ul>
           )}
-          <button className="bcsp-action bcsp-action--quiet" type="button"
-            disabled={disabled || clearable.length === 0} onClick={clearAll}>
-            {i18n.t('action.clear_filters')}
-          </button>
+          {clearable.length > 0 ? (
+            <button className="bcsp-action bcsp-action--quiet" type="button" disabled={disabled} onClick={clearAll}>
+              {i18n.t('action.clear_filters')}
+            </button>
+          ) : null}
         </section>
 
         <div className="filter-panel__grid" data-filter-fields="03-18">
@@ -2268,7 +2336,7 @@ export function FilterPanel({
               >
                 <div className="filter-panel__group-head">
                   <h4 className="filter-panel__group-title" id={titleId}>{i18n.t(group.titleKey)}</h4>
-                  <span
+                  <span role="group"
                     aria-label={i18n.t('filter.group.active_count', { count: i18n.formatNumber(activeInGroup) })}
                     className="filter-panel__group-count"
                   >

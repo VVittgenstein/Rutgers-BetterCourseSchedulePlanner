@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "actionCount": 2,
+      "audibleCount": 0,
+      "episodeId": "<uuid>",
+      "firstObservedAt": "<time>",
+      "lastObservedAt": "<time>",
+      "mode": "CONTINUOUS",
+      "observationCount": 1,
+      "section": "<term>/NB/10002",
+      "state": "CLOSED"
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 1
+}

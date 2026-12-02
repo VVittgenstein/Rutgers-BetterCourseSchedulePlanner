@@ -218,11 +218,21 @@ impl EngineCorpus<'_> {
     fn for_each_group<'corpus>(
         &'corpus self,
         active_targets: &[TermCampusKey],
+        text_hits: Option<&TextHitPlan>,
         mut visitor: impl FnMut(&'corpus bcsp_contracts::NormalizedCourseGroupV1),
     ) {
-        match self {
-            Self::Built(corpus) => corpus.groups().for_each(&mut visitor),
-            Self::Prepared(corpus) => {
+        match (self, text_hits) {
+            (Self::Built(corpus), _) => corpus.groups().for_each(visitor),
+            (Self::Prepared(corpus), Some(plan)) => {
+                for key in plan.hit_groups() {
+                    visitor(
+                        corpus
+                            .group(key)
+                            .expect("validated hit belongs to an active group"),
+                    );
+                }
+            }
+            (Self::Prepared(corpus), None) => {
                 corpus.for_each_group_in_targets(active_targets, visitor);
             }
         }
@@ -258,11 +268,20 @@ impl EngineCorpus<'_> {
     fn for_each_section<'corpus>(
         &'corpus self,
         active_targets: &[TermCampusKey],
+        text_hits: Option<&TextHitPlan>,
         mut visitor: impl FnMut(&'corpus bcsp_contracts::NormalizedSectionV1),
     ) {
-        match self {
-            Self::Built(corpus) => corpus.sections().for_each(&mut visitor),
-            Self::Prepared(corpus) => {
+        match (self, text_hits) {
+            (Self::Built(corpus), _) => corpus.sections().for_each(visitor),
+            (Self::Prepared(corpus), Some(plan)) => {
+                for key in plan.hit_keys() {
+                    let variant = corpus
+                        .variant(key)
+                        .expect("validated hit names an active variant");
+                    corpus.sections_for(variant).for_each(&mut visitor);
+                }
+            }
+            (Self::Prepared(corpus), None) => {
                 corpus.for_each_section_in_targets(active_targets, visitor);
             }
         }
@@ -281,7 +300,7 @@ impl EngineCorpus<'_> {
     ) -> Vec<&bcsp_contracts::NormalizedSectionV1> {
         match self {
             Self::Built(corpus) => corpus.sections_for(variant),
-            Self::Prepared(corpus) => corpus.sections_for(variant),
+            Self::Prepared(corpus) => corpus.sections_for(variant).collect(),
         }
     }
 
@@ -431,60 +450,63 @@ impl<'a> QueryEngine<'a> {
         let mut candidates = Vec::new();
         let predicate_started = Instant::now();
 
-        self.corpus.for_each_group(&self.active_targets, |group| {
-            if !self.group_is_active(&group.key) {
-                return;
-            }
-            let exact_identifier = exact_course_identifier(filters, &group.key);
-            let mut variant_evaluations = Vec::new();
-            let mut best_rank = u32::MAX;
-            let mut title = None::<&str>;
-
-            for variant in self.corpus.variants_for(group) {
-                let course =
-                    evaluate_course_filter_matches(&group.key, variant, filters, text_hits);
-                let (section_witness, section_admitted) = if section_filters_active {
-                    let sections = self.corpus.sections_for(variant);
-                    let admitted = sections
-                        .into_iter()
-                        .map(|section| self.section_evaluation(section, filters))
-                        .filter(|evaluated| evaluated.admitted)
-                        .map(|evaluated| evaluated.evaluation)
-                        .collect::<Vec<_>>();
-                    if admitted.is_empty() {
-                        (PredicateEvaluation::no_match("section.witness"), false)
-                    } else {
-                        (or_active(admitted), true)
-                    }
-                } else {
-                    (PredicateEvaluation::matched(), true)
-                };
-                let variant_evaluation = and_all([course.evaluation.clone(), section_witness]);
-                if course.admitted && section_admitted {
-                    if let Some(rank) = text_hits.and_then(|plan| plan.rank(&variant.key)) {
-                        best_rank = best_rank.min(rank);
-                    }
-                    if let Some(candidate) =
-                        known_string(&variant.title).filter(|value| !value.is_empty())
-                        && title.is_none_or(|current| candidate < current)
-                    {
-                        title = Some(candidate);
-                    }
-                    variant_evaluations.push(variant_evaluation);
+        self.corpus
+            .for_each_group(&self.active_targets, text_hits, |group| {
+                if !self.group_is_active(&group.key) {
+                    return;
                 }
-            }
+                let exact_identifier = exact_course_identifier(filters, &group.key);
+                let mut variant_evaluations = Vec::new();
+                let mut best_rank = u32::MAX;
+                let mut title = None::<&str>;
 
-            let group_evaluation = or_nonempty(variant_evaluations, "variant.witness");
-            if group_evaluation.outcome() != MatchOutcome::NoMatch {
-                candidates.push(CourseCandidate {
-                    group,
-                    evaluation: group_evaluation,
-                    exact_identifier,
-                    best_rank,
-                    title,
-                });
-            }
-        });
+                for variant in self.corpus.variants_for(group) {
+                    let course =
+                        evaluate_course_filter_matches(&group.key, variant, filters, text_hits);
+                    if !course.admitted {
+                        continue;
+                    }
+                    let (section_witness, section_admitted) = if section_filters_active {
+                        let sections = self.corpus.sections_for(variant);
+                        let admitted = sections
+                            .into_iter()
+                            .map(|section| self.section_evaluation(section, filters))
+                            .filter(|evaluated| evaluated.admitted)
+                            .map(|evaluated| evaluated.evaluation)
+                            .collect::<Vec<_>>();
+                        if admitted.is_empty() {
+                            (PredicateEvaluation::no_match("section.witness"), false)
+                        } else {
+                            (or_active(admitted), true)
+                        }
+                    } else {
+                        (PredicateEvaluation::matched(), true)
+                    };
+                    if section_admitted {
+                        if let Some(rank) = text_hits.and_then(|plan| plan.rank(&variant.key)) {
+                            best_rank = best_rank.min(rank);
+                        }
+                        if let Some(candidate) =
+                            known_string(&variant.title).filter(|value| !value.is_empty())
+                            && title.is_none_or(|current| candidate < current)
+                        {
+                            title = Some(candidate);
+                        }
+                        variant_evaluations.push(and_all([course.evaluation, section_witness]));
+                    }
+                }
+
+                let group_evaluation = or_nonempty(variant_evaluations, "variant.witness");
+                if group_evaluation.outcome() != MatchOutcome::NoMatch {
+                    candidates.push(CourseCandidate {
+                        group,
+                        evaluation: group_evaluation,
+                        exact_identifier,
+                        best_rank,
+                        title,
+                    });
+                }
+            });
         tracing::debug!(
             target: "bcsp_performance",
             phase = "predicate",
@@ -547,7 +569,7 @@ impl<'a> QueryEngine<'a> {
         let mut candidates = Vec::new();
         let predicate_started = Instant::now();
         self.corpus
-            .for_each_section(&self.active_targets, |section| {
+            .for_each_section(&self.active_targets, text_hits, |section| {
                 if !self.section_is_active(&section.key) {
                     return;
                 }
@@ -645,6 +667,9 @@ impl<'a> QueryEngine<'a> {
             .filter_map(|variant| {
                 let course =
                     evaluate_course_filter_matches(&group.key, variant, filters, text_hits);
+                if !course.admitted {
+                    return None;
+                }
                 let section_evaluations = self
                     .corpus
                     .sections_for(variant)
@@ -666,7 +691,7 @@ impl<'a> QueryEngine<'a> {
                     (PredicateEvaluation::matched(), true)
                 };
                 let variant_evaluation = and_all([course.evaluation.clone(), section_witness]);
-                if !course.admitted || !section_admitted {
+                if !section_admitted {
                     return None;
                 }
                 let sections = section_evaluations
@@ -937,23 +962,24 @@ impl<'a> QueryEngine<'a> {
         }
         if !filters.core().codes.is_empty() {
             let mut authoritative_codes = BTreeSet::new();
-            self.corpus.for_each_group(&self.active_targets, |group| {
-                if !self.group_is_active(&group.key)
-                    || (!filters.campuses().is_empty()
-                        && !filters.campuses().contains(group.key.campus()))
-                {
-                    return;
-                }
-                for variant in self.corpus.variants_for(group) {
-                    if let CatalogFieldKnowledge::Known {
-                        presence: CatalogFieldPresence::Present { value },
-                    } = &variant.core_codes
+            self.corpus
+                .for_each_group(&self.active_targets, None, |group| {
+                    if !self.group_is_active(&group.key)
+                        || (!filters.campuses().is_empty()
+                            && !filters.campuses().contains(group.key.campus()))
                     {
-                        authoritative_codes
-                            .extend(value.iter().map(|code| code.to_ascii_uppercase()));
+                        return;
                     }
-                }
-            });
+                    for variant in self.corpus.variants_for(group) {
+                        if let CatalogFieldKnowledge::Known {
+                            presence: CatalogFieldPresence::Present { value },
+                        } = &variant.core_codes
+                        {
+                            authoritative_codes
+                                .extend(value.iter().map(|code| code.to_ascii_uppercase()));
+                        }
+                    }
+                });
             if let Some(code) = filters
                 .core()
                 .codes

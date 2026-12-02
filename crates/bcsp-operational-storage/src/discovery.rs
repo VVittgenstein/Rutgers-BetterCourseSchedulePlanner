@@ -171,7 +171,7 @@ impl OperationalStorage {
     }
 
     pub fn discovered_targets(&self) -> StorageResult<Vec<TermCampusKey>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT term_id, campus_code FROM catalog_campuses
              ORDER BY term_id, campus_code",
         )?;
@@ -220,30 +220,29 @@ fn load_discovery_observation(
 ) -> StorageResult<Option<DiscoveryObservation>> {
     let observation_id_text = observation_id.to_string();
     let row = connection
-        .query_row(
+        .prepare_cached(
             "SELECT started_at, completed_at, status, semantic_sha256,
                     term_count, campus_count, subject_count,
                     changed, resulting_content_version,
                     error_stage, error_code, diagnostic_token
              FROM catalog_discovery_observations WHERE observation_id = ?1",
-            [&observation_id_text],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<bool>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )
+        )?
+        .query_row([&observation_id_text], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<bool>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })
         .optional()?;
     let Some(row) = row else {
         return Ok(None);
@@ -275,7 +274,7 @@ fn load_discovery_observation(
     if let Some(value) = row.3.as_deref() {
         stored_sha256("catalog_discovery_observations", "semantic_sha256", value)?;
     }
-    let mut source_statement = connection.prepare(
+    let mut source_statement = connection.prepare_cached(
         "SELECT v.content_sha256
          FROM catalog_discovery_observation_sources s
          JOIN catalog_discovery_source_versions v
@@ -313,16 +312,17 @@ fn load_discovery_observation(
 }
 
 fn load_discovery_state(connection: &Connection) -> StorageResult<DiscoveryState> {
-    let row = connection.query_row(
-        "SELECT content_version, semantic_sha256, last_attempt_observation_id,
+    let row = connection
+        .prepare_cached(
+            "SELECT content_version, semantic_sha256, last_attempt_observation_id,
                 last_success_observation_id, last_published_observation_id,
                 last_nonempty_observation_id,
                 (SELECT count(*) FROM catalog_terms),
                 (SELECT count(*) FROM catalog_campuses),
                 (SELECT count(*) FROM catalog_subjects)
          FROM catalog_discovery_state WHERE singleton = 1",
-        [],
-        |row| {
+        )?
+        .query_row([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -334,8 +334,7 @@ fn load_discovery_state(connection: &Connection) -> StorageResult<DiscoveryState
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
             ))
-        },
-    )?;
+        })?;
     let last_attempt_observation_id = parse_optional_stored_trace_id(
         "catalog_discovery_state",
         "last_attempt_observation_id",
@@ -475,7 +474,7 @@ fn load_published_discovery_snapshot(
                 scope: "discovery success",
             })?;
     let observation_id_text = observation_id.to_string();
-    let mut source_statement = connection.prepare(
+    let mut source_statement = connection.prepare_cached(
         "SELECT v.source_version_id, v.source_kind, v.source_identity,
                 v.content_sha256, v.canonical_facts_json, v.observed_at
          FROM catalog_discovery_observation_sources os
@@ -555,7 +554,7 @@ fn load_published_discovery_snapshot(
         .collect::<BTreeSet<_>>();
     let version = u64_to_i64(state.content_version)?;
 
-    let mut term_statement = connection.prepare(
+    let mut term_statement = connection.prepare_cached(
         "SELECT term_id, year, term_code, display_name, published,
                 canonical_facts_json, source_version_id, content_version
          FROM catalog_terms ORDER BY term_id",
@@ -603,7 +602,7 @@ fn load_published_discovery_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut campus_statement = connection.prepare(
+    let mut campus_statement = connection.prepare_cached(
         "SELECT term_id, campus_code, display_name, category, enabled,
                 canonical_facts_json, source_version_id, content_version
          FROM catalog_campuses ORDER BY term_id, campus_code",
@@ -644,7 +643,7 @@ fn load_published_discovery_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut subject_statement = connection.prepare(
+    let mut subject_statement = connection.prepare_cached(
         "SELECT term_id, campus_code, subject_code, display_name, enabled,
                 canonical_facts_json, source_version_id, content_version
          FROM catalog_subjects ORDER BY term_id, campus_code, subject_code",

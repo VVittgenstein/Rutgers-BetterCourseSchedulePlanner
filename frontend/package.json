@@ -1,7 +1,7 @@
 {
   "name": "better-course-schedule-planner-frontend",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.2.0",
   "license": "ISC",
   "packageManager": "npm@11.16.0",
   "engines": {
@@ -22,12 +22,12 @@
     "typecheck:local": "tsc --build tsconfig.local.json --pretty false",
     "typecheck:public": "tsc --build tsconfig.public.json --pretty false",
     "typecheck:build": "tsc --build tsconfig.node.json --pretty false",
-    "build": "npm run build:local && npm run build:public",
-    "build:local": "npm run guard:imports && vite build --config vite.local.config.ts && node ./tools/verify-target-build.mjs local",
-    "build:public": "npm run guard:imports && vite build --config vite.public.config.ts && node ./tools/verify-target-build.mjs public",
+    "build": "node ./tools/build-targets.mjs local public",
+    "build:local": "node ./tools/build-targets.mjs local",
+    "build:public": "node ./tools/build-targets.mjs public",
     "dev:local": "vite --config vite.local.config.ts --open /local.html",
     "dev:public": "vite --config vite.public.config.ts --open /public.html",
-    "verify": "npm run guard && npm run test:i18n && npm run typecheck && npm run build",
+    "verify": "npm run test:guard && npm run test:i18n && npm run typecheck && npm run build",
     "preview:local": "vite preview --config vite.local.config.ts",
     "preview:public": "vite preview --config vite.public.config.ts"
   },

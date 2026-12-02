@@ -4,6 +4,7 @@
     { "path": "./tsconfig.shared.json" },
     { "path": "./tsconfig.local.json" },
     { "path": "./tsconfig.public.json" },
-    { "path": "./tsconfig.node.json" }
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.tests.json" }
   ]
 }

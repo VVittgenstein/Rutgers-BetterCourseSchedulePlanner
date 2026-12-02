@@ -4,15 +4,22 @@ planner.invalid {
 	@metrics path /metrics /metrics/*
 	respond @metrics 404
 
-	@assets path /assets/*
-	header @assets Cache-Control "public, max-age=31536000, immutable"
+	encode zstd gzip
 
 	@dynamic not path /assets/*
-	header @dynamic Cache-Control "no-store"
+	header @dynamic {
+		Cache-Control "no-store"
+		defer
+	}
 
 	header {
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	handle_errors {
+		header Cache-Control "no-store"
+		respond "" {err.status_code}
 	}
 
 	reverse_proxy 127.0.0.1:8080 {

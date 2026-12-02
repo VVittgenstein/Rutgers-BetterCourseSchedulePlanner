@@ -1,3 +1,4 @@
+import type { CourseGroupKey } from '../product/contracts/common';
 import {
   createContext,
   useCallback,
@@ -11,7 +12,41 @@ import {
   type ReactNode,
 } from 'react';
 
+const documentBootId = Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4))).join('-');
+let nextEntryId = 0;
+
+function stateId(state: unknown): number | null {
+  return state && typeof state === 'object' && 'documentBootId' in state && state.documentBootId === documentBootId
+    && 'entryId' in state && typeof state.entryId === 'number' ? state.entryId : null;
+}
+
+interface CourseEntry {
+  readonly documentBootId: string;
+  readonly entryId: number;
+  readonly restoreScroll: number | null;
+  readonly courseDetailEntry: true;
+  readonly key: CourseGroupKey;
+  readonly listScroll: number;
+}
+
+function readCourseEntry(value: unknown): CourseEntry | null {
+  if (!value || typeof value !== 'object' || !('courseDetailEntry' in value) || value.courseDetailEntry !== true
+    || !('listScroll' in value) || typeof value.listScroll !== 'number' || !Number.isFinite(value.listScroll)
+    || !('key' in value) || !value.key || typeof value.key !== 'object') return null;
+  const entryId = stateId(value);
+  if (entryId === null) return null;
+  const key = value.key;
+  if (!('courseString' in key) || typeof key.courseString !== 'string'
+    || !('term' in key) || typeof key.term !== 'string' || !('campus' in key) || typeof key.campus !== 'string') return null;
+  return { documentBootId, entryId, restoreScroll: null, courseDetailEntry: true, listScroll: value.listScroll, key: { term: key.term, campus: key.campus, courseString: key.courseString } };
+}
+
 export interface AppRouterRuntime {
+  readonly courseEntry: CourseEntry | null;
+  readonly isCurrentCourse: (entry: CourseEntry) => boolean;
+  readonly openCourseEntry: (key: CourseGroupKey) => void;
+  readonly closeCourseEntry: () => void;
+  readonly clearCourseEntry: () => void;
   readonly navigate: (to: string, options?: { readonly replace?: boolean }) => void;
   readonly pathname: string;
   /**
@@ -83,6 +118,21 @@ function reportedEarlierEntry(): boolean | null {
 export function AppRouterProvider({ children, initialPath }: AppRouterProviderProps) {
   const [pathname, setPathname] = useState(() =>
     pathnameFrom(initialPath ?? globalThis.location?.pathname ?? '/'));
+  const [courseEntry, setCourseEntry] = useState(() => initialPath === undefined ? readCourseEntry(globalThis.history.state) : null);
+  const entryRef = useRef(courseEntry);
+  const memory = useRef<{ path: string; state: unknown }[]>([{ path: pathname, state: null }]);
+  const positionByEntry = useRef(new Map<number, number>());
+  const currentId = useRef(initialPath === undefined ? stateId(globalThis.history.state) : null);
+  const editBack = useRef(false);
+  const isCurrentCourse = useCallback((entry: CourseEntry) => {
+    const active = entryRef.current;
+    return active?.entryId === entry.entryId && active.key.term === entry.key.term
+      && active.key.campus === entry.key.campus && active.key.courseString === entry.key.courseString;
+  }, []);
+  const publishEntry = useCallback((entry: CourseEntry | null) => {
+    entryRef.current = entry;
+    setCourseEntry(entry);
+  }, []);
   const [workspaceFocusRequest, setWorkspaceFocusRequest] = useState(0);
   const scrollPositions = useRef(new Map<string, number>());
   const pendingScroll = useRef<number | null | undefined>(undefined);
@@ -100,22 +150,47 @@ export function AppRouterProvider({ children, initialPath }: AppRouterProviderPr
     stepBackTimer.current = null;
   }, []);
 
+  const rememberPosition = useCallback(() => {
+    const top = globalThis.scrollY ?? 0;
+    if (currentId.current !== null) positionByEntry.current.set(currentId.current, top);
+    if (!entryRef.current) scrollPositions.current.set(currentPathname.current, top);
+  }, []);
+
+  const traverse = useCallback((nextPath: string, state: unknown) => {
+    cancelStepBackTimer();
+    stepBackPending.current = false;
+    const editing = editBack.current;
+    editBack.current = false;
+    const previous = entryRef.current;
+    if (!editing) rememberPosition();
+    const samePath = nextPath === currentPathname.current;
+    const id = stateId(state);
+    const top = id === null ? undefined : positionByEntry.current.get(id);
+    currentId.current = id;
+    const detail = readCourseEntry(state);
+    publishEntry(detail ? { ...detail, restoreScroll: top ?? 0 } : null);
+    currentPathname.current = nextPath;
+    setPathname(nextPath);
+    // Course content restores its own scroll after rendering. Edits retain form focus.
+    if (detail || (samePath && (previous || editing))) return;
+    pendingScroll.current = top ?? scrollPositions.current.get(nextPath) ?? null;
+    setWorkspaceFocusRequest((request) => request + 1);
+  }, [cancelStepBackTimer, publishEntry, rememberPosition]);
+
   useEffect(() => {
     if (initialPath !== undefined) return undefined;
+    const state: unknown = globalThis.history.state;
+    if (state && typeof state === 'object' && 'courseDetailEntry' in state && state.courseDetailEntry === true && !readCourseEntry(state)) {
+      globalThis.history.replaceState(null, '', '/');
+      currentPathname.current = '/';
+      setPathname('/');
+    }
     const previousScrollRestoration = globalThis.history.scrollRestoration;
     globalThis.history.scrollRestoration = 'manual';
-    const syncFromBrowser = () => {
-      cancelStepBackTimer();
-      stepBackPending.current = false;
-      const nextPathname = pathnameFrom(globalThis.location.pathname);
-      scrollPositions.current.set(currentPathname.current, globalThis.scrollY ?? 0);
-      pendingScroll.current = scrollPositions.current.get(nextPathname) ?? null;
-      currentPathname.current = nextPathname;
-      setPathname(nextPathname);
-      setWorkspaceFocusRequest((request) => request + 1);
-    };
+    const syncFromBrowser = () => traverse(pathnameFrom(globalThis.location.pathname), globalThis.history.state);
     // A page shown again from the back-forward cache has no step back on its way.
     const clearStepBack = () => {
+      editBack.current = false;
       cancelStepBackTimer();
       stepBackPending.current = false;
     };
@@ -130,7 +205,7 @@ export function AppRouterProvider({ children, initialPath }: AppRouterProviderPr
       globalThis.removeEventListener('pageshow', clearStepBack);
       globalThis.removeEventListener('pagehide', cancelStepBackTimer);
     };
-  }, [cancelStepBackTimer, initialPath]);
+  }, [cancelStepBackTimer, initialPath, traverse]);
 
   useEffect(() => {
     if (workspaceFocusRequest === 0) return;
@@ -149,53 +224,88 @@ export function AppRouterProvider({ children, initialPath }: AppRouterProviderPr
 
   const navigate = useCallback((to: string, options?: { readonly replace?: boolean }) => {
     const nextPathname = pathnameFrom(to);
-    scrollPositions.current.set(pathname, globalThis.scrollY ?? 0);
+    rememberPosition();
     pendingScroll.current = scrollPositions.current.get(nextPathname) ?? null;
+    cancelStepBackTimer();
+    stepBackPending.current = false;
+    editBack.current = false;
+    const stack = memory.current;
+    const previousState = initialPath === undefined ? globalThis.history.state : stack.at(-1)?.state;
+    const entry = {
+      ...(options?.replace ? routerEntry(previousState) : { bcspOpenedFrom: pathname }),
+      documentBootId, entryId: ++nextEntryId,
+    };
     if (initialPath === undefined) {
-      cancelStepBackTimer();
-      stepBackPending.current = false;
-      if (options?.replace === true) {
-        // The replaced entry is still preceded by the same entries, so it keeps its origin.
-        globalThis.history.replaceState(routerEntry(globalThis.history.state), '', to);
-      } else {
-        const entry: RouterEntryState = { bcspOpenedFrom: pathname };
-        globalThis.history.pushState(entry, '', to);
-      }
-    }
+      if (options?.replace) globalThis.history.replaceState(entry, '', to);
+      else globalThis.history.pushState(entry, '', to);
+    } else if (options?.replace) stack[stack.length - 1] = { path: nextPathname, state: entry };
+    else stack.push({ path: nextPathname, state: entry });
+    currentId.current = entry.entryId;
+    publishEntry(null);
     setPathname(nextPathname);
     currentPathname.current = nextPathname;
     setWorkspaceFocusRequest((request) => request + 1);
-  }, [cancelStepBackTimer, initialPath, pathname]);
+  }, [cancelStepBackTimer, initialPath, pathname, publishEntry, rememberPosition]);
+
+  const stepBack = useCallback((fallback: () => void) => {
+    if (stepBackPending.current) return;
+    const earlier = reportedEarlierEntry();
+    if (earlier === false) { fallback(); return; }
+    stepBackPending.current = true;
+    cancelStepBackTimer();
+    stepBackTimer.current = globalThis.setTimeout(() => {
+      stepBackTimer.current = null;
+      stepBackPending.current = false;
+      fallback();
+    }, earlier ? REPORTED_STEP_BACK_TIMEOUT_MS : STEP_BACK_TIMEOUT_MS);
+    globalThis.history.back();
+  }, [cancelStepBackTimer]);
+
+  const memoryBack = useCallback(() => {
+    const stack = memory.current;
+    if (stack.length > 1) stack.pop();
+    const destination = stack[stack.length - 1]!;
+    traverse(destination.path, destination.state);
+  }, [traverse]);
 
   const returnTo = useCallback((to: string) => {
-    // Read when Back is used, so an entry reached by traversal or a page shown again
-    // from the back-forward cache is judged by the state it carries now.
-    const entry = initialPath === undefined ? routerEntry(globalThis.history.state) : null;
-    if (entry !== null && entry.bcspOpenedFrom === pathnameFrom(to)) {
-      if (stepBackPending.current) return;
-      const earlierEntry = reportedEarlierEntry();
-      if (earlierEntry !== false) {
-        stepBackPending.current = true;
-        cancelStepBackTimer();
-        // Started before history.back(), so a popstate that arrives at once still cancels it.
-        stepBackTimer.current = globalThis.setTimeout(() => {
-          // No popstate yet: the browser did not move (the entry to return to is gone, for
-          // example) or has not finished moving, which this cannot tell apart. Navigating
-          // keeps Back working; it adds an entry.
-          stepBackTimer.current = null;
-          stepBackPending.current = false;
-          navigate(to);
-        }, earlierEntry === true ? REPORTED_STEP_BACK_TIMEOUT_MS : STEP_BACK_TIMEOUT_MS);
-        globalThis.history.back();
-        return;
-      }
-    }
-    navigate(to);
-  }, [cancelStepBackTimer, initialPath, navigate]);
+    const state = initialPath === undefined ? globalThis.history.state : memory.current.at(-1)?.state;
+    if (routerEntry(state)?.bcspOpenedFrom === pathnameFrom(to)) {
+      if (initialPath === undefined) stepBack(() => navigate(to));
+      else memoryBack();
+    } else navigate(to);
+  }, [initialPath, memoryBack, navigate, stepBack]);
+
+  const openCourseEntry = useCallback((key: CourseGroupKey) => {
+    if (entryRef.current || stepBackPending.current) return;
+    rememberPosition();
+    const entry: CourseEntry = { documentBootId, entryId: ++nextEntryId, courseDetailEntry: true, restoreScroll: null, listScroll: globalThis.scrollY ?? 0, key };
+    if (initialPath === undefined) globalThis.history.pushState({ ...routerEntry(globalThis.history.state), ...entry }, '');
+    else memory.current.push({ path: currentPathname.current, state: entry });
+    currentId.current = entry.entryId;
+    publishEntry(entry);
+  }, [initialPath, publishEntry, rememberPosition]);
+
+  const leaveCourse = useCallback((editing: boolean) => {
+    const entry = entryRef.current;
+    if (!entry || stepBackPending.current) return;
+    editBack.current = editing;
+    if (editing) publishEntry(null);
+    if (initialPath !== undefined) { memoryBack(); return; }
+    stepBack(() => {
+      editBack.current = false;
+      if (readCourseEntry(globalThis.history.state)?.entryId !== entry.entryId) return;
+      globalThis.history.replaceState(routerEntry(globalThis.history.state), '');
+      currentId.current = null;
+      publishEntry(null);
+    });
+  }, [initialPath, memoryBack, publishEntry, stepBack]);
+  const clearCourseEntry = useCallback(() => leaveCourse(true), [leaveCourse]);
+  const closeCourseEntry = useCallback(() => leaveCourse(false), [leaveCourse]);
 
   const value = useMemo<AppRouterRuntime>(
-    () => ({ navigate, pathname, returnTo }),
-    [navigate, pathname, returnTo],
+    () => ({ navigate, pathname, returnTo, courseEntry, isCurrentCourse, openCourseEntry, closeCourseEntry, clearCourseEntry }),
+    [navigate, pathname, returnTo, courseEntry, isCurrentCourse, openCourseEntry, closeCourseEntry, clearCourseEntry],
   );
   return <AppRouterContext.Provider value={value}>{children}</AppRouterContext.Provider>;
 }

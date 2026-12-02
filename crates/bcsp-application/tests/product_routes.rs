@@ -1,3 +1,5 @@
+mod prepared_semantics;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -75,13 +77,13 @@ impl ApplicationClock for FixedClock {
 type Routes = SharedProductRoutes<FixedClock, FixedRefreshPolicyProvider>;
 
 struct Fixture {
-    _directory: TempDir,
     routes: Routes,
     storage: Arc<Mutex<OperationalStorage>>,
     status: Arc<ServiceStatusRegistry>,
     target: TermCampusKey,
     section: SectionKey,
     content_version: u64,
+    _directory: TempDir,
 }
 
 fn trace(suffix: u8) -> TraceId {
@@ -354,13 +356,13 @@ fn fixture() -> Fixture {
     let routes = SharedProductRoutes::new(storage.clone(), runtime, open_runtime)
         .with_service_status(Arc::clone(&status));
     Fixture {
-        _directory: directory,
         routes,
         storage,
         status,
         target,
         section,
         content_version,
+        _directory: directory,
     }
 }
 
@@ -1004,11 +1006,19 @@ impl ProductStorageAccess for CountingStorageAccess {
     }
 }
 
+#[derive(Default)]
+struct RecordedPhases {
+    counts: BTreeMap<String, usize>,
+    catalog_loads: BTreeMap<String, usize>,
+}
+
 thread_local! {
     /// Phase counts of the request that `performance_phases` runs on this
     /// thread; `None` on every other test thread.
-    static RECORDED_PHASES: RefCell<Option<BTreeMap<String, usize>>> =
+    static RECORDED_PHASES: RefCell<Option<RecordedPhases>> =
         const { RefCell::new(None) };
+    static AT_INDEX_READY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_VERIFICATION_ROW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Keeps the global maximum level off until `PhaseRecorder` is the process
@@ -1048,35 +1058,64 @@ where
         if event.metadata().target() != "bcsp_performance" {
             return;
         }
+        let mut index_ready = false;
+        let mut final_fts_row = false;
         RECORDED_PHASES.with(|recorded| {
             let mut recorded = recorded.borrow_mut();
-            let Some(counts) = recorded.as_mut() else {
+            let Some(recorded) = recorded.as_mut() else {
                 return;
             };
-            let mut phase = PhaseField(None);
-            event.record(&mut phase);
-            if let Some(phase) = phase.0 {
-                *counts.entry(phase).or_default() += 1;
+            let mut fields = PhaseFields::default();
+            event.record(&mut fields);
+            if let Some(phase) = fields.phase {
+                index_ready = phase == "prepared_fts_index_ready";
+                final_fts_row = phase == "prepared_fts_verification_scan";
+                if phase == "sqlite_discovery_catalog_load" {
+                    let target = fields.target.expect("SQLite Catalog load has a target");
+                    *recorded.catalog_loads.entry(target).or_default() += 1;
+                }
+                *recorded.counts.entry(phase).or_default() += 1;
             }
         });
+        if index_ready && let Some(action) = AT_INDEX_READY.with(|slot| slot.borrow_mut().take()) {
+            action();
+        }
+        if final_fts_row {
+            let action = AT_VERIFICATION_ROW.with(|slot| slot.borrow_mut().take());
+            if let Some(action) = action {
+                action();
+            }
+        }
     }
 }
 
-struct PhaseField(Option<String>);
+#[derive(Default)]
+struct PhaseFields {
+    phase: Option<String>,
+    target: Option<String>,
+}
 
-impl Visit for PhaseField {
+impl Visit for PhaseFields {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "phase" {
-            self.0 = Some(value.to_owned());
+            self.phase = Some(value.to_owned());
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "target_key" {
+            self.target = Some(format!("{value:?}"));
+        }
+    }
 }
 
 /// Runs `request` on this thread and returns the `bcsp_performance` events
 /// it emitted, counted by phase.
 fn performance_phases(request: impl FnOnce()) -> BTreeMap<String, usize> {
+    performance_trace(request).counts
+}
+
+fn performance_trace(request: impl FnOnce()) -> RecordedPhases {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         tracing::subscriber::set_global_default(tracing_subscriber::registry().with(PhaseRecorder))
@@ -1086,7 +1125,7 @@ fn performance_phases(request: impl FnOnce()) -> BTreeMap<String, usize> {
         // that the armed recorder is the global default.
         tracing::callsite::rebuild_interest_cache();
     });
-    RECORDED_PHASES.with(|recorded| *recorded.borrow_mut() = Some(BTreeMap::new()));
+    RECORDED_PHASES.with(|recorded| *recorded.borrow_mut() = Some(RecordedPhases::default()));
     request();
     RECORDED_PHASES
         .with(|recorded| recorded.borrow_mut().take())
@@ -3054,7 +3093,7 @@ fn scoped_routes_answer_503_when_the_discovery_selector_cannot_be_projected() {
 
 // ST-11
 #[test]
-fn forged_requested_catalog_hash_fails_scoped_routes_but_not_unscoped_status_or_search() {
+fn scoped_routes_serve_open_rows_when_the_requested_catalog_hash_is_forged() {
     let fixture = fixture();
     tamper(
         &fixture_database(&fixture),
@@ -3074,19 +3113,22 @@ fn forged_requested_catalog_hash_fails_scoped_routes_but_not_unscoped_status_or_
             ..
         })
     ));
-    let demand = TargetRefreshDemand::default();
-    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+    let mut routes = fixture.routes;
 
     for route in SCOPED_ROUTES {
-        assert_api_error(
+        let demand = TargetRefreshDemand::default();
+        routes = routes.with_target_refresh_demand(demand.clone());
+        assert_scoped_success(
             &scoped_route(&routes, route, &fixture.target),
-            503,
-            ApiErrorCode::UpstreamUnavailable,
-            &[],
+            route,
+            &fixture.target,
             &format!("{route:?} with a forged Catalog hash"),
         );
+        assert_eq!(
+            demand_targets(&demand),
+            std::slice::from_ref(&fixture.target)
+        );
     }
-    assert!(demand_targets(&demand).is_empty());
     let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
     assert!(
         unscoped
@@ -3111,9 +3153,8 @@ fn forged_requested_catalog_hash_fails_scoped_routes_but_not_unscoped_status_or_
 
 /// ST-12: Section rows that `sql` makes disagree with the publication of the
 /// requested 72026/NB fail the Catalog reader with an error `reader_error`
-/// accepts and fail R1 to R4, while the unscoped status still reports
-/// 72026/NB usable.
-fn assert_requested_section_rows_mismatch_fails_scoped_routes(
+/// accepts. The Open projection also checks those rows.
+fn assert_requested_section_rows_mismatch_fails_open_routes(
     sql: &str,
     reader_error: fn(&StorageError) -> bool,
     case: &str,
@@ -3127,19 +3168,29 @@ fn assert_requested_section_rows_mismatch_fails_scoped_routes(
         .published_catalog_snapshot(&fixture.target)
         .expect_err("the Catalog reader rejects the rows");
     assert!(reader_error(&error), "{case}: {error:?}");
-    let demand = TargetRefreshDemand::default();
-    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+    let mut routes = fixture.routes;
 
     for route in SCOPED_ROUTES {
-        assert_api_error(
-            &scoped_route(&routes, route, &fixture.target),
-            503,
-            ApiErrorCode::UpstreamUnavailable,
-            &[],
-            &format!("{case}: {route:?}"),
+        let demand = TargetRefreshDemand::default();
+        routes = routes.with_target_refresh_demand(demand.clone());
+        let response = scoped_route(&routes, route, &fixture.target);
+        let context = format!("{case}: {route:?}");
+        match route {
+            ScopedRoute::R1 => assert_scoped_success(&response, route, &fixture.target, &context),
+            _ => assert_api_error(
+                &response,
+                503,
+                ApiErrorCode::UpstreamUnavailable,
+                &[],
+                &context,
+            ),
+        }
+        assert_eq!(
+            demand_targets(&demand),
+            std::slice::from_ref(&fixture.target),
+            "{context}"
         );
     }
-    assert!(demand_targets(&demand).is_empty(), "{case}");
     let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
     assert!(
         unscoped
@@ -3154,8 +3205,8 @@ fn assert_requested_section_rows_mismatch_fails_scoped_routes(
 
 // ST-12
 #[test]
-fn requested_section_count_above_its_rows_fails_scoped_routes_but_not_unscoped_status() {
-    assert_requested_section_rows_mismatch_fails_scoped_routes(
+fn requested_section_count_above_its_rows_fails_only_open_routes() {
+    assert_requested_section_rows_mismatch_fails_open_routes(
         "UPDATE catalog_targets SET section_count = section_count + 1 \
          WHERE target_id = '72026/NB'",
         |error| {
@@ -3174,8 +3225,8 @@ fn requested_section_count_above_its_rows_fails_scoped_routes_but_not_unscoped_s
 
 // ST-12
 #[test]
-fn requested_section_rows_on_another_version_fail_scoped_routes_but_not_unscoped_status() {
-    assert_requested_section_rows_mismatch_fails_scoped_routes(
+fn requested_section_rows_on_another_version_fail_only_open_routes() {
+    assert_requested_section_rows_mismatch_fails_open_routes(
         "UPDATE catalog_sections SET content_version = 2 WHERE target_id = '72026/NB'",
         |error| {
             matches!(
@@ -3191,7 +3242,7 @@ fn requested_section_rows_on_another_version_fail_scoped_routes_but_not_unscoped
 
 // ST-13
 #[test]
-fn requested_target_catalog_that_reads_but_fails_the_full_projection_fails_scoped_routes() {
+fn scoped_routes_serve_a_requested_catalog_that_fails_only_the_full_projection() {
     let fixture = fixture();
     // The canonical facts keep subject 198; the semantic hash does not cover
     // the stored column, so only the full discovery projection notices.
@@ -3208,19 +3259,22 @@ fn requested_target_catalog_that_reads_but_fails_the_full_projection_fails_scope
             .expect("the Catalog reader accepts the rows")
             .is_some()
     );
-    let demand = TargetRefreshDemand::default();
-    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+    let mut routes = fixture.routes;
 
     for route in SCOPED_ROUTES {
-        assert_api_error(
+        let demand = TargetRefreshDemand::default();
+        routes = routes.with_target_refresh_demand(demand.clone());
+        assert_scoped_success(
             &scoped_route(&routes, route, &fixture.target),
-            503,
-            ApiErrorCode::UpstreamUnavailable,
-            &[],
+            route,
+            &fixture.target,
             &format!("{route:?} with a stored subject code outside the canonical facts"),
         );
+        assert_eq!(
+            demand_targets(&demand),
+            std::slice::from_ref(&fixture.target)
+        );
     }
-    assert!(demand_targets(&demand).is_empty());
     let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
     assert_eq!(unscoped.contract_version, 2);
 }
@@ -3294,10 +3348,8 @@ fn change_newark_subject_code(fixture: &Fixture) {
     );
 }
 
-/// ST-14: 72026/NB answers R1 to R4 until `corrupt` damages the Catalog of
-/// the unrequested, selectable 72026/NK, and answers 503 without registering
-/// demand afterwards, while the unscoped status stays V2.
-fn assert_unrequested_newark_corruption_fails_scoped_routes(corrupt: fn(&Fixture), case: &str) {
+/// ST-14: the selected New Brunswick campus remains usable after corruption in Newark.
+fn assert_scoped_routes_survive_newark_corruption(corrupt: fn(&Fixture), case: &str) {
     let fixture = fixture();
     publish_unrequested_newark_catalog(&fixture);
     assert!(
@@ -3313,27 +3365,31 @@ fn assert_unrequested_newark_corruption_fails_scoped_routes(corrupt: fn(&Fixture
         );
     }
     corrupt(&fixture);
-    let demand = TargetRefreshDemand::default();
-    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
+    let mut routes = fixture.routes;
 
     for route in SCOPED_ROUTES {
-        assert_api_error(
+        let demand = TargetRefreshDemand::default();
+        routes = routes.with_target_refresh_demand(demand.clone());
+        assert_scoped_success(
             &scoped_route(&routes, route, &fixture.target),
-            503,
-            ApiErrorCode::UpstreamUnavailable,
-            &[],
+            route,
+            &fixture.target,
             &format!("{case}: {route:?} for 72026/NB"),
         );
+        assert_eq!(
+            demand_targets(&demand),
+            std::slice::from_ref(&fixture.target),
+            "{case}"
+        );
     }
-    assert!(demand_targets(&demand).is_empty(), "{case}");
     let unscoped: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
     assert_eq!(unscoped.contract_version, 2, "{case}");
 }
 
 // ST-14
 #[test]
-fn unrequested_selectable_target_with_a_forged_catalog_hash_fails_scoped_routes() {
-    assert_unrequested_newark_corruption_fails_scoped_routes(
+fn scoped_routes_survive_a_forged_hash_in_an_unrequested_selectable_catalog() {
+    assert_scoped_routes_survive_newark_corruption(
         forge_newark_catalog_hash,
         "forged Newark Catalog hash",
     );
@@ -3341,17 +3397,15 @@ fn unrequested_selectable_target_with_a_forged_catalog_hash_fails_scoped_routes(
 
 // ST-14
 #[test]
-fn unrequested_selectable_catalog_failing_only_the_full_projection_fails_scoped_routes() {
-    assert_unrequested_newark_corruption_fails_scoped_routes(
+fn scoped_routes_survive_a_full_projection_error_in_an_unrequested_catalog() {
+    assert_scoped_routes_survive_newark_corruption(
         change_newark_subject_code,
         "Newark subject code outside its canonical facts",
     );
 }
 
-/// ST-15: 72026/NB answers R1 and R2 until the semantic hash of the
-/// unrequested, selectable `corrupt` Catalog is forged, and answers 503
-/// afterwards.
-fn assert_unrequested_catalog_corruption_fails_scoped_routes(
+/// ST-15: a forged hash outside the requested target leaves its responses intact.
+fn assert_scoped_routes_survive_unrequested_catalog_corruption(
     terms: &[(&str, bool)],
     targets: &[(&str, &str, bool)],
     corrupt: &TermCampusKey,
@@ -3384,21 +3438,28 @@ fn assert_unrequested_catalog_corruption_fails_scoped_routes(
         );
     }
     forge_catalog_hash(&fixture_database(&fixture), corrupt);
-    for route in [ScopedRoute::R1, ScopedRoute::R2] {
-        assert_api_error(
-            &scoped_route(&fixture.routes, route, &fixture.target),
-            503,
-            ApiErrorCode::UpstreamUnavailable,
-            &[],
+    let mut routes = fixture.routes;
+    for route in SCOPED_ROUTES {
+        let demand = TargetRefreshDemand::default();
+        routes = routes.with_target_refresh_demand(demand.clone());
+        assert_scoped_success(
+            &scoped_route(&routes, route, &fixture.target),
+            route,
+            &fixture.target,
             &format!("{case}: {route:?} for 72026/NB"),
+        );
+        assert_eq!(
+            demand_targets(&demand),
+            std::slice::from_ref(&fixture.target),
+            "{case}"
         );
     }
 }
 
 // ST-15
 #[test]
-fn unrequested_out_of_window_catalog_corruption_fails_scoped_routes() {
-    assert_unrequested_catalog_corruption_fails_scoped_routes(
+fn scoped_routes_survive_out_of_window_catalog_corruption() {
+    assert_scoped_routes_survive_unrequested_catalog_corruption(
         &[("12026", true), ("72026", true), ("92026", true)],
         &[("12026", "NB", true), ("72026", "NB", true)],
         &target_key("12026", "NB"),
@@ -3408,8 +3469,8 @@ fn unrequested_out_of_window_catalog_corruption_fails_scoped_routes() {
 
 // ST-15
 #[test]
-fn unrequested_online_alias_catalog_corruption_fails_scoped_routes() {
-    assert_unrequested_catalog_corruption_fails_scoped_routes(
+fn scoped_routes_survive_online_alias_catalog_corruption() {
+    assert_scoped_routes_survive_unrequested_catalog_corruption(
         &[("72026", true), ("92026", true)],
         &[("72026", "NB", true), ("72026", "ONLINE_NB", true)],
         &target_key("72026", "ONLINE_NB"),
@@ -3417,57 +3478,54 @@ fn unrequested_online_alias_catalog_corruption_fails_scoped_routes() {
     );
 }
 
-/// ST-16: once `corrupt` damages the unrequested Newark Catalog, requests for
-/// invalid targets answer 503 as well; only R1 rejects a non-product Campus
-/// while parsing, before any storage read.
-fn assert_catalog_failure_precedes_target_rejection(corrupt: fn(&Fixture), case: &str) {
+/// ST-16: target rejection is independent of the unrequested Newark Catalog.
+fn assert_target_rejection_with_corrupt_catalog(corrupt: fn(&Fixture), case: &str) {
     let fixture = fixture();
     publish_unrequested_newark_catalog(&fixture);
     corrupt(&fixture);
+    let demand = TargetRefreshDemand::default();
+    let routes = fixture.routes.with_target_refresh_demand(demand.clone());
 
     for (request, response) in [
         (
             "R1 outside the public window",
-            scoped_status(&fixture.routes, "activeTerm=12026&activeCampus=NB"),
+            scoped_status(&routes, "activeTerm=12026&activeCampus=NB"),
         ),
         (
             "R1 for undiscovered unready 92026/NK",
-            scoped_status(&fixture.routes, "activeTerm=92026&activeCampus=NK"),
+            scoped_status(&routes, "activeTerm=92026&activeCampus=NK"),
         ),
         (
             "R2 for a non-product Campus",
-            scoped_route(
-                &fixture.routes,
-                ScopedRoute::R2,
-                &target_key("72026", "NWK"),
-            ),
+            scoped_route(&routes, ScopedRoute::R2, &target_key("72026", "NWK")),
         ),
         (
             "R2 outside the public window",
-            scoped_route(&fixture.routes, ScopedRoute::R2, &target_key("12026", "NB")),
+            scoped_route(&routes, ScopedRoute::R2, &target_key("12026", "NB")),
         ),
     ] {
         assert_api_error(
             &response,
-            503,
-            ApiErrorCode::UpstreamUnavailable,
+            400,
+            ApiErrorCode::InvalidFilter,
             &[],
             &format!("{case}: {request}"),
         );
     }
     assert_api_error(
-        &scoped_status(&fixture.routes, "activeTerm=72026&activeCampus=NWK"),
+        &scoped_status(&routes, "activeTerm=72026&activeCampus=NWK"),
         400,
         ApiErrorCode::InvalidFilter,
         &[],
         &format!("{case}: R1 for a non-product Campus"),
     );
+    assert!(demand_targets(&demand).is_empty(), "{case}");
 }
 
 // ST-16
 #[test]
-fn catalog_load_failure_takes_precedence_over_window_and_campus_rejection() {
-    assert_catalog_failure_precedes_target_rejection(
+fn invalid_targets_are_rejected_in_the_presence_of_a_catalog_load_error() {
+    assert_target_rejection_with_corrupt_catalog(
         forge_newark_catalog_hash,
         "forged Newark Catalog hash",
     );
@@ -3475,8 +3533,8 @@ fn catalog_load_failure_takes_precedence_over_window_and_campus_rejection() {
 
 // ST-16
 #[test]
-fn full_projection_failure_takes_precedence_over_window_and_campus_rejection() {
-    assert_catalog_failure_precedes_target_rejection(
+fn invalid_targets_are_rejected_in_the_presence_of_a_full_projection_error() {
+    assert_target_rejection_with_corrupt_catalog(
         change_newark_subject_code,
         "Newark subject code outside its canonical facts",
     );
@@ -3780,7 +3838,7 @@ fn scoped_and_open_status_requests_take_the_operational_lock_once_or_not_at_all(
 
 // ST-21
 #[test]
-fn each_scoped_request_loads_and_projects_every_selectable_catalog_once() {
+fn each_scoped_request_projects_the_selector_without_loading_catalogs() {
     let fixture = fixture();
     for route in SCOPED_ROUTES {
         let phases = performance_phases(|| {
@@ -3793,7 +3851,12 @@ fn each_scoped_request_loads_and_projects_every_selectable_catalog_once() {
         });
         assert_eq!(
             catalog_discovery_phase_counts(&phases),
-            [1, 1, 1, 1],
+            [1, 1, 0, 0],
+            "{route:?}: {phases:?}"
+        );
+        assert_eq!(
+            phases.get("open_status_projection").copied().unwrap_or(0),
+            usize::from(!matches!(route, ScopedRoute::R1)),
             "{route:?}: {phases:?}"
         );
     }
@@ -3809,7 +3872,7 @@ fn each_scoped_request_loads_and_projects_every_selectable_catalog_once() {
         "unscoped status: {phases:?}"
     );
 
-    // Newark becomes selectable without a Catalog and is still visited.
+    // Adding a selectable campus leaves the Catalog read count at zero.
     publish_discovery_campuses_with_suffix(
         &mut fixture.storage.lock().expect("storage lock"),
         &[("NB", "New Brunswick"), ("NK", "Newark")],
@@ -3825,7 +3888,7 @@ fn each_scoped_request_loads_and_projects_every_selectable_catalog_once() {
     });
     assert_eq!(
         catalog_discovery_phase_counts(&phases),
-        [1, 1, 2, 1],
+        [1, 1, 0, 0],
         "R1 with two selectable targets: {phases:?}"
     );
 }

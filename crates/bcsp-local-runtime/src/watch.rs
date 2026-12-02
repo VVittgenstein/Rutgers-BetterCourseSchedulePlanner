@@ -127,7 +127,7 @@ impl WatchAdmissionSource for LocalWatchAdmission {
     }
 
     fn term_in_range(&self, section: &SectionKey) -> bool {
-        watch_term_in_range(section)
+        watch_term_in_range(section, self.runtime.now())
     }
 }
 
@@ -136,10 +136,10 @@ fn watch_target_supported(section: &SectionKey) -> bool {
     is_product_campus(section.campus().as_str())
 }
 
-fn watch_term_in_range(section: &SectionKey) -> bool {
-    RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Public).is_ok_and(
-        |window| section.term() == window.current_term() || section.term() == window.next_term(),
-    )
+fn watch_term_in_range(section: &SectionKey, now: OffsetDateTime) -> bool {
+    RutgersTermWindow::at(now, RutgersTermWindowScope::Public).is_ok_and(|window| {
+        section.term() == window.current_term() || section.term() == window.next_term()
+    })
 }
 
 fn admission_from_projection(
@@ -184,29 +184,25 @@ pub(crate) fn create_local_watch_socket_with_history(
     Ok((socket, history))
 }
 
-/// The local build's watch socket.
-///
-/// Wraps the shared socket rather than replacing it, and changes exactly two
-/// things, both of which follow from the local build having durable intent
-/// that the public build does not:
-///
-/// 1. `START_WATCH`, `STOP_WATCH` and `UPDATE_POLICY` are refused. Locally,
-///    what is monitored is decided by `desired_watches` over HTTP. A frame
-///    that could start or stop a watch would be a second source of truth,
-///    and the two would disagree the first time a page sent one -- the watch
-///    would be running with no row behind it, so a restart would silently
-///    lose it, and the authority read would show it as not monitored while
-///    it was. Refusing is fail-closed: the page is told nothing happened,
-///    because nothing did.
-/// 2. The five episode commands and the acknowledge-all command are executed
-///    against the OWNER connection, because that is where the watches live.
-///    Routing them to the sending connection would answer "unknown episode"
-///    for every alert the user is actually looking at.
-///
-/// The public build injects the shared socket directly and is untouched by
-/// any of this: its watches are connection-scoped, and its pages still
-/// start and stop them over the wire.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub(crate) enum ReceiptRequest {
+    RequestCommandReceipt,
+}
+
+struct ReceiptChannel {
+    requested: Option<TraceId>,
+    outbound: std::sync::Weak<OutboundSender>,
+}
+
+/// Connects transport audiences to the owner watches managed by the desired-watch
+/// coordinator. Episode controls address that owner. Clients that request a
+/// command receipt receive its decision after the corresponding outbound events.
 pub struct LocalWatchRoute {
+    receipts: Option<Mutex<BTreeMap<TraceId, ReceiptChannel>>>,
+    enter_presence:
+        Option<Box<dyn Fn() -> Option<crate::presence::WatchPresenceLease> + Send + Sync>>,
+    leases: Mutex<BTreeMap<TraceId, crate::presence::WatchPresenceLease>>,
     watch: Arc<SharedWatchSocket>,
     coordinator: Arc<DesiredWatchCoordinator>,
     console: Option<Arc<LocalConsole>>,
@@ -223,11 +219,62 @@ impl LocalWatchRoute {
         coordinator: Arc<DesiredWatchCoordinator>,
     ) -> Self {
         Self {
+            receipts: None,
+            enter_presence: None,
+            leases: Mutex::new(BTreeMap::new()),
             watch,
             coordinator,
             console: None,
             api_activity: None,
         }
+    }
+
+    /// The loopback host invokes connect on its Tokio runtime. Keep command
+    /// receipts private to the client that requested them.
+    #[must_use]
+    pub fn with_command_receipts(mut self) -> Self {
+        self.receipts = Some(Mutex::new(BTreeMap::new()));
+        self
+    }
+
+    pub(crate) fn with_presence(
+        mut self,
+        enter: impl Fn() -> Option<crate::presence::WatchPresenceLease> + Send + Sync + 'static,
+    ) -> Self {
+        self.enter_presence = Some(Box::new(enter));
+        self
+    }
+
+    fn attach(&self, id: TraceId, outbound: OutboundSender, reports_audio: bool) -> bool {
+        if reports_audio {
+            return self.watch.connect_audience(id, outbound, true);
+        }
+        let Some(channels) = &self.receipts else {
+            return self.watch.connect_audience(id, outbound, false);
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.watch.connect_audience(id, outbound, false);
+        };
+        let (sender, mut events) = OutboundSender::unbounded_pair();
+        if !self.watch.connect_audience(id, sender, false) {
+            return false;
+        }
+        let outbound = Arc::new(outbound);
+        channels.lock().unwrap().insert(
+            id,
+            ReceiptChannel {
+                requested: None,
+                outbound: Arc::downgrade(&outbound),
+            },
+        );
+        runtime.spawn(async move {
+            while let Some(frame) = events.recv().await {
+                if outbound.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        true
     }
 
     #[must_use]
@@ -266,11 +313,33 @@ impl LocalWatchRoute {
 
 impl WebSocketExtension for LocalWatchRoute {
     fn connect(&self, connection_id: TraceId, outbound: OutboundSender) -> bool {
+        self.connect_with_protocols(connection_id, outbound, "")
+    }
+
+    fn connect_with_protocols(
+        &self,
+        connection_id: TraceId,
+        outbound: OutboundSender,
+        offered: &str,
+    ) -> bool {
+        let reports_audio = offered
+            .split(',')
+            .any(|token| token.trim() == "bcsp.audio.v1");
         // Before the connection is attached: an idle check that runs between
         // the attach and this record would otherwise see neither.
+        let lease = match &self.enter_presence {
+            Some(enter) => match enter() {
+                Some(lease) => Some(lease),
+                None => return false,
+            },
+            None => None,
+        };
         self.record_activity();
-        if !self.watch.connect(connection_id, outbound) {
+        if !self.attach(connection_id, outbound, reports_audio) {
             return false;
+        }
+        if let Some(lease) = lease {
+            self.leases.lock().unwrap().insert(connection_id, lease);
         }
         // The first page to attach is what brings the stored intent back to
         // life, so this is the restore path after a restart as much as it is
@@ -288,6 +357,23 @@ impl WebSocketExtension for LocalWatchRoute {
         let Ok(envelope) = decode_versioned_envelope_json::<WsClientEnvelope<WatchClientCommandV1>>(
             message.as_bytes(),
         ) else {
+            if let Some(channels) = &self.receipts
+                && let Ok(request) = decode_versioned_envelope_json::<
+                    WsClientEnvelope<ReceiptRequest>,
+                >(message.as_bytes())
+                && let Some(channel) = channels.lock().unwrap().get_mut(&connection_id)
+            {
+                let id = request.message_id();
+                channel.requested = Some(id);
+                if let Some(out) = channel.outbound.upgrade() {
+                    let ready = bcsp_contracts::WsServerEnvelope::new(
+                        id,
+                        serde_json::json!({"type":"RECEIPT_READY"}),
+                    );
+                    let _ = out.send(serde_json::to_string(&ready).expect("receipt ready"));
+                }
+                return;
+            }
             // Let the shared socket log the rejection the one way it always
             // has; it will decode the same bytes and refuse them again.
             self.watch.receive_text(connection_id, message);
@@ -308,8 +394,28 @@ impl WebSocketExtension for LocalWatchRoute {
             | WatchClientCommandV1::ResetAudibleCount { .. }
             | WatchClientCommandV1::ReportCueOutcome { .. }
             | WatchClientCommandV1::DismissAlert { .. } => {
-                if let Err(error) = self.watch.owner_command(envelope.into_payload()) {
+                let id = envelope.message_id();
+                let result = self
+                    .watch
+                    .audience_owner_command(connection_id, envelope.into_payload());
+                if let Err(error) = &result {
                     tracing::warn!(?error, "rejected a local episode command");
+                }
+                if let Some(channels) = &self.receipts
+                    && let Some(channel) = channels.lock().unwrap().get_mut(&connection_id)
+                    && channel.requested.take() == Some(id)
+                {
+                    let code = result.as_ref().err().map(|error| match error {
+                        WatchManagerError::UnknownWatch
+                        | WatchManagerError::UnknownEpisode
+                        | WatchManagerError::UnknownAlert => "WATCH_TARGET_NOT_FOUND",
+                        _ => "EPISODE_ACTION_REJECTED",
+                    });
+                    let payload = serde_json::json!({"type":"COMMAND_RECEIPT","error":code,"events":result.unwrap_or_default()});
+                    let receipt = bcsp_contracts::WsServerEnvelope::new(id, payload);
+                    if let Some(out) = channel.outbound.upgrade() {
+                        let _ = out.send(serde_json::to_string(&receipt).expect("JSON receipt"));
+                    }
                 }
             }
             WatchClientCommandV1::HeartbeatAck { .. } => {
@@ -319,7 +425,11 @@ impl WebSocketExtension for LocalWatchRoute {
     }
 
     fn disconnect(&self, connection_id: TraceId) {
+        if let Some(channels) = &self.receipts {
+            channels.lock().unwrap().remove(&connection_id);
+        }
         self.watch.disconnect(connection_id);
+        self.leases.lock().unwrap().remove(&connection_id);
         // After it is detached: the idle period starts when the connection
         // left, not at the last tick that happened to see it.
         self.record_activity();

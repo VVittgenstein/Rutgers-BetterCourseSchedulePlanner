@@ -1,3 +1,4 @@
+import { mergeSettingsEdits } from './settingsEdits';
 import {
   createContext,
   useCallback,
@@ -263,6 +264,7 @@ export interface LocalPersonalContextValue {
   readonly clearError: () => void;
   readonly reload: () => Promise<void>;
   readonly updateSettings: (settings: LocalSettings) => Promise<void>;
+  readonly commitSettings: (settings: LocalSettings, base?: LocalSettings, generation?: number) => Promise<StoredSettings>;
   readonly replaceSelection: (sections: readonly SectionKey[]) => Promise<void>;
   readonly replaceCurrentFilters: (filters: FilterRequestV3) => Promise<void>;
   readonly createSavedView: (name: string) => Promise<void>;
@@ -669,6 +671,19 @@ export function LocalPersonalProvider({
 
   const error = syncStatus.phase === 'FAILED' ? syncStatus.error : null;
 
+  const commitSettings = useCallback((settings: LocalSettings, base?: LocalSettings, generation = bootstrapRef.current.state.stateRevision) => {
+    return enqueue((snapshot) => {
+      if (snapshot.stateRevision !== generation) {
+        throw new DOMException('The settings draft belongs to an earlier personal state.', 'AbortError');
+      }
+      return api.updateSettings({
+        expectedUserStateRevision: generation,
+        expectedRevision: snapshot.settings.revision,
+        value: base ? mergeSettingsEdits(settings, base, snapshot.settings.value) : settings,
+      });
+    }, { ...USER_WRITE, apply: withSettings });
+  }, [api, enqueue]);
+
   const value = useMemo<LocalPersonalContextValue>(() => ({
     bootstrap,
     state: bootstrap.state,
@@ -681,13 +696,8 @@ export function LocalPersonalProvider({
     error,
     clearError: () => announce(LOCAL_SYNC_IDLE),
     reload,
-    updateSettings: async (settings) => {
-      await enqueue(async (snapshot) => api.updateSettings({
-        expectedUserStateRevision: snapshot.stateRevision,
-        expectedRevision: snapshot.settings.revision,
-        value: settings,
-      }), { ...USER_WRITE, apply: withSettings });
-    },
+    commitSettings,
+    updateSettings: async (settings) => { await commitSettings(settings); },
     replaceSelection: async (sections) => {
       await enqueue(async (snapshot) => api.replaceSelection({
         expectedUserStateRevision: snapshot.stateRevision,
@@ -809,6 +819,7 @@ export function LocalPersonalProvider({
       }
     },
   }), [
+    commitSettings,
     announce,
     api,
     bootstrap,

@@ -2,22 +2,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bcsp_catalog::{ProjectionError, to_catalog_discovery_response_v1, to_normalized_catalog_v1};
 use bcsp_contracts::{
-    CatalogContentVersion, CatalogDiscoveryResponseV1, FilterFieldId, FilterOptionV2,
-    FilterOptionsFieldV2, FilterSearchTextV1, InvalidDynamicFilterValueV3, LiveOpenEvidenceV1,
-    LiveOpenStateV1, MatchReasonCode, NormalizedCatalogV1, NormalizedFilterValuesV1,
-    ServiceRuntimeV1, TermCampusKey,
+    CatalogContentVersion, CatalogDiscoveryResponseV1, CatalogSubjectProvenanceV1, FilterFieldId,
+    FilterOptionV2, FilterOptionsFieldV2, FilterSearchTextV1, InvalidDynamicFilterValueV3,
+    LiveOpenEvidenceV1, LiveOpenStateV1, MatchReasonCode, NormalizedCatalogV1,
+    NormalizedFilterValuesV1, ServiceRuntimeV1, TermCampusKey,
 };
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowError, RutgersTermWindowScope};
-#[cfg(test)]
-use bcsp_operational_storage::PublishedCourseFtsDocument;
+use bcsp_open::{OpenFreshnessError, OpenProjectionError};
 use bcsp_operational_storage::{
-    CourseFtsCorpusSignature, CourseTextSearchTokens, CourseVariantSearchHit, OperationalStorage,
-    StorageError,
+    CourseFtsScan, CourseFtsSignatures, CourseTextSearchTokens, CourseVariantSearchHit,
+    DiscoveryState, OperationalStorage, PublishedCatalogSnapshot, StorageError,
+};
+use bcsp_operational_storage::{
+    OpenAttemptCounters, OpenAttemptRecord, OpenBatchObservation, OpenBatchState,
+    OpenCatalogSnapshot, OpenSectionCurrent, PublishedCourseFtsDocument, StorageResult,
 };
 use bcsp_query::{
     CorpusError, OpenEvidence, PreparedCatalogCorpus,
@@ -187,42 +190,27 @@ pub struct PreparedOpenPublicationBarrier {
 }
 
 impl PreparedOpenPublicationBarrier {
-    pub fn commit(mut self) {
+    pub fn commit(self) {
+        self.finish(true);
+    }
+
+    /// The terminal attempt preserved the LKG and cannot make a new target ready.
+    pub fn commit_without_readiness_change(self) {
+        self.finish(false);
+    }
+
+    fn finish(mut self, may_enable_readiness: bool) {
         let Some(admission) = self.admission.take() else {
             return;
         };
-        if let Err(error) = self
-            .demand
-            .registry
-            .commit_open_dirty(&self.target, admission.epoch)
-        {
-            tracing::error!(
-                target: "bcsp_prepared_serving",
-                ?error,
-                open_target = ?self.target,
-                epoch = admission.epoch,
-                "failed to commit prepared Open publication ticket; admission remains conservative",
-            );
-            return;
-        }
-        if self
-            .demand
-            .sender
-            .send(PreparedRebuildRequest::Open(
-                self.target.clone(),
-                admission.epoch,
-            ))
-            .is_err()
-        {
-            // The Open attempt is durable, so never restore the previous
-            // evidence. Admit the conservative overlay and report worker
-            // failure instead of leaving an orphaned dirty epoch.
-            tracing::error!(
-                target: "bcsp_prepared_serving",
-                open_target = ?self.target,
-                epoch = admission.epoch,
-                "prepared Open rebuild channel closed after commit; conservative evidence remains admitted",
-            );
+        if let Err(error) = self.demand.registry.commit_open_dirty(
+            &self.target,
+            admission.epoch,
+            may_enable_readiness,
+            &self.demand.sender,
+        ) {
+            tracing::error!(target: "bcsp_prepared_serving", ?error, open_target = ?self.target,
+                epoch = admission.epoch, "committed Open ticket remains closed until its rebuild");
         }
     }
 }
@@ -240,67 +228,25 @@ impl Drop for PreparedOpenPublicationBarrier {
 impl PreparedServingPublicationBarrier {
     pub fn commit(mut self) {
         self.committed = true;
-        if let Err(error) = self.demand.registry.commit_full_dirty(self.epoch) {
-            tracing::error!(
-                target: "bcsp_prepared_serving",
-                ?error,
-                epoch = self.epoch,
-                "failed to commit prepared FULL publication ticket; admission remains blocked",
-            );
-            return;
-        }
-        if self
+        if let Err(error) = self
             .demand
-            .sender
-            .send(PreparedRebuildRequest::Full(self.epoch))
-            .is_err()
+            .registry
+            .commit_full_dirty(self.epoch, &self.demand.sender)
         {
-            // The DB commit already happened. Retaining the dirty barrier is
-            // the only safe admission state until worker health is restored.
-            tracing::error!(
-                target: "bcsp_prepared_serving",
-                epoch = self.epoch,
-                "prepared rebuild channel closed after an authoritative commit; admission remains blocked",
-            );
+            tracing::error!(target: "bcsp_prepared_serving", ?error, epoch = self.epoch,
+                "committed Catalog ticket remains closed until its rebuild");
         }
     }
 
     pub fn commit_as_open(mut self, target: TermCampusKey) {
         self.committed = true;
-        match self
-            .demand
-            .registry
-            .convert_full_dirty_to_open(self.epoch, &target)
-        {
-            Ok(open_epoch) => {
-                if self
-                    .demand
-                    .sender
-                    .send(PreparedRebuildRequest::Open(target.clone(), open_epoch))
-                    .is_err()
-                {
-                    tracing::error!(
-                        target: "bcsp_prepared_serving",
-                        open_target = ?target,
-                        open_epoch,
-                        "prepared channel closed after non-applied candidate terminal; conservative evidence remains admitted",
-                    );
-                }
-            }
-            Err(error) => {
-                // The authoritative terminal already committed. Keep the FULL
-                // gate and request a conservative full rebuild rather than
-                // ever reopening stale evidence.
-                let _ = self
-                    .demand
-                    .sender
-                    .send(PreparedRebuildRequest::Full(self.epoch));
-                tracing::error!(
-                    target: "bcsp_prepared_serving",
-                    ?error,
-                    "failed to narrow FULL barrier to Open; retaining fail-closed FULL rebuild",
-                );
-            }
+        if let Err(error) = self.demand.registry.convert_full_dirty_to_open(
+            self.epoch,
+            &target,
+            &self.demand.sender,
+        ) {
+            tracing::error!(target: "bcsp_prepared_serving", ?error, epoch = self.epoch,
+                "committed candidate terminal remains gated until its rebuild");
         }
     }
 }
@@ -317,10 +263,25 @@ impl PreparedServingRebuildDemand {
     pub fn begin_publication(
         &self,
     ) -> Result<PreparedServingPublicationBarrier, PreparedServingError> {
+        self.begin_catalog_publication(None)
+    }
+
+    /// Gates the affected target and merged discovery while its Catalog is published.
+    pub fn begin_target_publication(
+        &self,
+        target: TermCampusKey,
+    ) -> Result<PreparedServingPublicationBarrier, PreparedServingError> {
+        self.begin_catalog_publication(Some(target))
+    }
+
+    fn begin_catalog_publication(
+        &self,
+        target: Option<TermCampusKey>,
+    ) -> Result<PreparedServingPublicationBarrier, PreparedServingError> {
         let lifecycle = self.lifecycle.begin()?;
         Ok(PreparedServingPublicationBarrier {
             demand: self.clone(),
-            epoch: self.registry.mark_full_dirty()?,
+            epoch: self.registry.mark_full_dirty(target)?,
             committed: false,
             _lifecycle: lifecycle,
         })
@@ -352,6 +313,7 @@ enum PreparedRebuildRequest {
 /// pending Open overlays; events arriving during build remain queued and force
 /// another pass before the worker becomes idle.
 pub struct PreparedServingRebuildRuntime {
+    generation: u64,
     demand: PreparedServingRebuildDemand,
     cancellation: PreparedRebuildCancellation,
     task: Option<JoinHandle<()>>,
@@ -362,6 +324,7 @@ pub struct PreparedServingRebuildRuntime {
 /// on a committed ticket are released so they fail fast instead of sitting out
 /// their full admission wait behind a worker that will never clear it.
 struct PublicationWorkerGuard {
+    generation: u64,
     lifecycle: PublicationLifecycle,
     registry: Arc<PreparedServingRegistry>,
 }
@@ -369,7 +332,7 @@ struct PublicationWorkerGuard {
 impl Drop for PublicationWorkerGuard {
     fn drop(&mut self) {
         self.lifecycle.stop_accepting();
-        self.registry.close();
+        self.registry.close_worker(self.generation);
     }
 }
 
@@ -385,6 +348,29 @@ impl PreparedServingRebuildRuntime {
         S: crate::ProductStorageAccess + Clone + Send + 'static,
         P: RefreshPolicyProvider + Clone + Send + 'static,
     {
+        Self::spawn_with_clock(
+            storage,
+            policy,
+            counter_audience,
+            open_runtime,
+            registry,
+            SystemApplicationClock,
+        )
+    }
+
+    pub fn spawn_with_clock<S, P, C>(
+        storage: S,
+        policy: P,
+        counter_audience: bcsp_open::OpenCounterAudience,
+        open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
+        registry: Arc<PreparedServingRegistry>,
+        clock: C,
+    ) -> Self
+    where
+        S: crate::ProductStorageAccess + Clone + Send + 'static,
+        P: RefreshPolicyProvider + Clone + Send + 'static,
+        C: ApplicationClock + Clone + 'static,
+    {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let lifecycle = PublicationLifecycle::default();
         let demand = PreparedServingRebuildDemand {
@@ -396,10 +382,11 @@ impl PreparedServingRebuildRuntime {
         let worker_cancellation = cancellation.clone();
         // A registry outlives its worker in tests and across restarts; a new
         // worker re-arms request waiting that an earlier worker's exit closed.
-        registry.reopen();
+        let generation = registry.reopen(&demand.sender);
         let guard_registry = Arc::clone(&registry);
         let task = tokio::spawn(async move {
             let _worker_guard = PublicationWorkerGuard {
+                generation,
                 lifecycle,
                 registry: guard_registry,
             };
@@ -409,186 +396,205 @@ impl PreparedServingRebuildRuntime {
             };
             let mut full_epochs = BTreeSet::new();
             let mut open_targets: BTreeMap<TermCampusKey, BTreeSet<u64>> = BTreeMap::new();
-            let mut shutdown_requested = false;
-            while let Some(request) = receiver.recv().await {
-                if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
-                    shutdown_requested = true;
-                }
+            let mut retry_full = BTreeSet::new();
+            let mut retry_open = BTreeMap::new();
+            let mut separate_open = BTreeMap::<TermCampusKey, BTreeSet<u64>>::new();
+            let mut retry_at = None;
+            'worker: loop {
                 while let Ok(request) = receiver.try_recv() {
                     if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
-                        shutdown_requested = true;
+                        break 'worker;
                     }
                 }
-
-                loop {
-                    let executed_full_epochs = std::mem::take(&mut full_epochs);
-                    let executed_open_epochs = if !executed_full_epochs.is_empty() {
-                        BTreeMap::new()
-                    } else {
-                        std::mem::take(&mut open_targets)
-                    };
-                    let targets = executed_open_epochs.keys().cloned().collect::<Vec<_>>();
-                    let execute_full = !executed_full_epochs.is_empty();
-                    if !execute_full && targets.is_empty() {
-                        break;
-                    }
-
-                    let build_storage = storage.clone();
-                    let policy = policy.clone();
-                    let open_runtime = Arc::clone(&open_runtime);
-                    let build_registry = Arc::clone(&registry);
-                    let build_cancellation = worker_cancellation.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let runtime = SharedRuntimeContext::new(
-                            counter_audience,
-                            SystemApplicationClock,
-                            policy,
-                        );
-                        if execute_full {
-                            rebuild_prepared_serving_from_access_with_cancellation(
-                                &build_storage,
-                                &runtime,
-                                &open_runtime,
-                                service_runtime,
-                                &build_registry,
-                                &build_cancellation,
-                            )
-                        } else {
-                            rebuild_prepared_open_from_access_with_cancellation(
-                                &build_storage,
-                                &runtime,
-                                &open_runtime,
-                                &targets,
-                                &build_registry,
-                                &build_cancellation,
-                            )
-                        }
-                    })
-                    .await;
-
-                    match result {
-                        Ok(Ok(_)) => {
-                            if execute_full {
-                                registry.clear_full_tickets(&executed_full_epochs);
-                            } else {
-                                for (target, epochs) in &executed_open_epochs {
-                                    registry.clear_open_tickets(target, epochs);
-                                }
-                            }
-                        }
-                        Ok(Err(
-                            PreparedServingError::PublicationChanged
-                            | PreparedServingError::SupersededBuild,
-                        )) => {
-                            if shutdown_requested {
-                                // Shutdown is fail-closed: leave the exact
-                                // registry tickets in place while the serving
-                                // surface is being removed, but do not retry
-                                // indefinitely.
-                            } else if execute_full {
-                                full_epochs.extend(executed_full_epochs.iter().copied());
-                            } else {
-                                requeue_open_tickets(&mut open_targets, &executed_open_epochs);
-                            }
-                            tokio::task::yield_now().await;
-                        }
-                        Ok(Err(PreparedServingError::RebuildCancelled)) => {
-                            // Shutdown requested cancellation before this build completed. The
-                            // exact dirty tickets remain fail-closed while the surface drains.
-                        }
-                        Ok(Err(
-                            PreparedServingError::TargetNotPrepared(_)
-                            | PreparedServingError::SnapshotUnavailable
-                            | PreparedServingError::PreparedDictionaryUnavailable,
-                        )) if !execute_full => {
-                            if shutdown_requested {
-                                // See the fail-closed shutdown note above.
-                            } else {
-                                match registry.promote_open_tickets_to_full(&executed_open_epochs) {
-                                    Ok(epoch) => {
-                                        full_epochs.insert(epoch);
-                                    }
-                                    Err(error) => {
-                                        requeue_open_tickets(
-                                            &mut open_targets,
-                                            &executed_open_epochs,
-                                        );
-                                        tracing::error!(
-                                            target: "bcsp_prepared_serving",
-                                            ?error,
-                                            "failed to atomically promote prepared Open tickets to a full rebuild",
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            let source_unchanged = execute_full
-                                && authoritative_foundation_matches_access(&storage, &registry)
-                                    .unwrap_or(false);
-                            if shutdown_requested {
-                                // Do not turn shutdown into an unbounded retry
-                                // loop. Dirty tickets remain fail-closed until
-                                // the surface is gone.
-                            } else if execute_full && source_unchanged {
-                                registry.clear_full_tickets(&executed_full_epochs);
-                            } else if execute_full {
-                                // The authoritative Catalog generation changed.
-                                // Retain the publication barrier and retry with
-                                // bounded backoff; never resurrect the old Arc.
-                                full_epochs.extend(executed_full_epochs.iter().copied());
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            } else {
-                                requeue_open_tickets(&mut open_targets, &executed_open_epochs);
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            }
-                            tracing::warn!(
-                                target: "bcsp_prepared_serving",
-                                ?error,
-                                source_unchanged,
-                                "prepared serving rebuild failed; previous generation is admitted only when authoritative Catalog generation is unchanged",
-                            );
-                        }
-                        Err(error) => {
-                            let source_unchanged = execute_full
-                                && authoritative_foundation_matches_access(&storage, &registry)
-                                    .unwrap_or(false);
-                            if shutdown_requested {
-                                // Same bounded fail-closed shutdown policy as
-                                // storage/build errors above.
-                            } else if execute_full && source_unchanged {
-                                registry.clear_full_tickets(&executed_full_epochs);
-                            } else if execute_full {
-                                full_epochs.extend(executed_full_epochs.iter().copied());
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            } else {
-                                requeue_open_tickets(&mut open_targets, &executed_open_epochs);
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            }
-                            tracing::error!(
-                                target: "bcsp_prepared_serving",
-                                ?error,
-                                source_unchanged,
-                                "prepared serving rebuild worker failed",
-                            );
-                        }
-                    }
-
-                    while let Ok(request) = receiver.try_recv() {
-                        if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
-                            shutdown_requested = true;
-                        }
-                    }
-                    if full_epochs.is_empty() && open_targets.is_empty() {
-                        break;
-                    }
-                }
-                if shutdown_requested && full_epochs.is_empty() && open_targets.is_empty() {
+                if worker_cancellation.requested() {
                     break;
+                }
+                if retry_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                    // A successor worker can already have completed tickets
+                    // queued by a retiring worker.
+                    let Ok(dirty) = registry.dirty.lock() else {
+                        break;
+                    };
+                    retry_full.retain(|id| dirty.full_epochs.contains_key(id));
+                    retry_open.retain(|key, ids: &mut BTreeSet<u64>| {
+                        let Some(active) = dirty.open_epochs.get(key) else {
+                            return false;
+                        };
+                        ids.retain(|id| active.get(id).is_some_and(OpenPhase::committed));
+                        !ids.is_empty()
+                    });
+                    drop(dirty);
+                    full_epochs.append(&mut retry_full);
+                    requeue_open_tickets(&mut separate_open, std::mem::take(&mut retry_open));
+                    retry_at = None;
+                }
+                if full_epochs.is_empty() && open_targets.is_empty() && separate_open.is_empty() {
+                    let request = match retry_at {
+                        Some(at) => tokio::select! {
+                            request = receiver.recv() => request,
+                            _ = tokio::time::sleep_until(at) => continue,
+                        },
+                        None => receiver.recv().await,
+                    };
+                    let Some(request) = request else { break };
+                    if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
+                        break;
+                    }
+                    continue;
+                }
+                let executed_full_epochs = std::mem::take(&mut full_epochs);
+                let execute_full = !executed_full_epochs.is_empty();
+                let mut executed_open_epochs = if execute_full {
+                    BTreeMap::new()
+                } else if let Some((target, mut epochs)) = separate_open.pop_first() {
+                    if let Some(new) = open_targets.remove(&target) {
+                        epochs.extend(new);
+                    }
+                    BTreeMap::from([(target, epochs)])
+                } else {
+                    std::mem::take(&mut open_targets)
+                };
+                if !execute_full {
+                    registry.retire_inactive_open(&mut executed_open_epochs, generation);
+                    if executed_open_epochs.is_empty() {
+                        continue;
+                    }
+                }
+                let build_epochs = executed_full_epochs.clone();
+                let targets = executed_open_epochs.keys().cloned().collect::<Vec<_>>();
+                let build_storage = storage.clone();
+                let policy = policy.clone();
+                let open_runtime = Arc::clone(&open_runtime);
+                let build_registry = Arc::clone(&registry);
+                let build_cancellation = worker_cancellation.clone();
+                let build_clock = clock.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let runtime = SharedRuntimeContext::new(counter_audience, build_clock, policy);
+                    if execute_full {
+                        rebuild_prepared_serving_from_access_with_cancellation(
+                            &build_storage,
+                            &runtime,
+                            &open_runtime,
+                            service_runtime,
+                            &build_registry,
+                            &build_cancellation,
+                            WorkerBuild {
+                                generation,
+                                full_epochs: Some(&build_epochs),
+                            },
+                        )
+                    } else {
+                        rebuild_prepared_open_from_access_with_cancellation(
+                            &build_storage,
+                            &runtime,
+                            &open_runtime,
+                            &targets,
+                            &build_registry,
+                            &build_cancellation,
+                            generation,
+                        )
+                    }
+                })
+                .await;
+                let result = result.unwrap_or_else(|error| {
+                    tracing::error!(target: "bcsp_prepared_serving", ?error, "prepared build task failed");
+                    Err(PreparedServingError::PublicationWorkerUnavailable)
+                });
+
+                if worker_cancellation.requested() {
+                    break;
+                }
+                match result {
+                    Ok(_) if execute_full => {
+                        if let Ok(dirty) = registry.dirty.lock() {
+                            retry_full.extend(
+                                executed_full_epochs
+                                    .iter()
+                                    .filter(|epoch| dirty.full_epochs.contains_key(epoch)),
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        for (target, epochs) in &executed_open_epochs {
+                            registry.clear_open_tickets(target, epochs, Some(generation));
+                        }
+                    }
+                    Err(PreparedServingError::RebuildCancelled) => break,
+                    Err(
+                        ref error @ (PreparedServingError::TargetNotPrepared(_)
+                        | PreparedServingError::SnapshotUnavailable
+                        | PreparedServingError::PreparedDictionaryUnavailable),
+                    ) if !execute_full => {
+                        // Promote the missing target and requeue the other Open tickets.
+                        let promoted = if let PreparedServingError::TargetNotPrepared(target) =
+                            error
+                            && let Some(ids) = executed_open_epochs.remove(target)
+                        {
+                            BTreeMap::from([(target.clone(), ids)])
+                        } else {
+                            std::mem::take(&mut executed_open_epochs)
+                        };
+                        match registry.promote_open_tickets_to_full(&promoted) {
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::error!(target: "bcsp_prepared_serving", ?error, "Open ticket promotion failed");
+                                requeue_open_tickets(&mut retry_open, promoted);
+                            }
+                        }
+                        requeue_open_tickets(&mut open_targets, executed_open_epochs);
+                    }
+                    Err(
+                        PreparedServingError::PublicationChanged
+                        | PreparedServingError::SupersededBuild,
+                    ) => {
+                        // A successful subsequent pass must acknowledge these exact tickets.
+                        retry_full.extend(executed_full_epochs);
+                        requeue_open_tickets(&mut retry_open, executed_open_epochs);
+                        retry_at.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_millis(10)
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "bcsp_prepared_serving", ?error, "prepared serving rebuild failed");
+                        if execute_full {
+                            let check_storage = storage.clone();
+                            let check_registry = registry.clone();
+                            let check_epochs = executed_full_epochs.clone();
+                            let now = clock.now();
+                            let verify_cancellation = worker_cancellation.clone();
+                            let cleared = tokio::task::spawn_blocking(move || {
+                                clear_unchanged_full_tickets(
+                                    &check_storage,
+                                    &check_registry,
+                                    &check_epochs,
+                                    now,
+                                    generation,
+                                    &verify_cancellation,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                            retry_full.extend(executed_full_epochs.difference(&cleared).copied());
+                        } else if executed_open_epochs.len() > 1 {
+                            // Retry independently to identify a bad target and
+                            // publish valid overlays for the rest of the batch.
+                            requeue_open_tickets(&mut separate_open, executed_open_epochs);
+                        } else {
+                            requeue_open_tickets(&mut retry_open, executed_open_epochs);
+                        }
+                    }
+                }
+                if !retry_full.is_empty() || !retry_open.is_empty() {
+                    retry_at.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_secs(1)
+                    });
                 }
             }
         });
         Self {
+            generation,
             demand,
             cancellation,
             task: Some(task),
@@ -604,7 +610,7 @@ impl PreparedServingRebuildRuntime {
         // Release request waiters before draining: the HTTP surface is torn
         // down after this worker, and a request parked on a ticket the
         // worker will no longer clear must not delay exit by its full wait.
-        self.demand.registry.close();
+        self.demand.registry.close_worker(self.generation);
         let _ = self.demand.sender.send(PreparedRebuildRequest::Shutdown);
         let drained = self
             .demand
@@ -633,7 +639,7 @@ impl Drop for PreparedServingRebuildRuntime {
     fn drop(&mut self) {
         self.cancellation.request();
         self.demand.lifecycle.stop_accepting();
-        self.demand.registry.close();
+        self.demand.registry.close_worker(self.generation);
         let _ = self.demand.sender.send(PreparedRebuildRequest::Shutdown);
         if let Some(task) = self.task.take() {
             task.abort();
@@ -661,13 +667,10 @@ fn merge_rebuild_request(
 
 fn requeue_open_tickets(
     pending: &mut BTreeMap<TermCampusKey, BTreeSet<u64>>,
-    executed: &BTreeMap<TermCampusKey, BTreeSet<u64>>,
+    executed: BTreeMap<TermCampusKey, BTreeSet<u64>>,
 ) {
     for (target, epochs) in executed {
-        pending
-            .entry(target.clone())
-            .or_default()
-            .extend(epochs.iter().copied());
+        pending.entry(target).or_default().extend(epochs);
     }
 }
 
@@ -695,7 +698,18 @@ pub struct PreparedOpenOverlay {
     pub catalog_content_version: CatalogContentVersion,
     pub observation_sequence: u64,
     pub attempt_sequence: u64,
+    last_failure_attempt_sequence: Option<u64>,
+    execution_bytes: u64,
     execution: Option<Arc<PreparedQueryOpenOverlay>>,
+}
+
+impl PreparedOpenOverlay {
+    fn matches_batch(&self, batch: Option<&bcsp_operational_storage::OpenBatchState>) -> bool {
+        self.attempt_sequence == batch.map_or(0, |s| s.last_attempt_sequence)
+            && self.observation_sequence == batch.map_or(0, |s| s.last_observation_sequence)
+            && self.last_failure_attempt_sequence
+                == batch.and_then(|s| s.last_failure_attempt_sequence)
+    }
 }
 
 /// Immutable, version-bound serving generation.
@@ -738,14 +752,77 @@ impl Deref for PreparedServingBinding {
 struct PreparedCatalogFoundation {
     discovery: CatalogDiscoveryResponseV1,
     discovered_targets: BTreeSet<TermCampusKey>,
-    ready_targets: BTreeSet<TermCampusKey>,
-    catalogs: BTreeMap<TermCampusKey, Arc<NormalizedCatalogV1>>,
+    catalogs: BTreeMap<TermCampusKey, PreparedTargetCatalog>,
     query_corpora: BTreeMap<String, Arc<PreparedCatalogCorpus>>,
-    dictionaries: BTreeMap<TermCampusKey, PreparedTargetDictionary>,
     source_generation: FoundationSourceGeneration,
-    fts: PreparedFtsIndex,
+    fts: Arc<PreparedFtsIndex>,
+    fts_signature: CourseFtsSignatures,
+    fts_failed_targets: BTreeSet<TermCampusKey>,
+    unavailable_targets: BTreeSet<TermCampusKey>,
     resident_estimated_bytes: u64,
-    fts_index_bytes: u64,
+}
+
+#[derive(Clone)]
+struct PreparedTargetCatalog {
+    catalog: Arc<NormalizedCatalogV1>,
+    dictionary: Arc<PreparedTargetDictionary>,
+    catalog_json_bytes: u64,
+    dictionary_estimated_bytes: u64,
+}
+
+impl PreparedTargetCatalog {
+    fn with_publication(
+        &self,
+        generation: &FoundationTargetGeneration,
+    ) -> Result<(Arc<NormalizedCatalogV1>, u64), PreparedServingError> {
+        let missing = || StorageError::MissingPublishedObservation {
+            scope: "prepared Catalog publication",
+        };
+        let observation = generation.publication.as_ref().ok_or_else(missing)?;
+        let publication = bcsp_catalog::to_catalog_refresh_observation_v1(observation)?;
+        if publication.content_version != Some(self.catalog.content_version)
+            || publication.target != self.catalog.target
+            || publication.counts.course_groups != self.catalog.course_groups.len() as u64
+            || publication.counts.course_variants != self.catalog.course_variants.len() as u64
+            || publication.counts.sections != self.catalog.sections.len() as u64
+            || publication.counts.occurrences != self.catalog.occurrences.len() as u64
+        {
+            return Err(StorageError::InconsistentPublishedVersion {
+                entity_kind: "prepared Catalog publication",
+            }
+            .into());
+        }
+        let payload_digest = publication.payload_digest.ok_or_else(missing)?;
+        let previous = &self.catalog.provenance;
+        if previous.observation_id == publication.observation_id
+            && previous.observed_at == publication.finished_at
+            && previous.payload_digest == payload_digest
+        {
+            return Ok((self.catalog.clone(), self.catalog_json_bytes));
+        }
+        let mut catalog = self.catalog.as_ref().clone();
+        let old_bytes = serialized_bytes(&catalog.provenance)?;
+        catalog.provenance.observation_id = publication.observation_id;
+        catalog.provenance.observed_at = publication.finished_at;
+        catalog.provenance.payload_digest = payload_digest;
+        let bytes = self.catalog_json_bytes - old_bytes + serialized_bytes(&catalog.provenance)?;
+        Ok((Arc::new(catalog), bytes))
+    }
+
+    fn build(
+        catalog: Arc<NormalizedCatalogV1>,
+        catalog_json_bytes: u64,
+        terms: BTreeSet<String>,
+        cancellation: Option<&PreparedRebuildCancellation>,
+    ) -> Result<Self, PreparedServingError> {
+        let dictionary = Arc::new(build_prepared_dictionary(&catalog, terms, cancellation)?);
+        Ok(Self {
+            catalog,
+            catalog_json_bytes,
+            dictionary_estimated_bytes: prepared_dictionary_estimated_bytes(&dictionary)?,
+            dictionary,
+        })
+    }
 }
 
 struct PreparedTargetDictionary {
@@ -764,25 +841,102 @@ static PREPARED_RESIDENT_HIGH_WATERMARK: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FoundationSourceGeneration {
     scope: RutgersTermWindowScope,
-    discovery_content_version: u64,
-    discovery_semantic_sha256: Option<String>,
+    discovery: DiscoveryState,
     targets: BTreeMap<TermCampusKey, FoundationCatalogGeneration>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct FoundationCatalogGeneration {
     catalog_content_version: u64,
+    derivation_version: Option<u32>,
+    accepted_semantic_sha256: Option<String>,
+    section_count: u64,
+    last_published: Option<bcsp_contracts::TraceId>,
     ready: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl FoundationCatalogGeneration {
+    fn same_content(&self, other: &Self) -> bool {
+        self.ready == other.ready
+            && self.catalog_content_version == other.catalog_content_version
+            && self.derivation_version == other.derivation_version
+            && self.accepted_semantic_sha256 == other.accepted_semantic_sha256
+            && self.section_count == other.section_count
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
 struct FoundationTargetGeneration {
-    catalog_content_version: u64,
+    catalog: FoundationCatalogGeneration,
+    publication: Option<bcsp_operational_storage::RefreshObservation>,
     open_catalog_content_version: u64,
-    ready: bool,
+    open_lkg_attempt: Option<bcsp_contracts::TraceId>,
+}
+
+fn live_resident_peak<'a>(snapshots: impl Iterator<Item = &'a PreparedServingSnapshot>) -> u64 {
+    let mut foundations = BTreeSet::new();
+    let mut catalogs = BTreeSet::new();
+    let mut dictionaries = BTreeSet::new();
+    let mut corpora = BTreeSet::new();
+    let mut indexes = BTreeSet::new();
+    let mut overlays = BTreeSet::new();
+    let mut peak = 0_u64;
+    for snapshot in snapshots {
+        let mut resident = snapshot.resident_estimated_bytes;
+        let foundation = &snapshot.foundation;
+        if foundations.insert(Arc::as_ptr(foundation)) {
+            for entry in foundation.catalogs.values() {
+                if !catalogs.insert(Arc::as_ptr(&entry.catalog)) {
+                    resident = resident.saturating_sub(
+                        entry
+                            .catalog_json_bytes
+                            .saturating_mul(4)
+                            .saturating_add(arc_header_bytes()),
+                    );
+                }
+                if !dictionaries.insert(Arc::as_ptr(&entry.dictionary)) {
+                    resident = resident.saturating_sub(
+                        entry
+                            .dictionary_estimated_bytes
+                            .saturating_add(arc_header_bytes()),
+                    );
+                }
+            }
+            for corpus in foundation.query_corpora.values() {
+                if !corpora.insert(Arc::as_ptr(corpus)) {
+                    resident = resident.saturating_sub(
+                        corpus
+                            .index_estimated_bytes()
+                            .saturating_add(arc_header_bytes()),
+                    );
+                }
+            }
+            if foundation.fts.healthy() && !indexes.insert(Arc::as_ptr(&foundation.fts)) {
+                resident = resident.saturating_sub(foundation.fts.prefix_bytes());
+            }
+        } else {
+            resident = resident.saturating_sub(foundation.resident_estimated_bytes);
+        }
+        for overlay in snapshot.open.values() {
+            if let Some(index) = &overlay.execution
+                && !overlays.insert(Arc::as_ptr(index))
+            {
+                resident = resident
+                    .saturating_sub(overlay.execution_bytes.saturating_add(arc_header_bytes()));
+            }
+        }
+        peak = peak.saturating_add(resident);
+    }
+    peak.saturating_add(
+        (indexes.len().saturating_sub(1) as u64).saturating_mul(PREPARED_SQLITE_CACHE_BYTE_BUDGET),
+    )
 }
 
 impl PreparedServingSnapshot {
+    fn replacement_peak(&self, previous: Option<&PreparedServingSnapshot>) -> u64 {
+        live_resident_peak(std::iter::once(self).chain(previous))
+    }
+
     pub fn discovery(&self) -> &CatalogDiscoveryResponseV1 {
         &self.foundation.discovery
     }
@@ -798,7 +952,7 @@ impl PreparedServingSnapshot {
     }
 
     pub fn is_ready(&self, target: &TermCampusKey) -> bool {
-        self.foundation.ready_targets.contains(target)
+        self.foundation.catalogs.contains_key(target)
     }
 
     pub fn catalogs<'snapshot>(
@@ -811,7 +965,7 @@ impl PreparedServingSnapshot {
                 self.foundation
                     .catalogs
                     .get(target)
-                    .map(Arc::as_ref)
+                    .map(|entry| entry.catalog.as_ref())
                     .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
             })
             .collect()
@@ -908,6 +1062,9 @@ impl PreparedServingSnapshot {
         targets: &[TermCampusKey],
         query: &FilterSearchTextV1,
     ) -> Result<TextHitPlan, PreparedServingError> {
+        if !self.foundation.fts.healthy() || !self.foundation.unavailable_targets.is_empty() {
+            return Err(PreparedServingError::PreparedFtsUnavailable);
+        }
         let tokens = CourseTextSearchTokens::try_new(query.tokens())?;
         let catalogs = self.catalogs(targets)?;
         let mut bindings = Vec::with_capacity(catalogs.len());
@@ -962,6 +1119,9 @@ impl PreparedServingSnapshot {
         field: FilterOptionsFieldV2,
         query: Option<&str>,
     ) -> Result<Vec<FilterOptionV2>, PreparedServingError> {
+        if field == FilterOptionsFieldV2::Keyword && !self.foundation.fts.healthy() {
+            return Err(PreparedServingError::PreparedFtsUnavailable);
+        }
         let query = if matches!(
             field,
             FilterOptionsFieldV2::Keyword | FilterOptionsFieldV2::Instructor
@@ -976,8 +1136,9 @@ impl PreparedServingSnapshot {
         for target in targets {
             let dictionary = self
                 .foundation
-                .dictionaries
+                .catalogs
                 .get(target)
+                .map(|entry| entry.dictionary.as_ref())
                 .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
             let options = dictionary
                 .options
@@ -1016,12 +1177,15 @@ impl PreparedServingSnapshot {
         filters: &NormalizedFilterValuesV1,
     ) -> Result<Vec<InvalidDynamicFilterValueV3>, PreparedServingError> {
         for target in targets {
-            if !self.foundation.dictionaries.contains_key(target) {
+            if !self.foundation.catalogs.contains_key(target) {
                 return Err(PreparedServingError::TargetNotPrepared(target.clone()));
             }
         }
         let mut invalid = Vec::new();
         if let Some(keywords) = filters.keywords() {
+            if !self.foundation.fts.healthy() {
+                return Err(PreparedServingError::PreparedFtsUnavailable);
+            }
             for keyword in keywords.tokens() {
                 self.push_invalid_if_missing(
                     targets,
@@ -1102,8 +1266,9 @@ impl PreparedServingSnapshot {
         let normalized = normalize_dynamic_value(field, value);
         let found = targets.iter().any(|target| {
             self.foundation
-                .dictionaries
+                .catalogs
                 .get(target)
+                .map(|entry| entry.dictionary.as_ref())
                 .and_then(|dictionary| dictionary.dynamic_values.get(&field))
                 .is_some_and(|values| values.contains(&normalized))
         });
@@ -1125,7 +1290,7 @@ impl PreparedServingSnapshot {
             .catalogs
             .get(target)
             .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
-        if catalog.content_version.get() == content_version {
+        if catalog.catalog.content_version.get() == content_version {
             Ok(())
         } else {
             Err(PreparedServingError::PublicationChanged)
@@ -1136,39 +1301,58 @@ impl PreparedServingSnapshot {
         &self,
         storage: &mut OperationalStorage,
         now: time::OffsetDateTime,
+        target: Option<&TermCampusKey>,
+        cancellation: &PreparedRebuildCancellation,
     ) -> Result<bool, PreparedServingError> {
-        let current_targets = RutgersTermWindow::at(now, self.foundation.source_generation.scope)?
-            .visible_terms()
-            .iter()
-            .flat_map(|term| product_target_keys(term.term()))
-            .collect::<BTreeSet<_>>();
-        if current_targets
-            != self
-                .foundation
-                .source_generation
-                .targets
-                .keys()
-                .cloned()
-                .collect()
-        {
-            return Ok(false);
-        }
-        let discovery = storage.published_discovery_snapshot()?;
-        if discovery.state.content_version
-            != self.foundation.source_generation.discovery_content_version
-            || discovery.state.semantic_sha256
-                != self.foundation.source_generation.discovery_semantic_sha256
-        {
-            return Ok(false);
-        }
-        for (target, expected) in &self.foundation.source_generation.targets {
-            let state = storage.complete_target_snapshot_state(target)?;
-            let current = FoundationCatalogGeneration {
-                catalog_content_version: state.catalog_content_version,
-                ready: state.ready,
-            };
-            if &current != expected {
+        let source = &self.foundation.source_generation;
+        if let Some(key) = target {
+            if self.foundation.unavailable_targets.contains(key) {
                 return Ok(false);
+            }
+            let visible = RutgersTermWindow::at(now, source.scope)?
+                .visible_terms()
+                .iter()
+                .any(|term| term.term() == key.term() && is_product_campus(key.campus().as_str()));
+            if visible != source.targets.contains_key(key)
+                || scan_fts(storage, Some(key), Some(cancellation), false, |_| Ok(()))?
+                    .by_target
+                    .get(key)
+                    != self.foundation.fts_signature.by_target.get(key)
+            {
+                return Ok(false);
+            }
+        } else {
+            let visible: BTreeSet<_> = RutgersTermWindow::at(now, source.scope)?
+                .visible_terms()
+                .iter()
+                .flat_map(|term| product_target_keys(term.term()))
+                .collect();
+            let published = storage.published_discovery_snapshot()?;
+            to_catalog_discovery_response_v1(&published, &[], now)?;
+            if !self.foundation.fts.healthy()
+                || !self.foundation.unavailable_targets.is_empty()
+                || visible.iter().ne(source.targets.keys())
+                || published.state != source.discovery
+                || scan_fts(storage, None, Some(cancellation), false, |_| Ok(()))?
+                    != self.foundation.fts_signature
+            {
+                return Ok(false);
+            }
+        }
+        for (key, expected) in &source.targets {
+            if target.is_some_and(|target| target != key) {
+                continue;
+            }
+            if foundation_generation(storage, key)?.catalog != *expected {
+                return Ok(false);
+            }
+            // A retained Catalog may have committed a new Open terminal. Its
+            // ticket can clear only when the admitted evidence also matches.
+            if let Some(overlay) = self.open.get(key) {
+                let state = storage.open_batch_state(key)?;
+                if !overlay.matches_batch(state.as_ref()) {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -1190,124 +1374,107 @@ fn materialize_open_evidence_at(
     evidence
 }
 
-fn build_prepared_dictionaries(
-    catalogs: &BTreeMap<TermCampusKey, Arc<NormalizedCatalogV1>>,
-    fts: &PreparedFtsIndex,
-    catalog_estimated_bytes: u64,
+fn build_prepared_dictionary(
+    catalog: &NormalizedCatalogV1,
+    keyword_fts_values: BTreeSet<String>,
     cancellation: Option<&PreparedRebuildCancellation>,
-) -> Result<(BTreeMap<TermCampusKey, PreparedTargetDictionary>, u64), PreparedServingError> {
-    let mut dictionaries = BTreeMap::new();
-    let mut estimated_bytes = 0_u64;
-    for (target, catalog) in catalogs {
+) -> Result<PreparedTargetDictionary, PreparedServingError> {
+    let keyword_identifier_values = catalog
+        .course_groups
+        .iter()
+        .map(|group| group.key.course_string().as_str().to_owned())
+        .collect::<BTreeSet<_>>();
+    let mut options = BTreeMap::new();
+    for field in [
+        FilterOptionsFieldV2::Keyword,
+        FilterOptionsFieldV2::CourseNumberBand,
+        FilterOptionsFieldV2::CourseLevel,
+        FilterOptionsFieldV2::Instructor,
+        FilterOptionsFieldV2::MeetingLocation,
+        FilterOptionsFieldV2::ExamCode,
+    ] {
         check_prepared_rebuild_cancellation(cancellation)?;
-        let keyword_fts_values = fts.term_set(target, catalog.content_version.get())?;
-        let keyword_identifier_values = catalog
-            .course_groups
-            .iter()
-            .map(|group| group.key.course_string().as_str().to_owned())
-            .collect::<BTreeSet<_>>();
-        let mut options = BTreeMap::new();
-        for field in [
-            FilterOptionsFieldV2::Keyword,
-            FilterOptionsFieldV2::CourseNumberBand,
-            FilterOptionsFieldV2::CourseLevel,
-            FilterOptionsFieldV2::Instructor,
-            FilterOptionsFieldV2::MeetingLocation,
-            FilterOptionsFieldV2::ExamCode,
-        ] {
-            check_prepared_rebuild_cancellation(cancellation)?;
-            let mut values = if field == FilterOptionsFieldV2::Keyword {
-                let mut values = BTreeMap::new();
-                for term in &keyword_fts_values {
-                    let term = term.clone();
-                    insert_prepared_option(&mut values, term.clone(), term);
-                }
-                for identifier in &keyword_identifier_values {
-                    let identifier = identifier.clone();
-                    insert_prepared_option(&mut values, identifier.clone(), identifier);
-                }
-                values
-            } else {
-                crate::query_service::collect_catalog_options(&[catalog.as_ref()], field, None)
+        let mut values = if field == FilterOptionsFieldV2::Keyword {
+            let mut values = BTreeMap::new();
+            for term in &keyword_fts_values {
+                let term = term.clone();
+                insert_prepared_option(&mut values, term.clone(), term);
             }
-            .into_values()
-            .collect::<Vec<_>>();
-            sort_prepared_options(field, &mut values);
-            options.insert(field, Arc::<[FilterOptionV2]>::from(values));
+            for identifier in &keyword_identifier_values {
+                let identifier = identifier.clone();
+                insert_prepared_option(&mut values, identifier.clone(), identifier);
+            }
+            values
+        } else {
+            crate::query_service::collect_catalog_options(&[catalog], field, None)
         }
-
-        let mut dynamic_values = BTreeMap::new();
-        dynamic_values.insert(
-            FilterFieldId::CourseText,
-            keyword_fts_values
-                .iter()
-                .chain(&keyword_identifier_values)
-                .map(|value| normalize_dynamic_value(FilterFieldId::CourseText, value))
-                .collect(),
-        );
-        for (option_field, filter_field) in [
-            (
-                FilterOptionsFieldV2::CourseNumberBand,
-                FilterFieldId::CourseNumberBand,
-            ),
-            (
-                FilterOptionsFieldV2::CourseLevel,
-                FilterFieldId::CourseLevel,
-            ),
-            (
-                FilterOptionsFieldV2::Instructor,
-                FilterFieldId::SectionInstructor,
-            ),
-            (
-                FilterOptionsFieldV2::MeetingLocation,
-                FilterFieldId::SectionMeetingLocation,
-            ),
-            (FilterOptionsFieldV2::ExamCode, FilterFieldId::SectionExam),
-        ] {
-            dynamic_values.insert(
-                filter_field,
-                options[&option_field]
-                    .iter()
-                    .map(|option| normalize_dynamic_value(filter_field, &option.value))
-                    .collect(),
-            );
-        }
-        dynamic_values.insert(
-            FilterFieldId::CourseSubject,
-            catalog
-                .course_variants
-                .iter()
-                .filter_map(|variant| crate::query_service::known_value(&variant.subject_code))
-                .map(|value| normalize_dynamic_value(FilterFieldId::CourseSubject, value.as_str()))
-                .collect(),
-        );
-        dynamic_values.insert(
-            FilterFieldId::CourseCoreCode,
-            catalog
-                .course_variants
-                .iter()
-                .filter_map(|variant| crate::query_service::known_value(&variant.core_codes))
-                .flatten()
-                .map(|value| normalize_dynamic_value(FilterFieldId::CourseCoreCode, value.as_str()))
-                .collect(),
-        );
-        let dictionary = PreparedTargetDictionary {
-            options,
-            dynamic_values,
-            keyword_fts_values,
-            keyword_identifier_values,
-        };
-        estimated_bytes = estimated_bytes
-            .checked_add(prepared_dictionary_estimated_bytes(&dictionary)?)
-            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        ensure_prepared_resident_budget(
-            catalog_estimated_bytes
-                .checked_add(estimated_bytes)
-                .ok_or(PreparedServingError::StoredIntegerOutOfRange)?,
-        )?;
-        dictionaries.insert(target.clone(), dictionary);
+        .into_values()
+        .collect::<Vec<_>>();
+        sort_prepared_options(field, &mut values);
+        options.insert(field, Arc::<[FilterOptionV2]>::from(values));
     }
-    Ok((dictionaries, estimated_bytes))
+
+    let mut dynamic_values = BTreeMap::new();
+    dynamic_values.insert(
+        FilterFieldId::CourseText,
+        keyword_fts_values
+            .iter()
+            .chain(&keyword_identifier_values)
+            .map(|value| normalize_dynamic_value(FilterFieldId::CourseText, value))
+            .collect(),
+    );
+    for (option_field, filter_field) in [
+        (
+            FilterOptionsFieldV2::CourseNumberBand,
+            FilterFieldId::CourseNumberBand,
+        ),
+        (
+            FilterOptionsFieldV2::CourseLevel,
+            FilterFieldId::CourseLevel,
+        ),
+        (
+            FilterOptionsFieldV2::Instructor,
+            FilterFieldId::SectionInstructor,
+        ),
+        (
+            FilterOptionsFieldV2::MeetingLocation,
+            FilterFieldId::SectionMeetingLocation,
+        ),
+        (FilterOptionsFieldV2::ExamCode, FilterFieldId::SectionExam),
+    ] {
+        dynamic_values.insert(
+            filter_field,
+            options[&option_field]
+                .iter()
+                .map(|option| normalize_dynamic_value(filter_field, &option.value))
+                .collect(),
+        );
+    }
+    dynamic_values.insert(
+        FilterFieldId::CourseSubject,
+        catalog
+            .course_variants
+            .iter()
+            .filter_map(|variant| crate::query_service::known_value(&variant.subject_code))
+            .map(|value| normalize_dynamic_value(FilterFieldId::CourseSubject, value.as_str()))
+            .collect(),
+    );
+    dynamic_values.insert(
+        FilterFieldId::CourseCoreCode,
+        catalog
+            .course_variants
+            .iter()
+            .filter_map(|variant| crate::query_service::known_value(&variant.core_codes))
+            .flatten()
+            .map(|value| normalize_dynamic_value(FilterFieldId::CourseCoreCode, value.as_str()))
+            .collect(),
+    );
+    Ok(PreparedTargetDictionary {
+        options,
+        dynamic_values,
+        keyword_fts_values,
+        keyword_identifier_values,
+    })
 }
 
 fn insert_prepared_option(
@@ -1433,7 +1600,7 @@ pub struct PreparedServingRegistry {
     dirty: Mutex<PreparedDirtyState>,
     /// Signalled (under `dirty`) on every transition that can open admission
     /// and when the registry closes, so [`Self::snapshot_within`] waiters wake
-    /// exactly when the answer may have changed. A std Condvar because every
+    /// when the scope can bind a generation. A std Condvar because every
     /// request path is synchronous and already runs on tokio's blocking pool.
     dirty_changed: Condvar,
     /// Set once the rebuild worker is gone. Committed tickets then stay
@@ -1450,9 +1617,61 @@ pub struct PreparedServingRegistry {
 
 #[derive(Default)]
 struct PreparedDirtyState {
+    worker: Option<mpsc::UnboundedSender<PreparedRebuildRequest>>,
+    worker_generation: u64,
+    commit_revision: u64,
     next_epoch: u64,
-    full_epochs: BTreeMap<u64, DirtyPhase>,
-    open_epochs: BTreeMap<TermCampusKey, BTreeMap<u64, DirtyPhase>>,
+    full_epochs: BTreeMap<u64, CatalogTicket>,
+    open_epochs: BTreeMap<TermCampusKey, BTreeMap<u64, OpenPhase>>,
+    live_snapshots: Vec<Weak<PreparedServingSnapshot>>,
+}
+
+impl PreparedDirtyState {
+    fn enqueue(
+        &self,
+        original: &mpsc::UnboundedSender<PreparedRebuildRequest>,
+        request: PreparedRebuildRequest,
+    ) -> Result<(), PreparedServingError> {
+        // An admission obtained before shutdown may commit after a new worker
+        // has started. Select its receiver under the same lock as the transition.
+        self.worker
+            .as_ref()
+            .unwrap_or(original)
+            .send(request)
+            .map_err(|_| PreparedServingError::PublicationWorkerUnavailable)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CatalogScope {
+    Discovery,
+    Target(TermCampusKey),
+    Fts,
+}
+
+struct CatalogTicket {
+    scope: CatalogScope,
+    phase: DirtyPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenPhase {
+    Precommit,
+    Committed { may_enable_readiness: bool },
+}
+
+impl OpenPhase {
+    fn committed(&self) -> bool {
+        matches!(self, Self::Committed { .. })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PreparedRead {
+    Catalog,
+    CatalogAndOpen,
+    KeywordSearch,
+    KeywordDictionary,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1493,6 +1712,17 @@ impl PreparedServingRegistry {
         &self,
         timeout: Duration,
     ) -> Result<PreparedServingBinding, PreparedServingError> {
+        self.snapshot_for(None, PreparedRead::CatalogAndOpen, timeout)
+    }
+
+    /// An omitted target slice covers every target. The dirty lock protects both
+    /// admission and the choice of the immutable generation and its Open mask.
+    pub(crate) fn snapshot_for(
+        &self,
+        targets: Option<&[TermCampusKey]>,
+        read: PreparedRead,
+        timeout: Duration,
+    ) -> Result<PreparedServingBinding, PreparedServingError> {
         // Keep the admission guard through the Arc clone. This is the
         // linearization point shared with mark_full_dirty/mark_open_dirty;
         // checking dirty and then dropping it before reading current would
@@ -1502,58 +1732,43 @@ impl PreparedServingRegistry {
             .lock()
             .map_err(|_| PreparedServingError::RegistryUnavailable)?;
         let wait_started = Instant::now();
-        let mut timed_out = false;
-        if admission_blocked(&dirty) && !timeout.is_zero() {
-            if self
+        loop {
+            let current = self
                 .current
                 .read()
-                .map_err(|_| PreparedServingError::RegistryUnavailable)?
-                .is_none()
-            {
-                // No generation has ever been published: waiting cannot
-                // produce one, and the caller's answer is "unavailable", not
-                // "rebuilding".
+                .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+            if !admission_blocked(&dirty, current.as_deref(), targets, read) {
+                let snapshot = current
+                    .clone()
+                    .ok_or(PreparedServingError::SnapshotUnavailable)?;
+                let forced_open_unavailable = dirty.open_epochs.keys().cloned().collect();
+                self.trace_snapshot_access(true, elapsed_micros_u64(wait_started), false);
+                return Ok(PreparedServingBinding {
+                    snapshot,
+                    forced_open_unavailable,
+                });
+            }
+            if current.is_none() && !timeout.is_zero() {
                 self.trace_snapshot_access(false, 0, false);
                 return Err(PreparedServingError::SnapshotUnavailable);
             }
-            let deadline = wait_started + timeout;
-            while admission_blocked(&dirty) {
-                if self.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    timed_out = true;
-                    break;
-                }
-                let (guard, _) = self
-                    .dirty_changed
-                    .wait_timeout(dirty, deadline - now)
-                    .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-                dirty = guard;
+            drop(current);
+            let remaining = timeout.saturating_sub(wait_started.elapsed());
+            let closed = self.closed.load(Ordering::Acquire);
+            if remaining.is_zero() || closed {
+                self.trace_snapshot_access(
+                    false,
+                    elapsed_micros_u64(wait_started),
+                    !closed && !timeout.is_zero(),
+                );
+                return Err(PreparedServingError::SnapshotRebuilding);
             }
+            dirty = self
+                .dirty_changed
+                .wait_timeout(dirty, remaining)
+                .map_err(|_| PreparedServingError::RegistryUnavailable)?
+                .0;
         }
-        let waited_us = elapsed_micros_u64(wait_started);
-        if admission_blocked(&dirty) {
-            // Once an authoritative Full/Open transaction commits, the public
-            // observation/attempt vector may have advanced. Never bind a new
-            // request to the superseded overlay while the worker catches up.
-            // Arcs pinned before the barrier remain valid for their request.
-            self.trace_snapshot_access(false, waited_us, timed_out);
-            return Err(PreparedServingError::SnapshotRebuilding);
-        }
-        let snapshot = self
-            .current
-            .read()
-            .map_err(|_| PreparedServingError::RegistryUnavailable)?
-            .clone()
-            .ok_or(PreparedServingError::SnapshotUnavailable)?;
-        let forced_open_unavailable = dirty.open_epochs.keys().cloned().collect();
-        self.trace_snapshot_access(true, waited_us, false);
-        Ok(PreparedServingBinding {
-            snapshot,
-            forced_open_unavailable,
-        })
     }
 
     /// Releases every [`Self::snapshot_within`] waiter and makes later calls
@@ -1570,8 +1785,41 @@ impl PreparedServingRegistry {
         }
     }
 
-    fn reopen(&self) {
+    fn close_worker(&self, generation: u64) {
+        if let Ok(mut dirty) = self.dirty.lock()
+            && generation == dirty.worker_generation
+        {
+            dirty.worker = None;
+            self.closed.store(true, Ordering::Release);
+            self.notify_admission_changed(&dirty);
+        }
+    }
+
+    fn reopen(&self, sender: &mpsc::UnboundedSender<PreparedRebuildRequest>) -> u64 {
+        let Ok(mut dirty) = self.dirty.lock() else {
+            return 0;
+        };
+        dirty.worker_generation = dirty
+            .worker_generation
+            .checked_add(1)
+            .expect("worker generation exhausted");
+        if let Some(previous) = dirty.worker.replace(sender.clone()) {
+            let _ = previous.send(PreparedRebuildRequest::Shutdown);
+        }
+        for (&epoch, ticket) in &dirty.full_epochs {
+            if ticket.phase == DirtyPhase::Committed {
+                let _ = sender.send(PreparedRebuildRequest::Full(epoch));
+            }
+        }
+        for (target, epochs) in &dirty.open_epochs {
+            for (&epoch, &phase) in epochs {
+                if phase.committed() {
+                    let _ = sender.send(PreparedRebuildRequest::Open(target.clone(), epoch));
+                }
+            }
+        }
         self.closed.store(false, Ordering::Release);
+        dirty.worker_generation
     }
 
     /// Number of [`Self::snapshot_within`] calls that gave up after waiting
@@ -1632,32 +1880,49 @@ impl PreparedServingRegistry {
         );
     }
 
-    fn mark_full_dirty(&self) -> Result<u64, PreparedServingError> {
+    fn mark_full_dirty(&self, target: Option<TermCampusKey>) -> Result<u64, PreparedServingError> {
         let mut dirty = self
             .dirty
             .lock()
             .map_err(|_| PreparedServingError::RegistryUnavailable)?;
         let epoch = next_dirty_epoch(&mut dirty);
-        dirty.full_epochs.insert(epoch, DirtyPhase::Precommit);
+        dirty.full_epochs.insert(
+            epoch,
+            CatalogTicket {
+                scope: target.map_or(CatalogScope::Discovery, CatalogScope::Target),
+                phase: DirtyPhase::Precommit,
+            },
+        );
         Ok(epoch)
     }
 
-    fn commit_full_dirty(&self, epoch: u64) -> Result<(), PreparedServingError> {
+    fn commit_full_dirty(
+        &self,
+        epoch: u64,
+        sender: &mpsc::UnboundedSender<PreparedRebuildRequest>,
+    ) -> Result<(), PreparedServingError> {
         let mut dirty = self
             .dirty
             .lock()
             .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-        let phase = dirty
+        let ticket = dirty
             .full_epochs
             .get_mut(&epoch)
             .ok_or(PreparedServingError::PublicationBarrierUnavailable)?;
-        *phase = DirtyPhase::Committed;
-        Ok(())
+        ticket.phase = DirtyPhase::Committed;
+        dirty.commit_revision = dirty
+            .commit_revision
+            .checked_add(1)
+            .expect("commit revision exhausted");
+        dirty.enqueue(sender, PreparedRebuildRequest::Full(epoch))
     }
 
     fn rollback_full_dirty(&self, epoch: u64) {
         if let Ok(mut dirty) = self.dirty.lock()
-            && dirty.full_epochs.get(&epoch) == Some(&DirtyPhase::Precommit)
+            && dirty
+                .full_epochs
+                .get(&epoch)
+                .is_some_and(|ticket| ticket.phase == DirtyPhase::Precommit)
         {
             dirty.full_epochs.remove(&epoch);
             self.notify_admission_changed(&dirty);
@@ -1677,7 +1942,7 @@ impl PreparedServingRegistry {
             .open_epochs
             .entry(target.clone())
             .or_default()
-            .insert(epoch, DirtyPhase::Precommit);
+            .insert(epoch, OpenPhase::Precommit);
         Ok(OpenDirtyAdmission { epoch })
     }
 
@@ -1685,6 +1950,8 @@ impl PreparedServingRegistry {
         &self,
         target: &TermCampusKey,
         epoch: u64,
+        may_enable_readiness: bool,
+        sender: &mpsc::UnboundedSender<PreparedRebuildRequest>,
     ) -> Result<(), PreparedServingError> {
         let mut dirty = self
             .dirty
@@ -1695,37 +1962,56 @@ impl PreparedServingRegistry {
             .get_mut(target)
             .and_then(|epochs| epochs.get_mut(&epoch))
             .ok_or(PreparedServingError::PublicationBarrierUnavailable)?;
-        *phase = DirtyPhase::Committed;
-        Ok(())
+        *phase = OpenPhase::Committed {
+            may_enable_readiness,
+        };
+        dirty.commit_revision = dirty
+            .commit_revision
+            .checked_add(1)
+            .expect("commit revision exhausted");
+        dirty.enqueue(sender, PreparedRebuildRequest::Open(target.clone(), epoch))
     }
 
     fn convert_full_dirty_to_open(
         &self,
         full_epoch: u64,
         target: &TermCampusKey,
-    ) -> Result<u64, PreparedServingError> {
+        sender: &mpsc::UnboundedSender<PreparedRebuildRequest>,
+    ) -> Result<(), PreparedServingError> {
         let mut dirty = self
             .dirty
             .lock()
             .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-        let phase = dirty
+        dirty.commit_revision = dirty
+            .commit_revision
+            .checked_add(1)
+            .expect("commit revision exhausted");
+        let ticket = dirty
             .full_epochs
-            .remove(&full_epoch)
+            .get_mut(&full_epoch)
             .ok_or(PreparedServingError::PublicationBarrierUnavailable)?;
-        if phase != DirtyPhase::Precommit {
-            dirty.full_epochs.insert(full_epoch, phase);
-            return Err(PreparedServingError::PublicationBarrierUnavailable);
+        if ticket.phase != DirtyPhase::Precommit
+            || matches!(&ticket.scope, CatalogScope::Target(key) if key != target)
+        {
+            // A committed DB terminal with an ambiguous target needs a global rebuild.
+            ticket.scope = CatalogScope::Discovery;
+            ticket.phase = DirtyPhase::Committed;
+            return dirty.enqueue(sender, PreparedRebuildRequest::Full(full_epoch));
         }
+        dirty.full_epochs.remove(&full_epoch);
         let open_epoch = next_dirty_epoch(&mut dirty);
-        dirty
-            .open_epochs
-            .entry(target.clone())
-            .or_default()
-            .insert(open_epoch, DirtyPhase::Committed);
-        // Still blocked by the committed Open ticket; waking is harmless and
-        // keeps "every ticket removal notifies" a rule without exceptions.
+        dirty.open_epochs.entry(target.clone()).or_default().insert(
+            open_epoch,
+            OpenPhase::Committed {
+                may_enable_readiness: false,
+            },
+        );
+        // Readers of Catalog-only data may now bind the current generation.
         self.notify_admission_changed(&dirty);
-        Ok(open_epoch)
+        dirty.enqueue(
+            sender,
+            PreparedRebuildRequest::Open(target.clone(), open_epoch),
+        )
     }
 
     fn rollback_open_dirty(&self, target: &TermCampusKey, admission: OpenDirtyAdmission) {
@@ -1736,7 +2022,7 @@ impl PreparedServingRegistry {
             .open_epochs
             .get(target)
             .and_then(|epochs| epochs.get(&admission.epoch))
-            == Some(&DirtyPhase::Precommit)
+            == Some(&OpenPhase::Precommit)
             && let Some(epochs) = dirty.open_epochs.get_mut(target)
         {
             epochs.remove(&admission.epoch);
@@ -1747,21 +2033,69 @@ impl PreparedServingRegistry {
         }
     }
 
+    // Failed first attempts leave no prepared Open overlay to refresh. Retire
+    // exactly those receipts without promoting them to Catalog publications.
+    fn retire_inactive_open(
+        &self,
+        executed: &mut BTreeMap<TermCampusKey, BTreeSet<u64>>,
+        generation: u64,
+    ) {
+        let Ok(mut dirty) = self.dirty.lock() else {
+            return;
+        };
+        if dirty.worker_generation != generation {
+            return;
+        }
+        let Ok(current) = self.current.read() else {
+            return;
+        };
+        executed.retain(|target, ids| {
+            let Some(active) = dirty.open_epochs.get_mut(target) else {
+                return false;
+            };
+            ids.retain(|id| {
+                if active.get(id)
+                    == Some(&OpenPhase::Committed {
+                        may_enable_readiness: false,
+                    })
+                    && current
+                        .as_ref()
+                        .is_none_or(|snapshot| !snapshot.is_ready(target))
+                {
+                    active.remove(id);
+                }
+                active.get(id).is_some_and(OpenPhase::committed)
+            });
+            if active.is_empty() {
+                dirty.open_epochs.remove(target);
+            }
+            !ids.is_empty()
+        });
+        self.notify_admission_changed(&dirty);
+    }
+
+    #[cfg(test)]
     fn clear_full_tickets(&self, completed: &BTreeSet<u64>) {
         if let Ok(mut dirty) = self.dirty.lock() {
-            dirty.full_epochs.retain(|epoch, phase| {
-                !completed.contains(epoch) || *phase == DirtyPhase::Precommit
+            dirty.full_epochs.retain(|epoch, ticket| {
+                !completed.contains(epoch) || ticket.phase == DirtyPhase::Precommit
             });
             self.notify_admission_changed(&dirty);
         }
     }
 
-    fn clear_open_tickets(&self, target: &TermCampusKey, completed: &BTreeSet<u64>) {
+    fn clear_open_tickets(
+        &self,
+        target: &TermCampusKey,
+        completed: &BTreeSet<u64>,
+        generation: Option<u64>,
+    ) {
         if let Ok(mut dirty) = self.dirty.lock()
+            && generation.is_none_or(|id| id == dirty.worker_generation)
             && let Some(epochs) = dirty.open_epochs.get_mut(target)
         {
             epochs.retain(|epoch, phase| {
-                !completed.contains(epoch) || *phase == DirtyPhase::Precommit
+                !completed.contains(epoch) || *phase == OpenPhase::Precommit
             });
             if epochs.is_empty() {
                 dirty.open_epochs.remove(target);
@@ -1773,7 +2107,7 @@ impl PreparedServingRegistry {
     fn promote_open_tickets_to_full(
         &self,
         executed: &BTreeMap<TermCampusKey, BTreeSet<u64>>,
-    ) -> Result<u64, PreparedServingError> {
+    ) -> Result<BTreeSet<u64>, PreparedServingError> {
         let mut dirty = self
             .dirty
             .lock()
@@ -1785,11 +2119,12 @@ impl PreparedServingRegistry {
                 .ok_or(PreparedServingError::PublicationBarrierUnavailable)?;
             if epochs
                 .iter()
-                .any(|epoch| active.get(epoch) != Some(&DirtyPhase::Committed))
+                .any(|epoch| !active.get(epoch).is_some_and(OpenPhase::committed))
             {
                 return Err(PreparedServingError::PublicationBarrierUnavailable);
             }
         }
+        let mut promoted = BTreeSet::new();
         for (target, epochs) in executed {
             if let Some(active) = dirty.open_epochs.get_mut(target) {
                 active.retain(|epoch, _| !epochs.contains(epoch));
@@ -1797,13 +2132,27 @@ impl PreparedServingRegistry {
                     dirty.open_epochs.remove(target);
                 }
             }
+            for &epoch in epochs {
+                dirty.full_epochs.insert(
+                    epoch,
+                    CatalogTicket {
+                        scope: CatalogScope::Target(target.clone()),
+                        phase: DirtyPhase::Committed,
+                    },
+                );
+                promoted.insert(epoch);
+            }
         }
-        let epoch = next_dirty_epoch(&mut dirty);
-        dirty.full_epochs.insert(epoch, DirtyPhase::Committed);
-        // Admission stays blocked behind the committed Full ticket; see
-        // convert_full_dirty_to_open for why every removal still notifies.
+        if let Some(active) = &dirty.worker {
+            for &epoch in &promoted {
+                active
+                    .send(PreparedRebuildRequest::Full(epoch))
+                    .map_err(|_| PreparedServingError::PublicationWorkerUnavailable)?;
+            }
+        }
+        // The promoted targets remain gated for Catalog and Open reads.
         self.notify_admission_changed(&dirty);
-        Ok(epoch)
+        Ok(promoted)
     }
 
     pub fn publish_if_unchanged(
@@ -1811,6 +2160,37 @@ impl PreparedServingRegistry {
         expected: Option<&Arc<PreparedServingSnapshot>>,
         snapshot: PreparedServingSnapshot,
     ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError> {
+        self.publish_checked(expected, snapshot, None, None)
+    }
+
+    fn commit_revision(&self) -> Result<u64, PreparedServingError> {
+        Ok(self
+            .dirty
+            .lock()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?
+            .commit_revision)
+    }
+
+    fn publish_checked(
+        &self,
+        expected: Option<&Arc<PreparedServingSnapshot>>,
+        snapshot: PreparedServingSnapshot,
+        revision: Option<u64>,
+        worker: Option<WorkerBuild<'_>>,
+    ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError> {
+        ensure_prepared_resident_budget(snapshot.resident_estimated_bytes)?;
+        let mut dirty = self
+            .dirty
+            .lock()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        if revision.is_some_and(|value| value != dirty.commit_revision) {
+            return Err(PreparedServingError::PublicationChanged);
+        }
+        if worker.is_some_and(|w| {
+            w.generation != dirty.worker_generation || self.closed.load(Ordering::Acquire)
+        }) {
+            return Err(PreparedServingError::SupersededBuild);
+        }
         let publish_started = Instant::now();
         let snapshot = Arc::new(snapshot);
         let mut current = self
@@ -1825,8 +2205,74 @@ impl PreparedServingRegistry {
         if !unchanged {
             return Err(PreparedServingError::SupersededBuild);
         }
+        // Bind the verified selector, install every outstanding recovery gate
+        // and retire only receipts included in this build, all under dirty.
+        let failed = &snapshot.foundation.unavailable_targets;
+        let scopes = failed
+            .iter()
+            .cloned()
+            .map(CatalogScope::Target)
+            .chain((!snapshot.foundation.fts.healthy()).then_some(CatalogScope::Fts));
+        for scope in scopes {
+            if dirty
+                .full_epochs
+                .values()
+                .any(|ticket| ticket.phase == DirtyPhase::Committed && ticket.scope == scope)
+            {
+                continue;
+            }
+            let epoch = next_dirty_epoch(&mut dirty);
+            dirty.full_epochs.insert(
+                epoch,
+                CatalogTicket {
+                    scope,
+                    phase: DirtyPhase::Committed,
+                },
+            );
+            dirty
+                .worker
+                .as_ref()
+                .ok_or(PreparedServingError::PublicationWorkerUnavailable)?
+                .send(PreparedRebuildRequest::Full(epoch))
+                .map_err(|_| PreparedServingError::PublicationWorkerUnavailable)?;
+        }
+        if let Some(executed) = worker.and_then(|w| w.full_epochs) {
+            dirty.full_epochs.retain(|id, ticket| {
+                !executed.contains(id)
+                    || ticket.phase == DirtyPhase::Precommit
+                    || match &ticket.scope {
+                        CatalogScope::Discovery => false,
+                        CatalogScope::Target(key) => failed.contains(key),
+                        CatalogScope::Fts => !snapshot.foundation.fts.healthy(),
+                    }
+            });
+        }
+        let mut live = Vec::new();
+        dirty.live_snapshots.retain(|weak| {
+            if let Some(previous) = weak.upgrade() {
+                live.push(previous);
+                true
+            } else {
+                false
+            }
+        });
+        dirty.live_snapshots.push(Arc::downgrade(&snapshot));
         let replacing = current.is_some();
+        let changed_foundation = current
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(&old.foundation, &snapshot.foundation));
         *current = Some(Arc::clone(&snapshot));
+        if changed_foundation {
+            self.notify_admission_changed(&dirty);
+        }
+        drop(current);
+        drop(dirty);
+        let peak = live_resident_peak(
+            std::iter::once(snapshot.as_ref()).chain(live.iter().map(Arc::as_ref)),
+        );
+        let high_watermark = PREPARED_RESIDENT_HIGH_WATERMARK
+            .fetch_max(peak, Ordering::Relaxed)
+            .max(peak);
         let publishes = self
             .publishes
             .fetch_add(1, Ordering::Relaxed)
@@ -1853,15 +2299,23 @@ impl PreparedServingRegistry {
             replacements,
             evictions,
             replaced = replacing,
+            replacement_peak_estimated_bytes = peak,
+            resident_high_watermark = high_watermark,
             capacity = 1_u8,
             foundation_resident_estimated_bytes = snapshot.foundation.resident_estimated_bytes,
             snapshot_resident_estimated_bytes = snapshot.resident_estimated_bytes,
-            fts_index_bytes = snapshot.foundation.fts_index_bytes,
+            fts_index_bytes = snapshot.foundation.fts.index_bytes,
             sqlite_cache_budget_bytes = PREPARED_SQLITE_CACHE_BYTE_BUDGET,
             aggregate_resident_budget_bytes = PREPARED_AGGREGATE_RESIDENT_BYTE_BUDGET,
         );
         Ok(snapshot)
     }
+}
+
+#[derive(Clone, Copy)]
+struct WorkerBuild<'a> {
+    generation: u64,
+    full_epochs: Option<&'a BTreeSet<u64>>,
 }
 
 struct OpenDirtyAdmission {
@@ -1873,15 +2327,47 @@ fn next_dirty_epoch(dirty: &mut PreparedDirtyState) -> u64 {
     dirty.next_epoch
 }
 
-/// The single admission predicate: any Full ticket, or any COMMITTED Open
-/// ticket, closes new bindings. Precommit Open tickets only mask their target
-/// as conservatively unavailable and never block.
-fn admission_blocked(dirty: &PreparedDirtyState) -> bool {
-    !dirty.full_epochs.is_empty()
-        || dirty
-            .open_epochs
-            .values()
-            .any(|epochs| epochs.values().any(|phase| *phase == DirtyPhase::Committed))
+fn admission_blocked(
+    dirty: &PreparedDirtyState,
+    current: Option<&PreparedServingSnapshot>,
+    targets: Option<&[TermCampusKey]>,
+    read: PreparedRead,
+) -> bool {
+    let includes = |target: &TermCampusKey| targets.is_none_or(|scope| scope.contains(target));
+    let reads_open = matches!(
+        read,
+        PreparedRead::KeywordSearch | PreparedRead::CatalogAndOpen
+    );
+    dirty
+        .full_epochs
+        .values()
+        .any(|ticket| match &ticket.scope {
+            CatalogScope::Discovery => true,
+            CatalogScope::Target(target) => {
+                includes(target)
+                    || (read == PreparedRead::KeywordSearch
+                        && ticket.phase == DirtyPhase::Committed)
+            }
+            CatalogScope::Fts => {
+                matches!(
+                    read,
+                    PreparedRead::KeywordDictionary | PreparedRead::KeywordSearch
+                ) || (targets.is_none() && reads_open)
+            }
+        })
+        || dirty.open_epochs.iter().any(|(target, epochs)| {
+            includes(target)
+                && epochs.values().any(|phase| match phase {
+                    OpenPhase::Precommit => false,
+                    OpenPhase::Committed {
+                        may_enable_readiness,
+                    } => {
+                        reads_open
+                            || (*may_enable_readiness
+                                && current.is_none_or(|snapshot| !snapshot.is_ready(target)))
+                    }
+                })
+        })
 }
 
 fn elapsed_micros_u64(started: Instant) -> u64 {
@@ -1909,6 +2395,7 @@ where
         service_runtime,
         registry,
         None,
+        None,
     )
 }
 
@@ -1919,6 +2406,7 @@ fn rebuild_prepared_serving_from_access_with_cancellation<S, C, P>(
     service_runtime: ServiceRuntimeV1,
     registry: &PreparedServingRegistry,
     cancellation: &PreparedRebuildCancellation,
+    worker: WorkerBuild<'_>,
 ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError>
 where
     S: crate::ProductStorageAccess,
@@ -1932,6 +2420,7 @@ where
         service_runtime,
         registry,
         Some(cancellation),
+        Some(worker),
     )
 }
 
@@ -1942,6 +2431,7 @@ fn rebuild_prepared_serving_from_access_inner<S, C, P>(
     service_runtime: ServiceRuntimeV1,
     registry: &PreparedServingRegistry,
     cancellation: Option<&PreparedRebuildCancellation>,
+    worker: Option<WorkerBuild<'_>>,
 ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError>
 where
     S: crate::ProductStorageAccess,
@@ -1949,7 +2439,8 @@ where
     P: RefreshPolicyProvider,
 {
     check_prepared_rebuild_cancellation(cancellation)?;
-    let _rebuild = registry.rebuild_guard()?;
+    let revision = registry.commit_revision()?;
+    let rebuild = registry.rebuild_guard()?;
     let expected = registry.snapshot_for_rebuild().ok();
     check_prepared_rebuild_cancellation(cancellation)?;
     let mut storage = storage_access
@@ -1963,19 +2454,30 @@ where
             runtime,
             open_runtime,
             service_runtime,
+            expected
+                .as_deref()
+                .map(|snapshot| snapshot.foundation.as_ref()),
             cancellation,
+            worker.is_some(),
         )?
     } else {
-        build_prepared_serving_snapshot_inner(
+        let built = build_prepared_serving_snapshot_inner(
             &mut storage,
             runtime,
             open_runtime,
             service_runtime,
+            expected
+                .as_deref()
+                .map(|snapshot| snapshot.foundation.as_ref()),
             cancellation,
-        )?
+            worker.is_some(),
+        )?;
+        drop(storage);
+        built
     };
     check_prepared_rebuild_cancellation(cancellation)?;
-    registry.publish_if_unchanged(expected.as_ref(), snapshot)
+    drop(rebuild);
+    registry.publish_checked(expected.as_ref(), snapshot, Some(revision), worker)
 }
 
 /// Serializes and publishes a lightweight Open-only generation. The Catalog
@@ -1999,6 +2501,7 @@ where
         targets,
         registry,
         None,
+        None,
     )
 }
 
@@ -2009,6 +2512,7 @@ fn rebuild_prepared_open_from_access_with_cancellation<S, C, P>(
     targets: &[TermCampusKey],
     registry: &PreparedServingRegistry,
     cancellation: &PreparedRebuildCancellation,
+    generation: u64,
 ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError>
 where
     S: crate::ProductStorageAccess,
@@ -2022,6 +2526,7 @@ where
         targets,
         registry,
         Some(cancellation),
+        Some(generation),
     )
 }
 
@@ -2032,6 +2537,7 @@ fn rebuild_prepared_open_from_access_inner<S, C, P>(
     targets: &[TermCampusKey],
     registry: &PreparedServingRegistry,
     cancellation: Option<&PreparedRebuildCancellation>,
+    generation: Option<u64>,
 ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError>
 where
     S: crate::ProductStorageAccess,
@@ -2039,7 +2545,7 @@ where
     P: RefreshPolicyProvider,
 {
     check_prepared_rebuild_cancellation(cancellation)?;
-    let _rebuild = registry.rebuild_guard()?;
+    let rebuild = registry.rebuild_guard()?;
     let expected = registry.snapshot_for_rebuild()?;
     check_prepared_rebuild_cancellation(cancellation)?;
     let mut storage = storage_access
@@ -2050,10 +2556,22 @@ where
         drop(storage);
         rebuild_prepared_open_overlay(&mut reader, runtime, open_runtime, &expected, targets)?
     } else {
-        rebuild_prepared_open_overlay(&mut storage, runtime, open_runtime, &expected, targets)?
+        let built =
+            rebuild_prepared_open_overlay(&mut storage, runtime, open_runtime, &expected, targets)?;
+        drop(storage);
+        built
     };
     check_prepared_rebuild_cancellation(cancellation)?;
-    registry.publish_if_unchanged(Some(&expected), snapshot)
+    drop(rebuild);
+    registry.publish_checked(
+        Some(&expected),
+        snapshot,
+        None,
+        generation.map(|generation| WorkerBuild {
+            generation,
+            full_epochs: None,
+        }),
+    )
 }
 
 fn check_prepared_rebuild_cancellation(
@@ -2062,29 +2580,92 @@ fn check_prepared_rebuild_cancellation(
     cancellation.map_or(Ok(()), PreparedRebuildCancellation::check)
 }
 
-fn authoritative_foundation_matches_access<S>(
+/// Separately verify each committed scope after a failed build. A failure on
+/// one target must not keep another unchanged publication ticket pending.
+fn clear_unchanged_full_tickets<S: crate::ProductStorageAccess>(
     storage_access: &S,
     registry: &PreparedServingRegistry,
-) -> Result<bool, PreparedServingError>
-where
-    S: crate::ProductStorageAccess,
-{
-    let snapshot = registry.snapshot_for_rebuild()?;
+    epochs: &BTreeSet<u64>,
+    now: time::OffsetDateTime,
+    generation: u64,
+    cancellation: &PreparedRebuildCancellation,
+) -> Result<BTreeSet<u64>, PreparedServingError> {
+    let (snapshot, tickets, revision) = {
+        let dirty = registry
+            .dirty
+            .lock()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        if dirty.worker_generation != generation {
+            return Ok(BTreeSet::new());
+        }
+        let snapshot = registry.snapshot_for_rebuild()?;
+        let mut tickets = BTreeMap::<CatalogScope, BTreeSet<u64>>::new();
+        for epoch in epochs {
+            if let Some(ticket) = dirty.full_epochs.get(epoch)
+                && ticket.phase == DirtyPhase::Committed
+            {
+                tickets
+                    .entry(ticket.scope.clone())
+                    .or_default()
+                    .insert(*epoch);
+            }
+        }
+        (snapshot, tickets, dirty.commit_revision)
+    };
+    let verify = |storage: &mut OperationalStorage| {
+        let mut verified = BTreeSet::new();
+        for (scope, ids) in tickets {
+            let target = match &scope {
+                CatalogScope::Discovery => None,
+                CatalogScope::Target(key) => Some(key),
+                CatalogScope::Fts => continue,
+            };
+            if snapshot
+                .authoritative_foundation_matches(storage, now, target, cancellation)
+                .unwrap_or(false)
+            {
+                verified.extend(ids);
+            }
+        }
+        verified
+    };
     let mut storage = storage_access
         .lock_operational()
         .map_err(|_| PreparedServingError::StorageAccessUnavailable)?;
-    let reader = storage.open_prepared_snapshot_reader()?;
-    if let Some(mut reader) = reader {
+    let verified = if let Some(mut reader) = storage.open_prepared_snapshot_reader()? {
         drop(storage);
-        snapshot.authoritative_foundation_matches(&mut reader, SystemApplicationClock.now())
+        verify(&mut reader)
     } else {
-        snapshot.authoritative_foundation_matches(&mut storage, SystemApplicationClock.now())
+        let verified = verify(&mut storage);
+        drop(storage);
+        verified
+    };
+    let mut dirty = registry
+        .dirty
+        .lock()
+        .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+    let current = registry
+        .current
+        .read()
+        .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+    if dirty.worker_generation != generation
+        || dirty.commit_revision != revision
+        || registry.closed.load(Ordering::Acquire)
+        || !current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+    {
+        return Ok(BTreeSet::new());
     }
+    for epoch in &verified {
+        dirty.full_epochs.remove(epoch);
+    }
+    registry.notify_admission_changed(&dirty);
+    Ok(verified)
 }
 
-/// Builds a complete generation from one SQLite read snapshot. Callers use a
-/// dedicated read-only connection for production rebuilds; the in-memory
-/// fixture fallback runs only during startup/test composition.
+/// Builds a cold generation and rechecks the authoritative inputs before returning.
+/// File-backed rebuilds use a dedicated read-only connection.
 pub fn build_prepared_serving_snapshot<C, P>(
     storage: &mut OperationalStorage,
     runtime: &SharedRuntimeContext<C, P>,
@@ -2095,7 +2676,15 @@ where
     C: ApplicationClock,
     P: RefreshPolicyProvider,
 {
-    build_prepared_serving_snapshot_inner(storage, runtime, open_runtime, service_runtime, None)
+    build_prepared_serving_snapshot_inner(
+        storage,
+        runtime,
+        open_runtime,
+        service_runtime,
+        None,
+        None,
+        false,
+    )
 }
 
 fn build_prepared_serving_snapshot_inner<C, P>(
@@ -2103,7 +2692,9 @@ fn build_prepared_serving_snapshot_inner<C, P>(
     runtime: &SharedRuntimeContext<C, P>,
     open_runtime: &OpenRuntimeSnapshotRegistry,
     service_runtime: ServiceRuntimeV1,
+    base: Option<&PreparedCatalogFoundation>,
     cancellation: Option<&PreparedRebuildCancellation>,
+    isolate: bool,
 ) -> Result<PreparedServingSnapshot, PreparedServingError>
 where
     C: ApplicationClock,
@@ -2135,114 +2726,265 @@ where
         })
         .collect::<BTreeSet<_>>();
 
-    let target_generations = allowed_targets
-        .iter()
-        .map(|target| {
-            let state = storage.complete_target_snapshot_state(target)?;
-            Ok((target.clone(), foundation_generation(&state)))
-        })
-        .collect::<Result<BTreeMap<TermCampusKey, FoundationTargetGeneration>, StorageError>>()?;
-    let source_generation = FoundationSourceGeneration {
-        scope,
-        discovery_content_version: published_discovery.state.content_version,
-        discovery_semantic_sha256: published_discovery.state.semantic_sha256.clone(),
-        targets: target_generations
-            .iter()
-            .map(|(target, generation)| {
-                (
-                    target.clone(),
-                    FoundationCatalogGeneration {
-                        catalog_content_version: generation.catalog_content_version,
-                        ready: generation.ready,
-                    },
-                )
-            })
-            .collect(),
+    let mut target_generations = BTreeMap::new();
+    let mut unavailable_targets = BTreeSet::new();
+    for target in &allowed_targets {
+        check_prepared_rebuild_cancellation(cancellation)?;
+        if let Some(generation) = target_result(
+            foundation_generation(storage, target),
+            target,
+            isolate,
+            &mut unavailable_targets,
+        )? {
+            target_generations.insert(target.clone(), generation);
+        }
+    }
+    let (fts, initial_scan) =
+        prepare_immutable_fts(storage, base.map(|old| &old.fts), isolate, cancellation)?;
+    let mut fts_failed_targets = initial_scan
+        .as_ref()
+        .map(|report| report.failed_targets.clone())
+        .unwrap_or_default();
+    // An incomplete scan cannot clear a prior FTS failure. Catalog and Open
+    // failures are checked independently against this generation's data.
+    if isolate
+        && initial_scan
+            .as_ref()
+            .is_none_or(|report| report.has_unassigned_rows)
+        && let Some(old) = base
+    {
+        fts_failed_targets.extend(old.fts_failed_targets.iter().cloned());
+    }
+    unavailable_targets.extend(fts_failed_targets.iter().cloned());
+    let fts_signature = if let Some(report) = &initial_scan {
+        report.signatures.clone()
+    } else {
+        CourseFtsSignatures {
+            corpus: bcsp_operational_storage::CourseFtsCorpusSignature {
+                row_count: 0,
+                document_bytes: 0,
+                sha256: String::new(),
+            },
+            by_target: BTreeMap::new(),
+        }
     };
-
-    let mut ready_targets = BTreeSet::new();
+    tracing::debug!(target: "bcsp_performance", phase = "prepared_fts_index_ready");
     let mut catalogs = BTreeMap::new();
-    let mut open = BTreeMap::new();
-    // BM25 uses corpus-wide statistics before the target predicate is
-    // applied. Stream every authoritative row into a bounded-cache temporary
-    // SQLite index instead of retaining the history-sized corpus in memory.
-    let (fts, fts_signature) = PreparedFtsIndex::build_from_storage(storage, cancellation)?;
-    check_prepared_rebuild_cancellation(cancellation)?;
     let mut discovery_catalogs = Vec::new();
+    let mut reuse_discovery = BTreeSet::new();
+    let mut catalog_json_bytes = 0_u64;
+    let mut dictionary_estimated_bytes = 0_u64;
+    // A selector-supplied subject takes precedence over its Catalog label.
+    // If the selector drops that code, recover the previously hidden Catalog label.
+    let selector_subjects: BTreeSet<_> = selector
+        .subjects
+        .iter()
+        .map(|s| (&s.target, &s.code))
+        .collect();
+    let lost_subjects: BTreeSet<_> = base
+        .into_iter()
+        .flat_map(|base| &base.discovery.subjects)
+        .filter(|s| {
+            matches!(s.provenance, CatalogSubjectProvenanceV1::Discovery { .. })
+                && !selector_subjects.contains(&(&s.target, &s.code))
+        })
+        .map(|s| &s.target)
+        .collect();
     for (target, generation) in &target_generations {
         check_prepared_rebuild_cancellation(cancellation)?;
-        if !generation.ready {
+        if !generation.catalog.ready || unavailable_targets.contains(target) {
             continue;
         }
-        let published = storage
-            .published_catalog_snapshot(target)?
-            .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
-        let catalog = to_normalized_catalog_v1(&published)?;
-        ready_targets.insert(target.clone());
-        discovery_catalogs.push(published);
-        catalogs.insert(target.clone(), Arc::new(catalog));
+        let previous = base
+            .filter(|old| {
+                old.source_generation
+                    .targets
+                    .get(target)
+                    .is_some_and(|previous| previous.same_content(&generation.catalog))
+            })
+            .and_then(|old| old.catalogs.get(target).map(|entry| (old, entry)));
+        let mut build_target = || -> Result<PreparedTargetCatalog, PreparedServingError> {
+            let selected = discovered_targets.contains(target);
+            let same_terms = base.is_some_and(|old| {
+                old.fts.healthy() == fts.healthy()
+                    && old.fts_signature.by_target.get(target)
+                        == fts_signature.by_target.get(target)
+            });
+            let (catalog, bytes) = if let Some((old, entry)) = previous {
+                if selected {
+                    if old.discovered_targets.contains(target) && !lost_subjects.contains(target) {
+                        reuse_discovery.insert(target.clone());
+                    } else {
+                        discovery_catalogs.push(load_prepared_catalog(storage, target)?);
+                    }
+                }
+                let (catalog, bytes) = entry.with_publication(generation)?;
+                if same_terms {
+                    return Ok(PreparedTargetCatalog {
+                        catalog,
+                        catalog_json_bytes: bytes,
+                        ..entry.clone()
+                    });
+                }
+                (catalog, bytes)
+            } else {
+                let published = load_prepared_catalog(storage, target)?;
+                let catalog = Arc::new(to_normalized_catalog_v1(&published)?);
+                let bytes = serialized_bytes(catalog.as_ref())?;
+                if selected {
+                    discovery_catalogs.push(published);
+                }
+                (catalog, bytes)
+            };
+            let terms = if fts.healthy() {
+                fts.term_set(target, catalog.content_version.get())?
+            } else {
+                BTreeSet::new()
+            };
+            PreparedTargetCatalog::build(catalog, bytes, terms, cancellation)
+        };
+        let Some(entry) = target_result(build_target(), target, isolate, &mut unavailable_targets)?
+        else {
+            reuse_discovery.remove(target);
+            continue;
+        };
+        catalog_json_bytes = catalog_json_bytes
+            .checked_add(entry.catalog_json_bytes)
+            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
+        dictionary_estimated_bytes = dictionary_estimated_bytes
+            .checked_add(entry.dictionary_estimated_bytes)
+            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
+        ensure_prepared_resident_budget(
+            catalog_json_bytes
+                .checked_mul(4)
+                .and_then(|bytes| bytes.checked_add(dictionary_estimated_bytes))
+                .ok_or(PreparedServingError::StoredIntegerOutOfRange)?,
+        )?;
+        catalogs.insert(target.clone(), entry);
     }
-    let query_corpora = build_prepared_query_corpora(&catalogs, cancellation)?;
-    for (target, catalog) in &catalogs {
-        check_prepared_rebuild_cancellation(cancellation)?;
-        let corpus = query_corpora
-            .get(target.term().as_str())
-            .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
-        open.insert(
-            target.clone(),
-            project_prepared_open_overlay(
-                storage,
-                runtime,
-                open_runtime,
-                policy,
-                target,
-                catalog,
-                corpus,
-            )?,
-        );
-    }
-
-    let mut discovery =
-        to_catalog_discovery_response_v1(&published_discovery, &discovery_catalogs, now)?;
-    discovery.targets.retain(|target| {
-        discovered_targets.contains(&target.key) && allowed_targets.contains(&target.key)
-    });
+    discovery_catalogs.retain(|raw| catalogs.contains_key(&raw.target));
+    let mut discovery = if discovery_catalogs.is_empty() {
+        selector
+    } else {
+        match to_catalog_discovery_response_v1(&published_discovery, &discovery_catalogs, now) {
+            Ok(projection) => projection,
+            Err(_) if isolate => {
+                // Attribute a failed dictionary projection to its own published Catalog.
+                let mut valid = Vec::new();
+                for raw in std::mem::take(&mut discovery_catalogs) {
+                    let projection = to_catalog_discovery_response_v1(
+                        &published_discovery,
+                        std::slice::from_ref(&raw),
+                        now,
+                    );
+                    if target_result(
+                        projection.map_err(Into::into),
+                        &raw.target,
+                        true,
+                        &mut unavailable_targets,
+                    )?
+                    .is_some()
+                    {
+                        valid.push(raw);
+                    } else if let Some(entry) = catalogs.remove(&raw.target) {
+                        catalog_json_bytes -= entry.catalog_json_bytes;
+                        dictionary_estimated_bytes -= entry.dictionary_estimated_bytes;
+                    }
+                }
+                to_catalog_discovery_response_v1(&published_discovery, &valid, now)?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    drop(discovery_catalogs);
     discovery
         .subjects
-        .retain(|subject| ready_targets.contains(&subject.target));
-    discovery
-        .core_code_dictionaries
-        .retain(|dictionary| ready_targets.contains(&dictionary.target));
-
-    // A concurrent publication must never produce a mixed generation. The
-    // entire build is discarded if either discovery or any Catalog binding
-    // changed while the independent reader was projecting it.
-    if storage.published_discovery_snapshot()? != published_discovery {
-        return Err(PreparedServingError::PublicationChanged);
+        .retain(|subject| catalogs.contains_key(&subject.target));
+    if let Some(base) = base.filter(|_| !reuse_discovery.is_empty()) {
+        merge_reused_discovery(&mut discovery, &base.discovery, &reuse_discovery, &catalogs);
     }
-    for (target, expected) in &target_generations {
+
+    let mut query_corpora = match build_prepared_query_corpora(&catalogs, base, cancellation) {
+        Err(error @ PreparedServingError::Corpus(_)) if isolate => {
+            let mut removed = Vec::new();
+            for (target, entry) in &catalogs {
+                check_prepared_rebuild_cancellation(cancellation)?;
+                let validation = bcsp_query::CatalogCorpus::try_new(std::slice::from_ref(
+                    entry.catalog.as_ref(),
+                ));
+                if target_result(
+                    validation.map_err(Into::into),
+                    target,
+                    true,
+                    &mut unavailable_targets,
+                )?
+                .is_none()
+                {
+                    removed.push(target.clone());
+                }
+            }
+            if removed.is_empty() {
+                return Err(error);
+            }
+            for target in removed {
+                catalogs.remove(&target);
+            }
+            build_prepared_query_corpora(&catalogs, base, cancellation)?
+        }
+        result => result?,
+    };
+    let mut open = BTreeMap::new();
+    for (target, entry) in &catalogs {
         check_prepared_rebuild_cancellation(cancellation)?;
-        let current = foundation_generation(&storage.complete_target_snapshot_state(target)?);
-        if &current != expected {
-            return Err(PreparedServingError::PublicationChanged);
+        let corpus = &query_corpora[target.term().as_str()];
+        let overlay = project_prepared_open_overlay(
+            storage,
+            runtime,
+            open_runtime,
+            policy,
+            target,
+            &entry.catalog,
+            corpus,
+        );
+        if let Some(overlay) = target_result(overlay, target, isolate, &mut unavailable_targets)? {
+            open.insert(target.clone(), overlay);
         }
     }
-    if storage.course_fts_corpus_signature()? != fts_signature {
-        return Err(PreparedServingError::PublicationChanged);
+    if open.len() != catalogs.len() {
+        catalogs.retain(|key, _| open.contains_key(key));
+        query_corpora = build_prepared_query_corpora(&catalogs, base, cancellation)?;
     }
-
-    let catalog_json_bytes = catalogs.values().try_fold(0_u64, |total, catalog| {
-        let mut writer = CountingWriter::default();
-        serde_json::to_writer(&mut writer, catalog.as_ref())?;
-        total
-            .checked_add(writer.bytes)
-            .ok_or(PreparedServingError::StoredIntegerOutOfRange)
-    })?;
+    discovery.targets.retain(|target| {
+        discovered_targets.contains(&target.key) && !unavailable_targets.contains(&target.key)
+    });
+    if !unavailable_targets.is_empty() {
+        discovery
+            .subjects
+            .retain(|subject| catalogs.contains_key(&subject.target));
+        discovery
+            .core_code_dictionaries
+            .retain(|dict| catalogs.contains_key(&dict.target));
+        // Each subset is bounded by the checked totals accumulated above.
+        catalog_json_bytes = catalogs
+            .values()
+            .map(|entry| entry.catalog_json_bytes)
+            .sum();
+        dictionary_estimated_bytes = catalogs
+            .values()
+            .map(|entry| entry.dictionary_estimated_bytes)
+            .sum();
+    }
+    let source_generation = FoundationSourceGeneration {
+        scope,
+        discovery: published_discovery.state.clone(),
+        targets: target_generations
+            .iter()
+            .map(|(key, state)| (key.clone(), state.catalog.clone()))
+            .collect(),
+    };
     let catalog_estimated_bytes = catalog_json_bytes
         .checked_mul(4)
         .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-    let (dictionaries, dictionary_estimated_bytes) =
-        build_prepared_dictionaries(&catalogs, &fts, catalog_estimated_bytes, cancellation)?;
     check_prepared_rebuild_cancellation(cancellation)?;
     let query_index_estimated_bytes = prepared_query_index_estimated_bytes(&query_corpora);
     let open_index_estimated_bytes = prepared_open_index_estimated_bytes(&open);
@@ -2252,14 +2994,61 @@ where
     // indexes count their owned vectors, hash buckets and collision storage;
     // Catalog Arcs do not double-count the already bounded Catalog objects.
     // The FTS temp database has its own explicit 16 MiB page-cache bound.
+    let metadata_estimated_bytes = foundation_metadata_bytes(
+        &discovery,
+        &source_generation,
+        &fts_signature,
+        &discovered_targets,
+        &unavailable_targets,
+        &fts_failed_targets,
+    )?;
     let foundation_resident_estimated_bytes = catalog_estimated_bytes
-        .checked_add(dictionary_estimated_bytes)
+        .checked_add(fts.prefix_bytes())
+        .and_then(|bytes| bytes.checked_add(metadata_estimated_bytes))
+        .and_then(|bytes| bytes.checked_add(dictionary_estimated_bytes))
         .and_then(|bytes| bytes.checked_add(query_index_estimated_bytes))
         .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
     let resident_estimated_bytes = foundation_resident_estimated_bytes
         .checked_add(open_index_estimated_bytes)
         .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
     ensure_prepared_resident_budget(resident_estimated_bytes)?;
+    let final_scan = recover_fts(
+        storage
+            .verify_course_fts(
+                isolate,
+                check_fts_scan(cancellation, "prepared_fts_verification_scan"),
+            )
+            .map_err(Into::into),
+        isolate,
+        cancellation,
+    )?;
+    if final_scan != initial_scan {
+        return Err(PreparedServingError::PublicationChanged);
+    }
+    if storage.published_discovery_snapshot()? != published_discovery {
+        return Err(PreparedServingError::PublicationChanged);
+    }
+    for (target, expected) in &target_generations {
+        check_prepared_rebuild_cancellation(cancellation)?;
+        if foundation_generation(storage, target)? != *expected {
+            return Err(PreparedServingError::PublicationChanged);
+        }
+        if let Some(overlay) = open.get(target)
+            && !overlay.matches_batch(storage.open_batch_state(target)?.as_ref())
+        {
+            return Err(PreparedServingError::PublicationChanged);
+        }
+    }
+    for target in allowed_targets
+        .iter()
+        .filter(|key| !target_generations.contains_key(*key))
+    {
+        match foundation_generation(storage, target) {
+            Err(error) if is_target_data_error(&error) => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(PreparedServingError::PublicationChanged),
+        }
+    }
     let resident_high_watermark = PREPARED_RESIDENT_HIGH_WATERMARK
         .fetch_max(resident_estimated_bytes, Ordering::Relaxed)
         .max(resident_estimated_bytes);
@@ -2269,7 +3058,7 @@ where
         phase = "prepared_snapshot_build",
         elapsed_us = u64::try_from(build_elapsed.as_micros()).unwrap_or(u64::MAX),
         elapsed_ms = build_elapsed.as_secs_f64() * 1_000.0,
-        ready_targets = ready_targets.len(),
+        ready_targets = catalogs.len(),
         catalog_json_bytes,
         dictionary_estimated_bytes,
         query_index_estimated_bytes,
@@ -2278,8 +3067,10 @@ where
         resident_estimated_bytes,
         resident_budget_bytes = PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET,
         resident_high_watermark,
-        fts_rows = fts_signature.row_count,
-        fts_document_bytes = fts_signature.document_bytes,
+        fts_healthy = fts.healthy(),
+        unavailable_targets = unavailable_targets.len(),
+        fts_rows = fts_signature.corpus.row_count,
+        fts_document_bytes = fts_signature.corpus.document_bytes,
         fts_index_bytes = fts.index_bytes,
         sqlite_cache_kib = PREPARED_SQLITE_CACHE_BYTE_BUDGET / 1024,
         aggregate_resident_budget_bytes = PREPARED_AGGREGATE_RESIDENT_BYTE_BUDGET,
@@ -2290,13 +3081,13 @@ where
         foundation: Arc::new(PreparedCatalogFoundation {
             discovery,
             discovered_targets,
-            ready_targets,
             catalogs,
             query_corpora,
-            dictionaries,
             source_generation,
             resident_estimated_bytes: foundation_resident_estimated_bytes,
-            fts_index_bytes: fts.index_bytes,
+            fts_signature,
+            fts_failed_targets,
+            unavailable_targets,
             fts,
         }),
         open,
@@ -2304,12 +3095,177 @@ where
     })
 }
 
+fn target_storage_error(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Json(_)
+            | StorageError::Identity(_)
+            | StorageError::InvalidStoredProjection { .. }
+            | StorageError::InvalidStoredTraceId { .. }
+            | StorageError::InvalidStoredTimestamp { .. }
+            | StorageError::OrphanedStoredEntity { .. }
+            | StorageError::InvalidStoredSourceOwnership { .. }
+            | StorageError::InconsistentPublishedVersion { .. }
+            | StorageError::MissingPublishedObservation { .. }
+            | StorageError::UnknownRefreshStatus
+            | StorageError::StoredIntegerOutOfRange
+            | StorageError::Sqlite(
+                rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::IntegralValueOutOfRange(..)
+                    | rusqlite::Error::Utf8Error(..)
+                    | rusqlite::Error::InvalidColumnType(..)
+            )
+    )
+}
+
+fn is_target_data_error(error: &PreparedServingError) -> bool {
+    match error {
+        PreparedServingError::Projection(_)
+        | PreparedServingError::TargetNotPrepared(_)
+        | PreparedServingError::Query(
+            QueryError::ForeignOpenEvidence | QueryError::DuplicateOpenEvidence,
+        ) => true,
+        PreparedServingError::Corpus(error) => *error != CorpusError::Cancelled,
+        PreparedServingError::Storage(error) => target_storage_error(error),
+        PreparedServingError::Runtime(SharedRuntimeError::OpenProjection { source, .. }) => {
+            match source {
+                OpenProjectionError::Storage(error) => target_storage_error(error),
+                OpenProjectionError::TargetNotPublished
+                | OpenProjectionError::SectionNotPublished
+                | OpenProjectionError::MissingRelatedRow { .. }
+                | OpenProjectionError::InvalidTimestamp { .. }
+                | OpenProjectionError::InvalidValue { .. }
+                | OpenProjectionError::InconsistentState { .. }
+                | OpenProjectionError::UnknownFailureCode
+                | OpenProjectionError::Freshness(
+                    OpenFreshnessError::ZeroInterval | OpenFreshnessError::TimestampOverflow,
+                ) => true,
+                OpenProjectionError::RutgersDay => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn target_result<T>(
+    result: Result<T, PreparedServingError>,
+    target: &TermCampusKey,
+    isolate: bool,
+    unavailable: &mut BTreeSet<TermCampusKey>,
+) -> Result<Option<T>, PreparedServingError> {
+    match result {
+        Err(error) if isolate && is_target_data_error(&error) => {
+            tracing::warn!(target: "bcsp_prepared_serving", ?target, ?error, "Catalog target excluded until a successful rebuild");
+            unavailable.insert(target.clone());
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
+fn serialized_bytes<T: serde::Serialize>(value: &T) -> Result<u64, PreparedServingError> {
+    let mut writer = CountingWriter::default();
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.bytes)
+}
+
+fn merge_reused_discovery(
+    discovery: &mut CatalogDiscoveryResponseV1,
+    previous: &CatalogDiscoveryResponseV1,
+    reuse_discovery: &BTreeSet<TermCampusKey>,
+    catalogs: &BTreeMap<TermCampusKey, PreparedTargetCatalog>,
+) {
+    let mut subjects: BTreeMap<_, _> = std::mem::take(&mut discovery.subjects)
+        .into_iter()
+        .map(|s| ((s.target.clone(), s.code.clone()), s))
+        .collect();
+    for subject in &previous.subjects {
+        if reuse_discovery.contains(&subject.target)
+            && matches!(
+                subject.provenance,
+                CatalogSubjectProvenanceV1::Catalog { .. }
+            )
+        {
+            subjects
+                .entry((subject.target.clone(), subject.code.clone()))
+                .or_insert_with(|| {
+                    let mut subject = subject.clone();
+                    if let CatalogSubjectProvenanceV1::Catalog { catalog, .. } =
+                        &mut subject.provenance
+                    {
+                        catalog.clone_from(&catalogs[&subject.target].catalog.provenance);
+                    }
+                    subject
+                });
+        }
+    }
+    discovery.subjects = subjects.into_values().collect();
+    discovery.core_code_dictionaries.extend(
+        previous
+            .core_code_dictionaries
+            .iter()
+            .filter(|d| reuse_discovery.contains(&d.target))
+            .map(|d| {
+                let mut d = d.clone();
+                d.provenance
+                    .clone_from(&catalogs[&d.target].catalog.provenance);
+                d
+            }),
+    );
+    discovery
+        .core_code_dictionaries
+        .sort_by(|a, b| a.target.cmp(&b.target));
+}
+
+fn load_prepared_catalog(
+    storage: &mut OperationalStorage,
+    target: &TermCampusKey,
+) -> Result<PublishedCatalogSnapshot, PreparedServingError> {
+    let started = Instant::now();
+    let catalog = storage.published_catalog_snapshot(target)?;
+    tracing::debug!(target: "bcsp_performance", phase = "sqlite_discovery_catalog_load",
+        elapsed_us = elapsed_micros_u64(started), target_key = ?target);
+    catalog.ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
+}
+
+fn scan_fts(
+    storage: &OperationalStorage,
+    target: Option<&TermCampusKey>,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    final_scan: bool,
+    mut visit: impl FnMut(PublishedCourseFtsDocument) -> bcsp_operational_storage::StorageResult<()>,
+) -> Result<CourseFtsSignatures, PreparedServingError> {
+    check_prepared_rebuild_cancellation(cancellation)?;
+    let mut first = true;
+    let result = storage.visit_course_fts_with_signatures(target, |document| {
+        if first {
+            let phase = if final_scan {
+                "prepared_fts_verification_scan"
+            } else {
+                "prepared_fts_initial_scan"
+            };
+            tracing::debug!(target: "bcsp_performance", phase);
+        }
+        first = false;
+        if cancellation.is_some_and(PreparedRebuildCancellation::requested) {
+            return Err(StorageError::InjectedFault(
+                "prepared serving rebuild cancelled",
+            ));
+        }
+        visit(document)
+    });
+    check_prepared_rebuild_cancellation(cancellation)?;
+    Ok(result?)
+}
+
 fn build_prepared_query_corpora(
-    catalogs: &BTreeMap<TermCampusKey, Arc<NormalizedCatalogV1>>,
+    catalogs: &BTreeMap<TermCampusKey, PreparedTargetCatalog>,
+    base: Option<&PreparedCatalogFoundation>,
     cancellation: Option<&PreparedRebuildCancellation>,
 ) -> Result<BTreeMap<String, Arc<PreparedCatalogCorpus>>, PreparedServingError> {
     let mut by_term = BTreeMap::<String, Vec<Arc<NormalizedCatalogV1>>>::new();
-    for catalog in catalogs.values() {
+    for entry in catalogs.values() {
+        let catalog = &entry.catalog;
         by_term
             .entry(catalog.target.term().as_str().to_owned())
             .or_default()
@@ -2318,6 +3274,18 @@ fn build_prepared_query_corpora(
     let mut corpora = BTreeMap::new();
     for (term, catalogs) in by_term {
         check_prepared_rebuild_cancellation(cancellation)?;
+        if let Some(base) = base
+            && let Some(corpus) = base.query_corpora.get(&term)
+            && corpus.target_versions().len() == catalogs.len()
+            && catalogs.iter().all(|catalog| {
+                base.catalogs
+                    .get(&catalog.target)
+                    .is_some_and(|old| Arc::ptr_eq(&old.catalog, catalog))
+            })
+        {
+            corpora.insert(term, corpus.clone());
+            continue;
+        }
         let corpus = PreparedCatalogCorpus::try_new_with_cancellation(catalogs, || {
             cancellation.is_some_and(PreparedRebuildCancellation::requested)
         })
@@ -2328,6 +3296,93 @@ fn build_prepared_query_corpora(
         corpora.insert(term, Arc::new(corpus));
     }
     Ok(corpora)
+}
+
+fn arc_header_bytes() -> u64 {
+    (2 * std::mem::size_of::<usize>()) as u64
+}
+
+fn foundation_metadata_bytes(
+    discovery: &CatalogDiscoveryResponseV1,
+    source: &FoundationSourceGeneration,
+    signatures: &CourseFtsSignatures,
+    selected: &BTreeSet<TermCampusKey>,
+    unavailable: &BTreeSet<TermCampusKey>,
+    fts_failed_targets: &BTreeSet<TermCampusKey>,
+) -> Result<u64, PreparedServingError> {
+    // Use the same conservative serialized-size multiplier as the normalized Catalogs.
+    let mut bytes = serialized_bytes(discovery)?
+        .saturating_mul(4)
+        .saturating_add(std::mem::size_of::<PreparedCatalogFoundation>() as u64);
+    fn spare_bytes<T>(values: &Vec<T>) -> u64 {
+        ((values.capacity() - values.len()) * std::mem::size_of::<T>()) as u64
+    }
+    // Filtering the selector can leave capacity for entries outside the window.
+    bytes = bytes
+        .saturating_add(spare_bytes(&discovery.targets))
+        .saturating_add(spare_bytes(&discovery.subjects))
+        .saturating_add(spare_bytes(&discovery.sources))
+        .saturating_add(spare_bytes(&discovery.core_code_dictionaries));
+    for dict in &discovery.core_code_dictionaries {
+        bytes = bytes.saturating_add(spare_bytes(&dict.options));
+    }
+    let strings = |value: &Option<String>| value.as_ref().map_or(0, |s| s.capacity() as u64);
+    bytes = bytes.saturating_add(strings(&source.discovery.semantic_sha256));
+    for obs in [
+        &source.discovery.last_attempt,
+        &source.discovery.last_success,
+        &source.discovery.last_published,
+        &source.discovery.last_nonempty,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        bytes = bytes
+            .saturating_add(obs.started_at.capacity() as u64)
+            .saturating_add(
+                (obs.source_content_sha256.capacity() * std::mem::size_of::<String>()) as u64,
+            );
+        for value in [
+            &obs.completed_at,
+            &obs.semantic_sha256,
+            &obs.error_stage,
+            &obs.error_code,
+            &obs.diagnostic_token,
+        ] {
+            bytes = bytes.saturating_add(strings(value));
+        }
+        for hash in &obs.source_content_sha256 {
+            bytes = bytes.saturating_add(hash.capacity() as u64);
+        }
+    }
+    let key_bytes = |key: &TermCampusKey| {
+        (std::mem::size_of::<TermCampusKey>()
+            + key.term().as_str().len()
+            + key.campus().as_str().len()
+            + 3 * std::mem::size_of::<usize>()) as u64
+    };
+    for (key, generation) in &source.targets {
+        bytes = bytes
+            .saturating_add(key_bytes(key))
+            .saturating_add(std::mem::size_of_val(generation) as u64)
+            .saturating_add(strings(&generation.accepted_semantic_sha256));
+        if generation.ready {
+            bytes = bytes
+                .saturating_add(key_bytes(key))
+                .saturating_add(std::mem::size_of::<PreparedTargetCatalog>() as u64)
+                .saturating_add(2 * arc_header_bytes());
+        }
+    }
+    for key in selected.iter().chain(unavailable).chain(fts_failed_targets) {
+        bytes = bytes.saturating_add(key_bytes(key));
+    }
+    for (key, signature) in &signatures.by_target {
+        bytes = bytes
+            .saturating_add(key_bytes(key))
+            .saturating_add(std::mem::size_of_val(signature) as u64)
+            .saturating_add(signature.sha256.capacity() as u64);
+    }
+    Ok(bytes.saturating_add(signatures.corpus.sha256.capacity() as u64))
 }
 
 fn prepared_query_index_estimated_bytes(
@@ -2355,10 +3410,6 @@ fn prepared_open_target_estimated_bytes(
     target: &TermCampusKey,
     overlay: &PreparedOpenOverlay,
 ) -> u64 {
-    let execution = overlay
-        .execution
-        .as_deref()
-        .map_or(0, PreparedQueryOpenOverlay::index_estimated_bytes);
     u64::try_from(
         std::mem::size_of::<TermCampusKey>()
             + std::mem::size_of::<PreparedOpenOverlay>()
@@ -2367,7 +3418,7 @@ fn prepared_open_target_estimated_bytes(
     .unwrap_or(u64::MAX)
     .saturating_add(u64::try_from(target.term().as_str().len()).unwrap_or(u64::MAX))
     .saturating_add(u64::try_from(target.campus().as_str().len()).unwrap_or(u64::MAX))
-    .saturating_add(execution)
+    .saturating_add(overlay.execution_bytes)
     .saturating_add(u64::try_from(2 * std::mem::size_of::<usize>()).unwrap_or(u64::MAX))
 }
 
@@ -2392,13 +3443,38 @@ fn ensure_prepared_resident_budget(estimated_bytes: u64) -> Result<(), PreparedS
 }
 
 fn foundation_generation(
-    state: &bcsp_operational_storage::CompleteTargetSnapshotState,
-) -> FoundationTargetGeneration {
-    FoundationTargetGeneration {
-        catalog_content_version: state.catalog_content_version,
-        open_catalog_content_version: state.open_catalog_content_version,
-        ready: state.ready,
+    storage: &OperationalStorage,
+    target: &TermCampusKey,
+) -> Result<FoundationTargetGeneration, PreparedServingError> {
+    let mut catalog = storage.target_state(target)?;
+    let complete = storage.complete_target_snapshot_state(target)?;
+    if catalog
+        .as_ref()
+        .map_or(0, |state| state.current_content_version)
+        != complete.catalog_content_version
+    {
+        return Err(PreparedServingError::PublicationChanged);
     }
+    Ok(FoundationTargetGeneration {
+        publication: catalog
+            .as_mut()
+            .and_then(|state| state.last_published.take()),
+        catalog: FoundationCatalogGeneration {
+            catalog_content_version: complete.catalog_content_version,
+            derivation_version: catalog
+                .as_ref()
+                .map(|_| storage.catalog_derivation_version(target))
+                .transpose()?,
+            section_count: catalog.as_ref().map_or(0, |state| state.counts.sections),
+            last_published: catalog
+                .as_ref()
+                .and_then(|state| state.last_published_observation_id),
+            accepted_semantic_sha256: catalog.and_then(|state| state.accepted_semantic_sha256),
+            ready: complete.ready,
+        },
+        open_catalog_content_version: complete.open_catalog_content_version,
+        open_lkg_attempt: complete.open_lkg_attempt_id,
+    })
 }
 
 /// Reprojects only the lightweight Open overlay while sharing the immutable
@@ -2417,17 +3493,18 @@ where
 {
     let policy = runtime.refresh_policy()?;
     let targets = targets.iter().collect::<BTreeSet<_>>();
-    let replaced_open_estimated_bytes = targets.iter().fold(0_u64, |bytes, target| {
-        bytes.saturating_add(base.open.get(*target).map_or(0, |overlay| {
-            prepared_open_target_estimated_bytes(target, overlay)
-        }))
-    });
     let mut open = base.open.clone();
     for target in targets {
+        if base.foundation.source_generation.targets.get(target)
+            != Some(&foundation_generation(storage, target)?.catalog)
+        {
+            return Err(PreparedServingError::TargetNotPrepared(target.clone()));
+        }
         let catalog = base
             .foundation
             .catalogs
             .get(target)
+            .map(|entry| entry.catalog.as_ref())
             .ok_or_else(|| PreparedServingError::TargetNotPrepared((*target).clone()))?;
         let corpus = base.query_corpus(target)?;
         let overlay = project_prepared_open_overlay(
@@ -2447,23 +3524,89 @@ where
         .resident_estimated_bytes
         .checked_add(open_index_estimated_bytes)
         .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-    let replacement_peak_estimated_bytes = resident_estimated_bytes
-        .checked_add(replaced_open_estimated_bytes)
-        .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-    ensure_prepared_resident_budget(replacement_peak_estimated_bytes)?;
-    PREPARED_RESIDENT_HIGH_WATERMARK.fetch_max(replacement_peak_estimated_bytes, Ordering::Relaxed);
-    tracing::info!(
-        target: "bcsp_prepared_serving",
-        phase = "prepared_open_overlay_rebuild",
-        open_index_estimated_bytes,
-        resident_estimated_bytes,
-        replacement_peak_estimated_bytes,
-    );
-    Ok(PreparedServingSnapshot {
+    let snapshot = PreparedServingSnapshot {
         foundation: Arc::clone(&base.foundation),
         open,
         resident_estimated_bytes,
-    })
+    };
+    let replacement_peak_estimated_bytes = snapshot.replacement_peak(Some(base));
+    ensure_prepared_resident_budget(replacement_peak_estimated_bytes)?;
+    PREPARED_RESIDENT_HIGH_WATERMARK.fetch_max(replacement_peak_estimated_bytes, Ordering::Relaxed);
+    tracing::info!(target: "bcsp_prepared_serving", phase = "prepared_open_overlay_rebuild",
+        open_index_estimated_bytes, resident_estimated_bytes, replacement_peak_estimated_bytes);
+    Ok(snapshot)
+}
+
+// The version-bound Catalog already contains every Section identity. Only the
+// Open evidence and counters need authoritative reads during this projection.
+struct PreparedOpenReadStore<'a> {
+    catalog: &'a NormalizedCatalogV1,
+    storage: &'a OperationalStorage,
+}
+
+impl bcsp_open::OpenStatusReadStore for PreparedOpenReadStore<'_> {
+    fn serving_open_catalog_snapshot(
+        &mut self,
+        target: &TermCampusKey,
+    ) -> StorageResult<Option<OpenCatalogSnapshot>> {
+        Ok(
+            (&self.catalog.target == target).then(|| OpenCatalogSnapshot {
+                target: target.clone(),
+                content_version: self.catalog.content_version.get(),
+                sections: self
+                    .catalog
+                    .sections
+                    .iter()
+                    .map(|section| section.key.clone())
+                    .collect(),
+            }),
+        )
+    }
+
+    fn open_batch_state(&self, target: &TermCampusKey) -> StorageResult<Option<OpenBatchState>> {
+        self.storage.open_batch_state(target)
+    }
+
+    fn open_attempt(
+        &self,
+        attempt: &bcsp_contracts::TraceId,
+    ) -> StorageResult<Option<OpenAttemptRecord>> {
+        self.storage.open_attempt(attempt)
+    }
+
+    fn open_batch_observation(
+        &self,
+        attempt: &bcsp_contracts::TraceId,
+    ) -> StorageResult<Option<OpenBatchObservation>> {
+        self.storage.open_batch_observation(attempt)
+    }
+
+    fn open_section_current(
+        &self,
+        target: &TermCampusKey,
+    ) -> StorageResult<Vec<OpenSectionCurrent>> {
+        self.storage.open_section_current(target)
+    }
+
+    fn open_day_counters(
+        &self,
+        target: &TermCampusKey,
+        day: &str,
+    ) -> StorageResult<OpenAttemptCounters> {
+        self.storage.open_day_counters(target, day)
+    }
+
+    fn open_service_day_counters(&self, day: &str) -> StorageResult<OpenAttemptCounters> {
+        self.storage.open_service_day_counters(day)
+    }
+
+    fn open_run_counters(
+        &self,
+        target: &TermCampusKey,
+        run: &bcsp_contracts::TraceId,
+    ) -> StorageResult<OpenAttemptCounters> {
+        self.storage.open_run_counters(target, run)
+    }
 }
 
 fn project_prepared_open_overlay<C, P>(
@@ -2487,7 +3630,25 @@ where
         return Err(PreparedServingError::PublicationChanged);
     }
     let scheduler = open_runtime.snapshot(target)?;
-    let projected = runtime.open_status_with_policy(storage, target, &scheduler, policy)?;
+    // Bind the policy already acquired for this build and read the request clock once.
+    let context = SharedRuntimeContext::new(
+        runtime.counter_audience(),
+        || runtime.now(),
+        crate::FixedRefreshPolicyProvider::new(policy),
+    );
+    let projection = context.projection_runtime(&scheduler)?;
+    let started = Instant::now();
+    let projected = bcsp_open::project_open_status(
+        &mut PreparedOpenReadStore { catalog, storage },
+        target,
+        &projection,
+    );
+    tracing::debug!(target: "bcsp_performance", phase = "open_status_projection",
+        elapsed_us = elapsed_micros_u64(started), target_key = ?target);
+    let projected = projected.map_err(|source| SharedRuntimeError::OpenProjection {
+        target: target.clone(),
+        source,
+    })?;
     let after = (
         storage.complete_target_snapshot_state(target)?,
         storage.open_batch_state(target)?,
@@ -2498,26 +3659,12 @@ where
         }
         return conservative_open_overlay(catalog, corpus, after.1.as_ref());
     }
-    let observation_sequence = after
-        .1
-        .as_ref()
-        .map_or(0, |state| state.last_observation_sequence);
-    let attempt_sequence = after
-        .1
-        .as_ref()
-        .map_or(0, |state| state.last_attempt_sequence);
     let evidence = projected
         .sections
         .into_iter()
         .map(crate::runtime_core::open_evidence)
         .collect::<Vec<_>>();
-    prepared_open_overlay(
-        catalog,
-        corpus,
-        observation_sequence,
-        attempt_sequence,
-        evidence,
-    )
+    prepared_open_overlay(catalog, corpus, after.1.as_ref(), evidence)
 }
 
 fn conservative_open_overlay(
@@ -2528,8 +3675,7 @@ fn conservative_open_overlay(
     prepared_open_overlay(
         catalog,
         corpus,
-        state.map_or(0, |state| state.last_observation_sequence),
-        state.map_or(0, |state| state.last_attempt_sequence),
+        state,
         catalog
             .sections
             .iter()
@@ -2549,71 +3695,53 @@ fn conservative_open_overlay(
 fn prepared_open_overlay(
     catalog: &NormalizedCatalogV1,
     corpus: &PreparedCatalogCorpus,
-    observation_sequence: u64,
-    attempt_sequence: u64,
+    batch: Option<&bcsp_operational_storage::OpenBatchState>,
     evidence: Vec<OpenEvidence>,
 ) -> Result<PreparedOpenOverlay, PreparedServingError> {
     let execution = PreparedQueryOpenOverlay::try_new(corpus, &catalog.target, evidence)?;
     Ok(PreparedOpenOverlay {
         catalog_content_version: catalog.content_version,
-        observation_sequence,
-        attempt_sequence,
+        observation_sequence: batch.map_or(0, |s| s.last_observation_sequence),
+        attempt_sequence: batch.map_or(0, |s| s.last_attempt_sequence),
+        last_failure_attempt_sequence: batch.and_then(|s| s.last_failure_attempt_sequence),
+        execution_bytes: execution.index_estimated_bytes(),
         execution: Some(Arc::new(execution)),
     })
 }
 
 struct PreparedFtsIndex {
-    connection: Mutex<Connection>,
+    connection: Option<Mutex<Connection>>,
+    // Source-order checkpoints allow an unchanged index to be shared without
+    // buffering the corpus or rebuilding a temporary FTS database.
+    prefixes: Option<Vec<[u8; 32]>>,
     index_bytes: u64,
 }
 
 impl PreparedFtsIndex {
-    fn build_from_storage(
-        storage: &OperationalStorage,
-        cancellation: Option<&PreparedRebuildCancellation>,
-    ) -> Result<(Self, CourseFtsCorpusSignature), PreparedServingError> {
-        check_prepared_rebuild_cancellation(cancellation)?;
-        let mut connection = prepared_fts_connection()?;
-        let transaction = connection.transaction()?;
-        let mut cancellation_observed = false;
-        let signature_result = {
-            let mut insert = transaction.prepare(
-                "INSERT INTO prepared_course_fts
-                    (target_id, course_string, fingerprint, content_version, document)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            storage.visit_all_course_fts_documents(|document| {
-                if cancellation.is_some_and(PreparedRebuildCancellation::requested) {
-                    cancellation_observed = true;
-                    return Err(StorageError::InjectedFault(
-                        "prepared serving rebuild cancelled",
-                    ));
-                }
-                insert.execute(params![
-                    target_id(&document.key.group().target()),
-                    document.key.group().course_string().as_str(),
-                    document.key.fingerprint().as_str(),
-                    i64::try_from(document.content_version)
-                        .map_err(|_| StorageError::StoredIntegerOutOfRange)?,
-                    &document.document,
-                ])?;
-                Ok(())
-            })
-        };
-        if cancellation_observed {
-            return Err(PreparedServingError::RebuildCancelled);
+    fn healthy(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    fn unavailable() -> Self {
+        Self {
+            connection: None,
+            prefixes: None,
+            index_bytes: 0,
         }
-        let signature = signature_result?;
-        check_prepared_rebuild_cancellation(cancellation)?;
-        transaction.commit()?;
-        let index_bytes = prepared_fts_index_bytes(&connection)?;
-        Ok((
-            Self {
-                connection: Mutex::new(connection),
-                index_bytes,
-            },
-            signature,
-        ))
+    }
+
+    fn reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PreparedServingError> {
+        self.connection
+            .as_ref()
+            .ok_or(PreparedServingError::PreparedFtsUnavailable)?
+            .lock()
+            .map_err(|_| PreparedServingError::PreparedFtsUnavailable)
+    }
+
+    fn prefix_bytes(&self) -> u64 {
+        self.prefixes
+            .as_ref()
+            .map_or(0, |prefixes| prefixes.capacity() as u64 * 32)
     }
 
     #[cfg(test)]
@@ -2641,7 +3769,8 @@ impl PreparedFtsIndex {
         transaction.commit()?;
         let index_bytes = prepared_fts_index_bytes(&connection)?;
         Ok(Self {
-            connection: Mutex::new(connection),
+            connection: Some(Mutex::new(connection)),
+            prefixes: None,
             index_bytes,
         })
     }
@@ -2657,12 +3786,9 @@ impl PreparedFtsIndex {
                 field: "content_version",
             });
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| PreparedServingError::PreparedFtsUnavailable)?;
+        let connection = self.reader()?;
         let query = fts5_literal_and_query(tokens);
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT course_string, fingerprint
                FROM prepared_course_fts
               WHERE prepared_course_fts MATCH ?1
@@ -2710,13 +3836,10 @@ impl PreparedFtsIndex {
                 field: "filter_options",
             });
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| PreparedServingError::PreparedFtsUnavailable)?;
+        let connection = self.reader()?;
         let query = query.unwrap_or("");
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT DISTINCT vocab.term
                FROM prepared_course_fts_vocab AS vocab
                JOIN prepared_course_fts AS f ON f.rowid = vocab.doc
@@ -2754,11 +3877,8 @@ impl PreparedFtsIndex {
                 field: "filter_options",
             });
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| PreparedServingError::PreparedFtsUnavailable)?;
-        let mut statement = connection.prepare(
+        let connection = self.reader()?;
+        let mut statement = connection.prepare_cached(
             "SELECT DISTINCT vocab.term
                FROM prepared_course_fts_vocab AS vocab
                JOIN prepared_course_fts AS f ON f.rowid = vocab.doc
@@ -2792,12 +3912,9 @@ impl PreparedFtsIndex {
                 field: "dynamic_filter_validation",
             });
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| PreparedServingError::PreparedFtsUnavailable)?;
+        let connection = self.reader()?;
         connection
-            .query_row(
+            .prepare_cached(
                 "SELECT 1
                    FROM prepared_course_fts_vocab AS vocab
                    JOIN prepared_course_fts AS f ON f.rowid = vocab.doc
@@ -2805,6 +3922,8 @@ impl PreparedFtsIndex {
                     AND f.content_version = ?2
                     AND lower(vocab.term) = lower(?3)
                   LIMIT 1",
+            )?
+            .query_row(
                 params![
                     target_id(target),
                     i64::try_from(content_version)
@@ -2817,6 +3936,166 @@ impl PreparedFtsIndex {
             .map(|found| found.is_some())
             .map_err(PreparedServingError::Sqlite)
     }
+}
+
+const INSERT_FTS: &str = "INSERT INTO prepared_course_fts
+    (target_id, course_string, fingerprint, content_version, document) VALUES (?1,?2,?3,?4,?5)";
+
+fn check_fts_scan<'a>(
+    cancellation: Option<&'a PreparedRebuildCancellation>,
+    phase: &'static str,
+) -> impl FnMut() -> bcsp_operational_storage::StorageResult<()> + 'a {
+    let mut first = true;
+    move || {
+        if std::mem::take(&mut first) {
+            tracing::debug!(target: "bcsp_performance", phase);
+        }
+        if cancellation.is_some_and(PreparedRebuildCancellation::requested) {
+            return Err(StorageError::InjectedFault(
+                "prepared serving rebuild cancelled",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Only matching source prefixes are copied, from the previous sealed index.
+// Release its read lock between batches so requests can continue to search it.
+fn start_fts_replacement(
+    base: Option<&PreparedFtsIndex>,
+    prefix_rows: u64,
+    cancellation: Option<&PreparedRebuildCancellation>,
+) -> Result<Connection, PreparedServingError> {
+    let connection = prepared_fts_connection()?;
+    connection.execute_batch("BEGIN")?;
+    if let Some(base) = base {
+        let mut insert = connection.prepare_cached(INSERT_FTS)?;
+        let prefix_rows = i64::try_from(prefix_rows)
+            .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?;
+        let mut first = 1_i64;
+        while first <= prefix_rows {
+            check_prepared_rebuild_cancellation(cancellation)?;
+            let last = prefix_rows.min(first + 127);
+            let old = base.reader()?;
+            let mut statement = old.prepare_cached("SELECT target_id, course_string, fingerprint, content_version, document FROM prepared_course_fts WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid")?;
+            let mut rows = statement.query(params![first, last])?;
+            while let Some(row) = rows.next()? {
+                insert.execute(params![
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?
+                ])?;
+            }
+            first = last + 1;
+        }
+    }
+    Ok(connection)
+}
+
+fn append_fts_documents(
+    connection: &Connection,
+    documents: &[PublishedCourseFtsDocument],
+) -> Result<(), PreparedServingError> {
+    let mut insert = connection.prepare_cached(INSERT_FTS)?;
+    for document in documents {
+        insert.execute(params![
+            target_id(&document.key.group().target()),
+            document.key.group().course_string().as_str(),
+            document.key.fingerprint().as_str(),
+            i64::try_from(document.content_version)
+                .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
+            &document.document
+        ])?;
+    }
+    Ok(())
+}
+
+fn recover_fts<T>(
+    result: Result<T, PreparedServingError>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+) -> Result<Option<T>, PreparedServingError> {
+    check_prepared_rebuild_cancellation(cancellation)?;
+    match result {
+        Err(error) if isolate => {
+            tracing::warn!(target: "bcsp_prepared_serving", ?error, "full-text index unavailable until a successful rebuild");
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
+fn prepare_immutable_fts(
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+) -> Result<(Arc<PreparedFtsIndex>, Option<CourseFtsScan>), PreparedServingError> {
+    let base = base.filter(|index| index.prefixes.is_some());
+    let checkpoints = base.and_then(|index| index.prefixes.as_deref());
+    let mut prefixes = Vec::new();
+    let mut matched_rows = 0_u64;
+    let mut candidate = Ok(None);
+    let scan = storage.visit_prepared_fts_chunks(
+        isolate,
+        check_fts_scan(cancellation, "prepared_fts_initial_scan"),
+        |docs, digest| {
+            let matches = checkpoints.and_then(|old| old.get(prefixes.len())) == Some(&digest);
+            prefixes.push(digest);
+            if matches!(candidate, Ok(None)) && matches {
+                matched_rows += docs.len() as u64;
+            } else if let Ok(current) = &mut candidate {
+                let write = (|| {
+                    if current.is_none() {
+                        *current = Some(start_fts_replacement(
+                            base.map(Arc::as_ref),
+                            matched_rows,
+                            cancellation,
+                        )?);
+                    }
+                    append_fts_documents(current.as_ref().expect("initialized index"), docs)
+                })();
+                if let Err(error) = write {
+                    candidate = Err(error);
+                }
+            }
+            Ok(())
+        },
+    );
+    let Some(report) = recover_fts(scan.map_err(Into::into), isolate, cancellation)? else {
+        return Ok((Arc::new(PreparedFtsIndex::unavailable()), None));
+    };
+    if report.has_unassigned_rows {
+        return Ok((Arc::new(PreparedFtsIndex::unavailable()), Some(report)));
+    }
+    let finish = || -> Result<Arc<PreparedFtsIndex>, PreparedServingError> {
+        let connection = match candidate? {
+            None if report.failed_targets.is_empty()
+                && checkpoints == Some(prefixes.as_slice()) =>
+            {
+                return Ok(Arc::clone(base.expect("matching source checkpoints")));
+            }
+            None => start_fts_replacement(base.map(Arc::as_ref), matched_rows, cancellation)?,
+            Some(connection) => connection,
+        };
+        for key in &report.failed_targets {
+            connection.execute(
+                "DELETE FROM prepared_course_fts WHERE target_id = ?1",
+                [target_id(key)],
+            )?;
+        }
+        connection.execute_batch("COMMIT")?;
+        Ok(Arc::new(PreparedFtsIndex {
+            index_bytes: prepared_fts_index_bytes(&connection)?,
+            connection: Some(Mutex::new(connection)),
+            prefixes: report.failed_targets.is_empty().then_some(prefixes),
+        }))
+    };
+    let index = recover_fts(finish(), isolate, cancellation)?
+        .unwrap_or_else(|| Arc::new(PreparedFtsIndex::unavailable()));
+    Ok((index, Some(report)))
 }
 
 fn prepared_fts_connection() -> Result<Connection, PreparedServingError> {
@@ -3022,6 +4301,16 @@ mod tests {
     ) -> PreparedServingSnapshot {
         let now = OffsetDateTime::from_unix_timestamp(1_784_236_800).expect("fixed time");
         let fts = PreparedFtsIndex::build(&[]).expect("empty FTS");
+        static EMPTY: std::sync::LazyLock<(DiscoveryState, CourseFtsSignatures)> =
+            std::sync::LazyLock::new(|| {
+                let storage = OperationalStorage::open_in_memory().unwrap();
+                (
+                    storage.discovery_state().unwrap(),
+                    storage
+                        .visit_course_fts_with_signatures(None, |_| Ok(()))
+                        .unwrap(),
+                )
+            });
         PreparedServingSnapshot {
             foundation: Arc::new(PreparedCatalogFoundation {
                 discovery: CatalogDiscoveryResponseV1 {
@@ -3040,19 +4329,18 @@ mod tests {
                     core_code_dictionaries: Vec::new(),
                 },
                 discovered_targets: BTreeSet::new(),
-                ready_targets: BTreeSet::new(),
                 catalogs: BTreeMap::new(),
                 query_corpora: BTreeMap::new(),
-                dictionaries: BTreeMap::new(),
                 source_generation: FoundationSourceGeneration {
                     scope: RutgersTermWindowScope::Local,
-                    discovery_content_version: 0,
-                    discovery_semantic_sha256: None,
+                    discovery: EMPTY.0.clone(),
                     targets: BTreeMap::new(),
                 },
                 resident_estimated_bytes: 0,
-                fts_index_bytes: fts.index_bytes,
-                fts,
+                fts_signature: EMPTY.1.clone(),
+                fts_failed_targets: BTreeSet::new(),
+                unavailable_targets: BTreeSet::new(),
+                fts: Arc::new(fts),
             }),
             open: BTreeMap::from([(
                 target.clone(),
@@ -3060,6 +4348,8 @@ mod tests {
                     catalog_content_version: CatalogContentVersion::try_from(1).expect("version"),
                     observation_sequence,
                     attempt_sequence,
+                    last_failure_attempt_sequence: None,
+                    execution_bytes: 0,
                     execution: None,
                 },
             )]),
@@ -3084,6 +4374,8 @@ mod tests {
                                 .expect("version"),
                             observation_sequence: *observation_sequence,
                             attempt_sequence: *attempt_sequence,
+                            last_failure_attempt_sequence: None,
+                            execution_bytes: 0,
                             execution: None,
                         },
                     )
@@ -3109,13 +4401,18 @@ mod tests {
             .expect("synthetic trace ID")
     }
 
-    fn publish_worker_catalog(storage: &mut OperationalStorage, target: &TermCampusKey) {
+    fn publish_worker_catalog(
+        storage: &mut OperationalStorage,
+        target: &TermCampusKey,
+        observation: u8,
+        title: &str,
+    ) {
         let body = serde_json::to_vec(&[json!({
             "campusCode": target.campus().as_str(),
             "courseString": "01:198:111",
             "subject": "198",
             "courseNumber": "111",
-            "title": "Prepared worker interleaving",
+            "title": title,
             "level": "U",
             "preReqNotes": "",
             "sections": [{
@@ -3139,7 +4436,7 @@ mod tests {
             .apply_catalog_refresh(
                 to_catalog_refresh_command(
                     &normalized,
-                    trace(60),
+                    trace(observation),
                     "2026-07-18T00:00:00Z",
                     "2026-07-18T00:00:01Z",
                 )
@@ -3157,12 +4454,17 @@ mod tests {
         suffix: u8,
         open: bool,
     ) {
+        let version = storage
+            .target_state(target)
+            .unwrap()
+            .unwrap()
+            .current_content_version;
         storage
             .begin_open_pull_attempt(&BeginOpenPullAttemptCommand {
                 attempt_id: trace(suffix),
                 run_id: trace(suffix.saturating_add(1)),
                 target: target.clone(),
-                captured_catalog_content_version: 1,
+                captured_catalog_content_version: version,
                 rutgers_day: "2026-07-18".to_owned(),
                 started_at: "2026-07-18T00:00:02Z".to_owned(),
                 lane: OpenRequestLane::ActiveWatch,
@@ -3199,6 +4501,124 @@ mod tests {
                 },
             })
             .expect("finish worker Open attempt");
+    }
+
+    #[test]
+    fn incremental_catalog_rebuild_reuses_unaffected_catalogs_dictionaries_term_corpora_and_fts() {
+        let summer_nb = TermCampusKey::try_new("72026", "NB").unwrap();
+        let summer_nk = TermCampusKey::try_new("72026", "NK").unwrap();
+        let fall_nb = TermCampusKey::try_new("92026", "NB").unwrap();
+        let mut db = OperationalStorage::open_in_memory().unwrap();
+        for (target, suffix) in [(&summer_nb, 10), (&summer_nk, 20), (&fall_nb, 30)] {
+            publish_worker_catalog(&mut db, target, suffix, "Original vocabulary");
+            publish_worker_open(&mut db, target, suffix + 1, true);
+        }
+        let storage = Arc::new(Mutex::new(db));
+        let now = OffsetDateTime::from_unix_timestamp(1_784_289_602).unwrap();
+        let policy =
+            RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                .unwrap();
+        let runtime = SharedRuntimeContext::new(
+            OpenCounterAudience::Public,
+            move || now,
+            crate::FixedRefreshPolicyProvider::new(policy),
+        );
+        let registry = PreparedServingRegistry::default();
+        let open = OpenRuntimeSnapshotRegistry::default();
+        let rebuild = || {
+            rebuild_prepared_serving_from_access(
+                &storage,
+                &runtime,
+                &open,
+                ServiceRuntimeV1::Public,
+                &registry,
+            )
+            .unwrap()
+        };
+        let before = rebuild();
+        {
+            let mut db = storage.lock().unwrap();
+            publish_worker_catalog(&mut db, &summer_nk, 40, "Replacement algebra vocabulary");
+            publish_worker_open(&mut db, &summer_nk, 41, false);
+        }
+        let after = rebuild();
+        for target in [&summer_nb, &summer_nk, &fall_nb] {
+            let old = &before.foundation.catalogs[target];
+            let new = &after.foundation.catalogs[target];
+            let retained = target != &summer_nk;
+            assert_eq!(
+                Arc::ptr_eq(&old.catalog, &new.catalog),
+                retained,
+                "{target:?}"
+            );
+            assert_eq!(
+                Arc::ptr_eq(&old.dictionary, &new.dictionary),
+                retained,
+                "{target:?}"
+            );
+            if retained {
+                assert_eq!(old.catalog_json_bytes, new.catalog_json_bytes);
+                assert_eq!(
+                    old.dictionary_estimated_bytes,
+                    new.dictionary_estimated_bytes
+                );
+            }
+        }
+        assert!(!Arc::ptr_eq(
+            &before.foundation.query_corpora["72026"],
+            &after.foundation.query_corpora["72026"]
+        ));
+        assert!(Arc::ptr_eq(
+            &before.foundation.query_corpora["92026"],
+            &after.foundation.query_corpora["92026"]
+        ));
+        assert!(!Arc::ptr_eq(&before.foundation.fts, &after.foundation.fts));
+        assert_ne!(
+            before.foundation.fts_signature,
+            after.foundation.fts_signature
+        );
+        publish_worker_open(&mut storage.lock().unwrap(), &summer_nb, 51, false);
+        let refreshed = rebuild();
+        assert!(Arc::ptr_eq(
+            &after.foundation.fts,
+            &refreshed.foundation.fts
+        ));
+        assert_eq!(
+            after.foundation.fts_signature,
+            refreshed.foundation.fts_signature
+        );
+        for target in [&summer_nb, &summer_nk, &fall_nb] {
+            let old = &after.foundation.catalogs[target];
+            let new = &refreshed.foundation.catalogs[target];
+            assert!(Arc::ptr_eq(&old.catalog, &new.catalog));
+            assert!(Arc::ptr_eq(&old.dictionary, &new.dictionary));
+            assert!(Arc::ptr_eq(
+                &after.foundation.query_corpora[target.term().as_str()],
+                &refreshed.foundation.query_corpora[target.term().as_str()]
+            ));
+        }
+        // The initial Catalog is indexed before its first complete Open snapshot.
+        let fall_cm = TermCampusKey::try_new("92026", "CM").unwrap();
+        publish_worker_catalog(
+            &mut storage.lock().unwrap(),
+            &fall_cm,
+            70,
+            "Camden vocabulary",
+        );
+        let unready = rebuild();
+        assert!(!unready.is_ready(&fall_cm));
+        publish_worker_open(&mut storage.lock().unwrap(), &fall_cm, 71, true);
+        let ready = rebuild();
+        assert!(ready.is_ready(&fall_cm));
+        assert!(Arc::ptr_eq(&unready.foundation.fts, &ready.foundation.fts));
+        assert!(!Arc::ptr_eq(
+            &unready.foundation.query_corpora["92026"],
+            &ready.foundation.query_corpora["92026"]
+        ));
+        assert!(Arc::ptr_eq(
+            &unready.foundation.query_corpora["72026"],
+            &ready.foundation.query_corpora["72026"]
+        ));
     }
 
     #[test]
@@ -3259,10 +4679,14 @@ mod tests {
         );
 
         let fts = PreparedFtsIndex::build(&[]).expect("empty FTS");
-        let catalogs = BTreeMap::from([(target.clone(), Arc::new(catalog))]);
-        let (dictionaries, _) =
-            build_prepared_dictionaries(&catalogs, &fts, 0, None).expect("dictionaries");
-        let core = &dictionaries[&target].dynamic_values[&FilterFieldId::CourseCoreCode];
+        let dictionary = build_prepared_dictionary(
+            &catalog,
+            fts.term_set(&target, catalog.content_version.get())
+                .unwrap(),
+            None,
+        )
+        .expect("dictionary");
+        let core = &dictionary.dynamic_values[&FilterFieldId::CourseCoreCode];
         assert_eq!(
             core.iter().cloned().collect::<Vec<_>>(),
             vec!["AHO".to_owned()],
@@ -3401,7 +4825,7 @@ mod tests {
     fn publication_ticket_sets_restore_nested_full_and_open_in_both_orders() {
         let target = target("NB");
         let (registry, old) = published_registry(&target);
-        let full_epoch = registry.mark_full_dirty().expect("full epoch");
+        let full_epoch = registry.mark_full_dirty(None).expect("full epoch");
         let open_admission = registry.mark_open_dirty(&target).expect("open epoch");
         registry.rollback_full_dirty(full_epoch);
         let binding = registry.snapshot().expect("Open remains conservative");
@@ -3417,7 +4841,7 @@ mod tests {
         ));
 
         let open_admission = registry.mark_open_dirty(&target).expect("open epoch");
-        let full_epoch = registry.mark_full_dirty().expect("nested full epoch");
+        let full_epoch = registry.mark_full_dirty(None).expect("nested full epoch");
         registry.rollback_open_dirty(&target, open_admission);
         assert!(matches!(
             registry.snapshot(),
@@ -3429,8 +4853,8 @@ mod tests {
             &old
         ));
 
-        let first = registry.mark_full_dirty().expect("first full");
-        let second = registry.mark_full_dirty().expect("second full");
+        let first = registry.mark_full_dirty(None).expect("first full");
+        let second = registry.mark_full_dirty(None).expect("second full");
         registry.rollback_full_dirty(second);
         assert!(matches!(
             registry.snapshot(),
@@ -3491,7 +4915,7 @@ mod tests {
         let published = registry
             .publish_if_unchanged(Some(&old), dummy_snapshot(&target, 8, 9, None))
             .expect("publish rebuilt Open overlay");
-        registry.clear_open_tickets(&target, &BTreeSet::from([epoch]));
+        registry.clear_open_tickets(&target, &BTreeSet::from([epoch]), None);
         let admitted = registry.snapshot().expect("rebuilt snapshot admitted");
         assert!(Arc::ptr_eq(admitted.generation(), &published));
         assert!(Arc::ptr_eq(
@@ -3573,20 +4997,21 @@ mod tests {
 
         let clearing_registry = Arc::clone(&registry);
         let clearing_target = target.clone();
+        let next = dummy_snapshot(&target, 8, 9, None);
         let clearing_old = Arc::clone(&old);
+        let (start, start_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
             std::thread::sleep(StdDuration::from_millis(50));
             let published = clearing_registry
-                .publish_if_unchanged(
-                    Some(&clearing_old),
-                    dummy_snapshot(&clearing_target, 8, 9, None),
-                )
+                .publish_if_unchanged(Some(&clearing_old), next)
                 .expect("publish rebuilt Open overlay");
-            clearing_registry.clear_open_tickets(&clearing_target, &BTreeSet::from([epoch]));
+            clearing_registry.clear_open_tickets(&clearing_target, &BTreeSet::from([epoch]), None);
             published
         });
 
         let started = Instant::now();
+        start.send(()).unwrap();
         let admitted = registry
             .snapshot_within(StdDuration::from_secs(2))
             .expect("the wait ends when the worker clears the ticket");
@@ -3648,7 +5073,9 @@ mod tests {
     fn snapshot_within_waits_through_full_ticket_and_rollback_wakes_waiters() {
         let target = target("NB");
         let (registry, old) = published_registry(&target);
-        let full_epoch = registry.mark_full_dirty().expect("Precommit full ticket");
+        let full_epoch = registry
+            .mark_full_dirty(None)
+            .expect("Precommit full ticket");
         assert!(matches!(
             registry.snapshot(),
             Err(PreparedServingError::SnapshotRebuilding)
@@ -3770,7 +5197,7 @@ mod tests {
             .get(&target)
             .and_then(|epochs| epochs.keys().next().copied())
             .expect("committed epoch");
-        registry.clear_open_tickets(&target, &BTreeSet::from([dirty_epoch]));
+        registry.clear_open_tickets(&target, &BTreeSet::from([dirty_epoch]), None);
         assert!(Arc::ptr_eq(
             registry
                 .snapshot_within(StdDuration::from_secs(1))
@@ -3778,7 +5205,7 @@ mod tests {
                 .generation(),
             &old
         ));
-        registry.reopen();
+        registry.reopen(&demand.sender);
         assert!(!registry.closed.load(Ordering::Relaxed));
     }
 
@@ -3788,7 +5215,12 @@ mod tests {
         let database = directory.path().join("prepared-worker.sqlite");
         let target = target("NB");
         let mut initial_storage = OperationalStorage::open(database).expect("file-backed storage");
-        publish_worker_catalog(&mut initial_storage, &target);
+        publish_worker_catalog(
+            &mut initial_storage,
+            &target,
+            60,
+            "Prepared worker interleaving",
+        );
         publish_worker_open(&mut initial_storage, &target, 70, true);
         let storage = Arc::new(Mutex::new(initial_storage));
 
@@ -3960,7 +5392,7 @@ mod tests {
                 dummy_snapshot(&target, 7, 9, Some(MatchReasonCode::SourceUnavailable)),
             )
             .expect("publish later failed attempt");
-        registry.clear_open_tickets(&target, &BTreeSet::from([second_epoch]));
+        registry.clear_open_tickets(&target, &BTreeSet::from([second_epoch]), None);
         let precommit = registry
             .snapshot()
             .expect("first precommit remains conservative");
@@ -3984,7 +5416,7 @@ mod tests {
         let recovered = registry
             .publish_if_unchanged(Some(&failed), dummy_snapshot(&target, 8, 10, None))
             .expect("publish recovered attempt");
-        registry.clear_open_tickets(&target, &BTreeSet::from([first_epoch]));
+        registry.clear_open_tickets(&target, &BTreeSet::from([first_epoch]), None);
         assert!(Arc::ptr_eq(
             registry
                 .snapshot()
@@ -4061,7 +5493,7 @@ mod tests {
             )
             .expect("publish Open rebuild");
         for (target, epochs) in &open_epochs {
-            registry.clear_open_tickets(target, epochs);
+            registry.clear_open_tickets(target, epochs, None);
         }
         let admitted = registry.snapshot().expect("all tickets completed");
         assert!(Arc::ptr_eq(admitted.generation(), &overlays));
@@ -4074,6 +5506,97 @@ mod tests {
                 .collect::<Vec<_>>(),
             [8, 9, 10]
         );
+    }
+
+    #[test]
+    fn promoting_open_tickets_preserves_target_scope_and_other_exact_epochs() {
+        let a = target("NB");
+        let b = target("NK");
+        let c = target("CM");
+        let (registry, _) = published_registry(&a);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let demand = PreparedServingRebuildDemand {
+            registry: registry.clone(),
+            sender,
+            lifecycle: PublicationLifecycle::default(),
+        };
+        let first = registry.mark_open_dirty(&a).unwrap();
+        registry
+            .commit_open_dirty(&a, first.epoch, true, &demand.sender)
+            .unwrap();
+        let second = demand.begin_open_publication(a.clone()).unwrap();
+        let other = registry.mark_open_dirty(&b).unwrap();
+        registry
+            .commit_open_dirty(&b, other.epoch, true, &demand.sender)
+            .unwrap();
+        let full = registry
+            .promote_open_tickets_to_full(&BTreeMap::from([(
+                a.clone(),
+                BTreeSet::from([first.epoch]),
+            )]))
+            .unwrap();
+        let bind = |key: &TermCampusKey, read| {
+            registry.snapshot_for(Some(std::slice::from_ref(key)), read, StdDuration::ZERO)
+        };
+        assert!(bind(&a, PreparedRead::Catalog).is_err());
+        assert!(
+            registry
+                .snapshot_for(None, PreparedRead::Catalog, StdDuration::ZERO)
+                .is_err()
+        );
+        // This fixture has no ready Catalog for B. Its first committed Open
+        // also gates the dictionary until readiness is published.
+        assert!(bind(&b, PreparedRead::Catalog).is_err());
+        assert!(bind(&b, PreparedRead::CatalogAndOpen).is_err());
+        assert_eq!(
+            bind(&c, PreparedRead::CatalogAndOpen)
+                .unwrap()
+                .forced_open_unavailable(),
+            &BTreeSet::from([a.clone(), b.clone()])
+        );
+        registry.clear_full_tickets(&full);
+        assert!(bind(&a, PreparedRead::CatalogAndOpen).is_ok());
+        assert!(registry.snapshot().is_err());
+        let global = demand.begin_publication().unwrap();
+        assert!(bind(&c, PreparedRead::Catalog).is_err());
+        assert!(bind(&c, PreparedRead::CatalogAndOpen).is_err());
+        drop(global);
+        drop(second);
+        registry.clear_open_tickets(&b, &BTreeSet::from([other.epoch]), None);
+        assert!(
+            registry
+                .snapshot()
+                .unwrap()
+                .forced_open_unavailable()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_precommit_catalog_ticket_finishing_after_reopen_reaches_the_current_worker() {
+        let a = target("NB");
+        let (registry, _) = published_registry(&a);
+        let (sender, mut original) = mpsc::unbounded_channel();
+        let demand = PreparedServingRebuildDemand {
+            registry: registry.clone(),
+            sender,
+            lifecycle: PublicationLifecycle::default(),
+        };
+        let original_worker = registry.reopen(&demand.sender);
+        let late = demand.begin_target_publication(a).unwrap();
+        registry.close_worker(original_worker);
+        let (next, mut current) = mpsc::unbounded_channel();
+        registry.reopen(&next);
+        registry.close_worker(original_worker);
+        assert!(!registry.closed.load(Ordering::Acquire));
+        late.commit();
+        let PreparedRebuildRequest::Full(epoch) = current.try_recv().unwrap() else {
+            panic!("Catalog ticket expected")
+        };
+        assert!(original.try_recv().is_err());
+        assert!(registry.snapshot().is_err());
+        registry.clear_full_tickets(&BTreeSet::from([epoch]));
+        assert!(registry.snapshot().is_ok());
     }
 
     #[test]
@@ -4120,11 +5643,11 @@ mod tests {
 
         let older = registry.mark_open_dirty(&target).expect("older Open");
         registry
-            .commit_open_dirty(&target, older.epoch)
+            .commit_open_dirty(&target, older.epoch, true, &demand.sender)
             .expect("commit older Open");
         let newer = registry.mark_open_dirty(&target).expect("newer Open");
         registry
-            .commit_open_dirty(&target, newer.epoch)
+            .commit_open_dirty(&target, newer.epoch, true, &demand.sender)
             .expect("commit newer Open");
         let promoted = registry
             .promote_open_tickets_to_full(&BTreeMap::from([(
@@ -4132,12 +5655,12 @@ mod tests {
                 BTreeSet::from([older.epoch]),
             )]))
             .expect("promote only older Open ticket");
-        registry.clear_full_tickets(&BTreeSet::from([promoted]));
+        registry.clear_full_tickets(&promoted);
         assert!(matches!(
             registry.snapshot(),
             Err(PreparedServingError::SnapshotRebuilding)
         ));
-        registry.clear_open_tickets(&target, &BTreeSet::from([newer.epoch]));
+        registry.clear_open_tickets(&target, &BTreeSet::from([newer.epoch]), None);
         assert!(registry.snapshot().is_ok());
     }
 
@@ -4223,6 +5746,580 @@ mod tests {
             registry.snapshot().expect("unchanged LKG").generation(),
             &old
         ));
+    }
+
+    #[test]
+    fn commit_after_source_verification_rejects_the_registry_swap() {
+        let key = target("NB");
+        let (registry, old) = published_registry(&key);
+        let revision = registry.commit_revision().unwrap();
+        let rebuilt = dummy_snapshot(&key, 7, 8, None);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let demand = PreparedServingRebuildDemand {
+            registry: registry.clone(),
+            sender,
+            lifecycle: Default::default(),
+        };
+        demand.begin_target_publication(key).unwrap().commit();
+        assert!(matches!(
+            registry.publish_checked(Some(&old), rebuilt, Some(revision), None),
+            Err(PreparedServingError::PublicationChanged)
+        ));
+        assert!(Arc::ptr_eq(&old, &registry.snapshot_for_rebuild().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn promoted_open_ticket_reaches_the_successor_after_replay_and_old_guard_exit() {
+        let target = TermCampusKey::try_new("72026", "NB").unwrap();
+        let mut db = OperationalStorage::open_in_memory().unwrap();
+        publish_worker_catalog(&mut db, &target, 60, "handoff catalog");
+        let db = Arc::new(Mutex::new(db));
+        let now = OffsetDateTime::from_unix_timestamp(1_784_289_602).unwrap();
+        let policy = crate::FixedRefreshPolicyProvider::new(
+            RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                .unwrap(),
+        );
+        let open = Arc::new(OpenRuntimeSnapshotRegistry::default());
+        let routes = crate::SharedProductRoutes::new_with_service_status(
+            db.clone(),
+            SharedRuntimeContext::new(OpenCounterAudience::Public, move || now, policy),
+            open.clone(),
+            Arc::new(crate::ServiceStatusRegistry::new(ServiceRuntimeV1::Public)),
+        );
+        let registry = routes.prepared_serving_registry();
+        assert!(!registry.snapshot().unwrap().is_ready(&target));
+        let (sender, mut old_rx) = mpsc::unbounded_channel();
+        let generation = registry.reopen(&sender);
+        let old = PreparedServingRebuildDemand {
+            sender,
+            registry: registry.clone(),
+            lifecycle: Default::default(),
+        };
+        let guard = PublicationWorkerGuard {
+            generation,
+            registry: registry.clone(),
+            lifecycle: old.lifecycle.clone(),
+        };
+        let barrier = old.begin_open_publication(target.clone()).unwrap();
+        publish_worker_open(&mut db.lock().unwrap(), &target, 63, true);
+        barrier.commit();
+        let PreparedRebuildRequest::Open(_, epoch) = old_rx.try_recv().unwrap() else {
+            panic!("Open work expected")
+        };
+        // Current-thread executor: the successor has replayed Open but cannot
+        // receive its first message until this test yields.
+        let next = PreparedServingRebuildRuntime::spawn_with_clock(
+            db,
+            policy,
+            OpenCounterAudience::Public,
+            open,
+            registry.clone(),
+            move || now,
+        );
+        assert!(next.generation > generation);
+        registry
+            .promote_open_tickets_to_full(&BTreeMap::from([(
+                target.clone(),
+                BTreeSet::from([epoch]),
+            )]))
+            .unwrap();
+        drop(guard);
+        assert!(!registry.closed.load(Ordering::Acquire));
+        let waiting = registry.clone();
+        let binding =
+            tokio::task::spawn_blocking(move || waiting.snapshot_within(StdDuration::from_secs(4)))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(binding.is_ready(&target));
+        assert!(registry.dirty.lock().unwrap().full_epochs.is_empty());
+        use crate::RouteExtension;
+        let mut input = FilterValuesInputV1::for_term(target.term().clone());
+        input.campuses = vec![target.campus().clone()];
+        let explicit = CourseQueryRequestV1 {
+            filters: FilterRequestV1::new(NormalizedFilterValuesV1::try_new(input).unwrap()),
+            page: Default::default(),
+            sort: Default::default(),
+        };
+        let explicit_response = routes.handle(crate::ExtensionRequest::new(
+            crate::RequestMethod::Post,
+            crate::PRODUCT_COURSE_SEARCH_PATH,
+            None,
+            serde_json::to_vec(&bcsp_contracts::HttpRequestEnvelope::new(explicit)).unwrap(),
+        ));
+        assert_eq!(explicit_response.status(), 200);
+        next.shutdown().await;
+    }
+
+    #[test]
+    fn partitioned_fts_signatures_reuse_only_unchanged_dictionaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fts-repair.sqlite");
+        let nb = target("NB");
+        let nk = target("NK");
+        let mut db = OperationalStorage::open(&path).unwrap();
+        for (key, id) in [(&nb, 10), (&nk, 20)] {
+            publish_worker_catalog(&mut db, key, id, "Original vocabulary");
+            publish_worker_open(&mut db, key, id + 1, true);
+        }
+        let db = Arc::new(Mutex::new(db));
+        let policy = crate::FixedRefreshPolicyProvider::new(
+            RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                .unwrap(),
+        );
+        let now = OffsetDateTime::from_unix_timestamp(1_784_289_602).unwrap();
+        let runtime = SharedRuntimeContext::new(OpenCounterAudience::Public, move || now, policy);
+        let registry = PreparedServingRegistry::default();
+        let open = OpenRuntimeSnapshotRegistry::default();
+        let rebuild = || {
+            rebuild_prepared_serving_from_access(
+                &db,
+                &runtime,
+                &open,
+                ServiceRuntimeV1::Public,
+                &registry,
+            )
+            .unwrap()
+        };
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE catalog_course_fts SET document='originaltoken' WHERE target_id='92026/NK'",
+                [],
+            )
+            .unwrap();
+        let before = rebuild();
+        Connection::open(&path).unwrap().execute("UPDATE catalog_course_fts SET document = 'repairedtoken' WHERE target_id = '92026/NK'", []).unwrap();
+        let repaired = rebuild();
+        let initial_signature = &before.foundation.fts_signature.by_target[&nk];
+        let repaired_signature = &repaired.foundation.fts_signature.by_target[&nk];
+        assert_eq!(initial_signature.row_count, repaired_signature.row_count);
+        assert_eq!(
+            initial_signature.document_bytes,
+            repaired_signature.document_bytes
+        );
+        assert_ne!(initial_signature.sha256, repaired_signature.sha256);
+        for key in [&nb, &nk] {
+            let old = &before.foundation.catalogs[key];
+            let new = &repaired.foundation.catalogs[key];
+            assert!(Arc::ptr_eq(&old.catalog, &new.catalog));
+            assert_eq!(Arc::ptr_eq(&old.dictionary, &new.dictionary), key == &nb);
+            assert_eq!(
+                before.foundation.fts_signature.by_target[key]
+                    == repaired.foundation.fts_signature.by_target[key],
+                key == &nb
+            );
+        }
+        assert!(
+            repaired.foundation.catalogs[&nk]
+                .dictionary
+                .keyword_fts_values
+                .contains("repairedtoken")
+        );
+        assert!(!Arc::ptr_eq(
+            &before.foundation.fts,
+            &repaired.foundation.fts
+        ));
+        // Both catalogs, NB's dictionary and the term corpus share allocations.
+        let shared_catalogs: u64 = before
+            .foundation
+            .catalogs
+            .values()
+            .map(|entry| 4 * entry.catalog_json_bytes + arc_header_bytes())
+            .sum();
+        let shared_dictionary =
+            before.foundation.catalogs[&nb].dictionary_estimated_bytes + arc_header_bytes();
+        let shared_term =
+            before.foundation.query_corpora["92026"].index_estimated_bytes() + arc_header_bytes();
+        assert_eq!(
+            repaired.replacement_peak(Some(&before)),
+            before.resident_estimated_bytes
+                + repaired.resident_estimated_bytes
+                + PREPARED_SQLITE_CACHE_BYTE_BUDGET
+                - shared_catalogs
+                - shared_dictionary
+                - shared_term
+        );
+        assert_eq!(Connection::open(&path).unwrap().execute(
+            "UPDATE catalog_derivation_state SET derivation_version = derivation_version + 1 WHERE target_id = '92026/NK'", []),
+            Ok(1));
+        let restamped = rebuild();
+        assert_ne!(
+            restamped.foundation.source_generation.targets[&nk].derivation_version,
+            repaired.foundation.source_generation.targets[&nk].derivation_version
+        );
+        assert!(Arc::ptr_eq(
+            &restamped.foundation.fts,
+            &repaired.foundation.fts
+        ));
+        assert!(!Arc::ptr_eq(
+            &restamped.foundation.catalogs[&nk].dictionary,
+            &repaired.foundation.catalogs[&nk].dictionary
+        ));
+        assert!(Arc::ptr_eq(
+            &restamped.foundation.catalogs[&nb].dictionary,
+            &repaired.foundation.catalogs[&nb].dictionary
+        ));
+        let cancellation = PreparedRebuildCancellation::default();
+        let mut rows = 0;
+        let storage = db.lock().unwrap();
+        assert!(matches!(
+            scan_fts(&storage, None, Some(&cancellation), false, |_| {
+                rows += 1;
+                cancellation.request();
+                Ok(())
+            }),
+            Err(PreparedServingError::RebuildCancelled)
+        ));
+        assert_eq!(rows, 1);
+        assert_eq!(
+            storage.transaction_state().unwrap(),
+            bcsp_operational_storage::StorageTransactionState::None
+        );
+    }
+
+    #[test]
+    fn discovery_and_source_strings_count_toward_the_resident_estimate() {
+        let key = target("NB");
+        let mut snapshot = dummy_snapshot(&key, 1, 1, None);
+        let foundation = Arc::get_mut(&mut snapshot.foundation).unwrap();
+        let measure = |f: &PreparedCatalogFoundation| {
+            foundation_metadata_bytes(
+                &f.discovery,
+                &f.source_generation,
+                &f.fts_signature,
+                &f.discovered_targets,
+                &f.unavailable_targets,
+                &f.fts_failed_targets,
+            )
+            .unwrap()
+        };
+        let before = measure(foundation);
+        foundation.source_generation.discovery.semantic_sha256 = Some("a".repeat(4096));
+        assert_eq!(measure(foundation) - before, 4096);
+        let before_gates = measure(foundation);
+        foundation.unavailable_targets.insert(key.clone());
+        let with_target_gate = measure(foundation);
+        assert!(with_target_gate > before_gates);
+        foundation.fts_failed_targets.insert(key.clone());
+        assert_eq!(
+            measure(foundation) - with_target_gate,
+            with_target_gate - before_gates
+        );
+        let mut db = OperationalStorage::open_in_memory().unwrap();
+        publish_worker_catalog(&mut db, &key, 10, "metadata");
+        let catalog =
+            to_normalized_catalog_v1(&db.published_catalog_snapshot(&key).unwrap().unwrap())
+                .unwrap();
+        foundation
+            .discovery
+            .subjects
+            .push(bcsp_contracts::CatalogSubjectV1 {
+                target: key,
+                code: "198".try_into().unwrap(),
+                label: bcsp_contracts::CatalogFieldKnowledge::present("d".repeat(8192)),
+                provenance: CatalogSubjectProvenanceV1::Catalog {
+                    content_version: catalog.content_version,
+                    catalog: catalog.provenance,
+                },
+            });
+        assert!(measure(foundation) >= before + 4096 + 4 * 8192);
+    }
+
+    #[test]
+    fn replacement_peak_deduplicates_all_pinned_generations_and_enforces_the_single_generation_budget()
+     {
+        let key = target("NB");
+        let size = 300 * 1024 * 1024;
+        let mut first = dummy_snapshot(&key, 1, 1, None);
+        Arc::get_mut(&mut first.foundation)
+            .unwrap()
+            .resident_estimated_bytes = size;
+        first.resident_estimated_bytes = size;
+        let registry = PreparedServingRegistry::default();
+        let old = registry.publish_if_unchanged(None, first).unwrap();
+        let mut unchanged = dummy_snapshot(&key, 2, 2, None);
+        unchanged.foundation = old.foundation.clone();
+        unchanged.resident_estimated_bytes = size;
+        assert_eq!(unchanged.replacement_peak(Some(&old)), size);
+        let shared = registry
+            .publish_if_unchanged(Some(&old), unchanged)
+            .unwrap();
+        let mut independent = dummy_snapshot(&key, 3, 3, None);
+        Arc::get_mut(&mut independent.foundation)
+            .unwrap()
+            .resident_estimated_bytes = size;
+        independent.resident_estimated_bytes = size;
+        let peak = independent.replacement_peak(Some(&shared));
+        assert!(peak >= 2 * size);
+        let second = registry
+            .publish_if_unchanged(Some(&shared), independent)
+            .unwrap();
+        let mut third = dummy_snapshot(&key, 4, 4, None);
+        Arc::get_mut(&mut third.foundation)
+            .unwrap()
+            .resident_estimated_bytes = size;
+        third.resident_estimated_bytes = size;
+        let third = registry.publish_if_unchanged(Some(&second), third).unwrap();
+        let peak = live_resident_peak(
+            [
+                old.as_ref(),
+                shared.as_ref(),
+                second.as_ref(),
+                third.as_ref(),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(peak, 3 * size + 2 * PREPARED_SQLITE_CACHE_BYTE_BUDGET);
+        assert_eq!(registry.dirty.lock().unwrap().live_snapshots.len(), 4);
+        drop(old);
+        drop(second);
+        let mut next = dummy_snapshot(&key, 5, 5, None);
+        next.foundation = third.foundation.clone();
+        next.resident_estimated_bytes = size;
+        let next = registry.publish_if_unchanged(Some(&third), next).unwrap();
+        assert_eq!(registry.dirty.lock().unwrap().live_snapshots.len(), 3);
+        let mut oversized = dummy_snapshot(&key, 6, 6, None);
+        oversized.resident_estimated_bytes = PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET + 1;
+        assert!(matches!(
+            registry.publish_if_unchanged(Some(&next), oversized),
+            Err(PreparedServingError::ResidentBudgetExceeded { .. })
+        ));
+        assert!(Arc::ptr_eq(&registry.snapshot().unwrap().snapshot, &next));
+        assert!(PREPARED_RESIDENT_HIGH_WATERMARK.load(Ordering::Relaxed) >= peak);
+    }
+
+    #[test]
+    fn fts_prefix_reuse_handles_late_damage_and_exact_chunk_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chunks.sqlite");
+        let db = OperationalStorage::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        for id in 1..=130 {
+            let owner = if id == 1 || id == 130 {
+                "92026/NK"
+            } else {
+                "92026/NB"
+            };
+            writer.execute("INSERT INTO catalog_course_fts(target_id, course_string, fingerprint, content_version, document)
+                VALUES (?1,'01:198:111',?2,1,?3)",params![owner,format!("v1:{id:064x}"),format!("term{id}")]).unwrap();
+        }
+        let (base, _) = prepare_immutable_fts(&db, None, false, None).unwrap();
+        let (same, _) = prepare_immutable_fts(&db, Some(&base), false, None).unwrap();
+        assert!(Arc::ptr_eq(&base, &same));
+        let nk = target("NK");
+        let nb = target("NB");
+        writer
+            .execute(
+                "UPDATE catalog_course_fts SET document='tail' WHERE rowid=129",
+                [],
+            )
+            .unwrap();
+        let (changed, _) = prepare_immutable_fts(&db, Some(&base), false, None).unwrap();
+        assert!(changed.term_exists(&nb, 1, "term128").unwrap());
+        assert!(changed.term_exists(&nb, 1, "tail").unwrap());
+        assert!(base.term_exists(&nb, 1, "term129").unwrap());
+        writer
+            .execute(
+                "UPDATE catalog_course_fts SET fingerprint='broken' WHERE rowid=130",
+                [],
+            )
+            .unwrap();
+        let (partial, report) = prepare_immutable_fts(&db, Some(&changed), true, None).unwrap();
+        let report = report.unwrap();
+        assert_eq!(report, db.verify_course_fts(true, || Ok(())).unwrap());
+        assert_eq!(report.failed_targets, BTreeSet::from([nk.clone()]));
+        assert!(
+            partial.term_set(&nk, 1).unwrap().is_empty(),
+            "discard even the owner's rows copied from the first chunk"
+        );
+        assert_eq!(report.signatures.corpus.row_count, 128);
+        assert!(partial.term_exists(&nb, 1, "tail").unwrap());
+        assert!(prepare_immutable_fts(&db, None, false, None).is_err());
+        writer
+            .execute("DELETE FROM catalog_course_fts WHERE rowid>128", [])
+            .unwrap();
+        let (truncated, _) = prepare_immutable_fts(&db, Some(&base), false, None).unwrap();
+        assert!(!Arc::ptr_eq(&truncated, &base));
+        assert!(truncated.term_exists(&nk, 1, "term1").unwrap());
+        assert!(!truncated.term_exists(&nb, 1, "term129").unwrap());
+        assert_eq!(
+            db.transaction_state().unwrap(),
+            bcsp_operational_storage::StorageTransactionState::None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_catalog_worker_admits_republication_and_v2_with_pinned_generations() {
+        const MIB: u64 = 1024 * 1024;
+        let nb = target("NB");
+        let nk = target("NK");
+        let storage = Arc::new(Mutex::new(OperationalStorage::open_in_memory().unwrap()));
+        let command = |target: &TermCampusKey, notes_mib: usize, title: &str, id| {
+            // Each campus has its own transport body. Unit notes contribute to
+            // the resident Catalog estimate without growing the keyword vocabulary.
+            let body = serde_json::to_vec(&[json!({
+                "campusCode":target.campus(), "subject":"198","courseNumber":"111","courseString":"01:198:111",
+                "title":title,"unitNotes":"n".repeat(notes_mib * 1024 * 1024),
+                "sections":[{"campusCode":target.campus(),"index":"10001","number":"01","meetingTimes":[]}]
+            })])
+            .unwrap();
+            assert!(body.len() <= bcsp_rutgers_client::CATALOG_MAX_DECODED_BYTES);
+            let courses = decode_catalog_payload(&body).unwrap();
+            let source =
+                SourceProvenance::from_body("LARGE_FIXTURE", "2026-07-18T00:00:00Z", &body);
+            drop(body);
+            let catalog = normalize_target(target.clone(), courses, source).unwrap();
+            to_catalog_refresh_command(
+                &catalog,
+                trace(id),
+                "2026-07-18T00:00:00Z",
+                "2026-07-18T00:00:01Z",
+            )
+            .unwrap()
+        };
+        let publish = |cmd| {
+            storage
+                .lock()
+                .unwrap()
+                .apply_catalog_refresh(
+                    cmd,
+                    EmptySnapshotDecision::AcceptNonEmptyOrUnchangedEmpty,
+                    bcsp_catalog::CATALOG_DERIVATION_VERSION,
+                )
+                .unwrap()
+        };
+        let mut first = command(&nb, 62, "First catalog", 10);
+        assert!(matches!(
+            publish(first.clone()),
+            PublishOutcome::AppliedChanged {
+                content_version: 1,
+                ..
+            }
+        ));
+        publish_worker_open(&mut storage.lock().unwrap(), &nb, 11, true);
+        assert!(matches!(
+            publish(command(&nk, 18, "Newark catalog", 50)),
+            PublishOutcome::AppliedChanged {
+                content_version: 1,
+                ..
+            }
+        ));
+        publish_worker_open(&mut storage.lock().unwrap(), &nk, 51, true);
+        let now = OffsetDateTime::from_unix_timestamp(1_784_289_602).unwrap();
+        let policy = crate::FixedRefreshPolicyProvider::new(
+            RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                .unwrap(),
+        );
+        let routes = crate::SharedProductRoutes::new_with_service_status(
+            storage.clone(),
+            SharedRuntimeContext::new(OpenCounterAudience::Public, move || now, policy),
+            Arc::new(OpenRuntimeSnapshotRegistry::default()),
+            Arc::new(crate::ServiceStatusRegistry::new(ServiceRuntimeV1::Public)),
+        );
+        let registry = routes.prepared_serving_registry();
+        let old = registry.snapshot().unwrap();
+        let worker = PreparedServingRebuildRuntime::spawn_with_clock(
+            storage.clone(),
+            policy,
+            OpenCounterAudience::Public,
+            routes.open_runtime(),
+            registry.clone(),
+            move || now,
+        );
+        let demand = worker.demand();
+        let ticket = demand.begin_target_publication(nb.clone()).unwrap();
+        first.observation_id = trace(20);
+        assert!(matches!(
+            publish(first),
+            PublishOutcome::AppliedUnchanged {
+                content_version: 1,
+                ..
+            }
+        ));
+        ticket.commit();
+        let reissued = registry
+            .snapshot_within(StdDuration::from_secs(120))
+            .unwrap();
+        let before = &old.foundation.catalogs[&nb];
+        let after = &reissued.foundation.catalogs[&nb];
+        assert_eq!(after.catalog.provenance.observation_id, trace(20));
+        assert_eq!(before.catalog_json_bytes, after.catalog_json_bytes);
+        assert!(Arc::ptr_eq(&before.dictionary, &after.dictionary));
+        assert!(Arc::ptr_eq(&old.foundation.fts, &reissued.foundation.fts));
+        let check_route = || {
+            use crate::{ExtensionRequest, RequestMethod, RouteExtension};
+            let request = bcsp_contracts::FilterOptionsRequestV2 {
+                contract_version: bcsp_contracts::QUERY_CONTRACT_VERSION,
+                term: nb.term().clone(),
+                campuses: vec![nb.campus().clone()],
+                field: FilterOptionsFieldV2::CourseLevel,
+                query: None,
+                limit: None,
+            };
+            assert_eq!(
+                routes
+                    .handle(ExtensionRequest::new(
+                        RequestMethod::Post,
+                        crate::PRODUCT_FILTER_OPTIONS_PATH,
+                        None,
+                        serde_json::to_vec(&bcsp_contracts::HttpRequestEnvelope::new(request))
+                            .unwrap()
+                    ))
+                    .status(),
+                200
+            );
+        };
+        check_route();
+        let second = command(&nb, 62, "Replacement catalog", 30);
+        let ticket = demand.begin_target_publication(nb.clone()).unwrap();
+        assert!(matches!(
+            publish(second),
+            PublishOutcome::AppliedChanged {
+                content_version: 2,
+                ..
+            }
+        ));
+        publish_worker_open(&mut storage.lock().unwrap(), &nb, 31, true);
+        ticket.commit();
+        let upgraded = registry
+            .snapshot_within(StdDuration::from_secs(120))
+            .unwrap();
+        let catalog = &upgraded.foundation.catalogs[&nb].catalog;
+        assert_eq!(catalog.content_version.get(), 2);
+        assert_eq!(catalog.provenance.observation_id, trace(30));
+        assert!(catalog.course_variants.iter().any(|v| v.title
+            == bcsp_contracts::CatalogFieldKnowledge::present("Replacement catalog".to_owned())));
+        check_route();
+        let snapshots = [
+            old.snapshot.as_ref(),
+            reissued.snapshot.as_ref(),
+            upgraded.snapshot.as_ref(),
+        ];
+        let shared = &old.foundation.catalogs[&nk];
+        for snapshot in snapshots {
+            let bytes = snapshot.foundation.resident_estimated_bytes;
+            assert!(bytes > 260 * MIB && bytes <= 512 * MIB, "{bytes}");
+            assert!(Arc::ptr_eq(
+                &shared.catalog,
+                &snapshot.foundation.catalogs[&nk].catalog
+            ));
+        }
+        let peak = live_resident_peak(snapshots.into_iter());
+        let total: u64 = snapshots.iter().map(|s| s.resident_estimated_bytes).sum();
+        // NK's Catalog is shared by all three generations. The two distinct
+        // FTS indexes can add one extra page cache to the live estimate.
+        let shared_catalog_bytes = 4 * shared.catalog_json_bytes;
+        assert!(peak >= 810 * MIB);
+        assert!(peak <= total - 2 * shared_catalog_bytes + PREPARED_SQLITE_CACHE_BYTE_BUDGET);
+        assert!(PREPARED_RESIDENT_HIGH_WATERMARK.load(Ordering::Relaxed) >= peak);
+        eprintln!(
+            "large Catalog foundation bytes: v1={}, republication={}, v2={}, deduplicated peak={peak}",
+            old.foundation.resident_estimated_bytes,
+            reissued.foundation.resident_estimated_bytes,
+            upgraded.foundation.resident_estimated_bytes
+        );
+        worker.shutdown().await;
     }
 
     #[test]

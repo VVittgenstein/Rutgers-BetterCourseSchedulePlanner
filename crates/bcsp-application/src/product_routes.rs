@@ -17,6 +17,7 @@ use bcsp_operational_storage::{OperationalStorage, OperationalStorageInterruptHa
 use bcsp_query::QueryError;
 use serde::Serialize;
 
+use crate::prepared_serving::PreparedRead;
 use crate::refresh_maintenance::StorageConnectionInventoryEntry;
 use crate::service_status::{project_service_status_v2, unavailable_service_status};
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
     PreparedQueryService, PreparedServingBinding, PreparedServingError, PreparedServingRegistry,
     PreparedServingSnapshot, RefreshPolicyProvider, RequestMethod, RouteExtension,
     ServiceStatusRegistry, SharedQueryError, SharedRuntimeContext, SharedRuntimeError,
-    TargetRefreshDemand, TargetRefreshDemandError, is_product_campus,
+    TargetRefreshDemand, TargetRefreshDemandError, is_product_campus, product_target_keys,
     rebuild_prepared_serving_from_access,
 };
 
@@ -135,17 +136,7 @@ where
         runtime: SharedRuntimeContext<C, P>,
         open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
     ) -> Self {
-        let routes = Self {
-            storage,
-            runtime,
-            open_runtime,
-            service_status: Arc::new(ServiceStatusRegistry::new(ServiceRuntimeV1::Local)),
-            target_refresh_demand: None,
-            prepared_serving: Arc::new(PreparedServingRegistry::default()),
-            admission_wait: PREPARED_REQUEST_ADMISSION_WAIT,
-        };
-        routes.rebuild_prepared_serving_lkg();
-        routes
+        Self::with_storage_access(storage, runtime, open_runtime)
     }
 
     pub fn storage(&self) -> SharedProductStorage {
@@ -164,11 +155,26 @@ where
         runtime: SharedRuntimeContext<C, P>,
         open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
     ) -> Self {
+        Self::new_with_service_status(
+            storage,
+            runtime,
+            open_runtime,
+            Arc::new(ServiceStatusRegistry::new(ServiceRuntimeV1::Local)),
+        )
+    }
+
+    /// Builds the first prepared generation in the supplied runtime's term window.
+    pub fn new_with_service_status(
+        storage: S,
+        runtime: SharedRuntimeContext<C, P>,
+        open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
+        service_status: Arc<ServiceStatusRegistry>,
+    ) -> Self {
         let routes = Self {
             storage,
             runtime,
             open_runtime,
-            service_status: Arc::new(ServiceStatusRegistry::new(ServiceRuntimeV1::Local)),
+            service_status,
             target_refresh_demand: None,
             prepared_serving: Arc::new(PreparedServingRegistry::default()),
             admission_wait: PREPARED_REQUEST_ADMISSION_WAIT,
@@ -255,7 +261,12 @@ where
             return api_error_response(400, ApiErrorCode::InvalidFilter);
         }
         let targets = request.targets();
-        self.with_prepared(|snapshot| {
+        let read = if request.field == bcsp_contracts::FilterOptionsFieldV2::Keyword {
+            PreparedRead::KeywordDictionary
+        } else {
+            PreparedRead::Catalog
+        };
+        self.with_prepared(Some(&targets), read, |snapshot| {
             self.validate_prepared_targets(snapshot, &targets)?;
             self.request_prepared_target_refresh(snapshot, &targets)?;
             self.require_prepared_targets_ready(snapshot, &targets)?;
@@ -273,15 +284,23 @@ where
         if request.filters.contract_version() != QueryContractVersion::V3 {
             return api_error_response(400, ApiErrorCode::InvalidFilter);
         }
-        self.with_prepared(|snapshot| {
-            let targets = self.prepared_search_targets(snapshot, request.filters.values())?;
-            self.validate_prepared_targets(snapshot, &targets)?;
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            self.require_prepared_targets_ready(snapshot, &targets)?;
-            PreparedQueryService::from_binding(snapshot)
-                .dynamic_filter_validation(&targets, request.filters.values())
-                .map_err(query_route_failure)
-        })
+        self.with_search_targets(
+            "validate_dynamic_filters",
+            request.filters.values(),
+            if request.filters.values().text().is_some() {
+                PreparedRead::KeywordDictionary
+            } else {
+                PreparedRead::Catalog
+            },
+            |snapshot, targets| {
+                self.validate_prepared_targets(snapshot, targets)?;
+                self.request_prepared_target_refresh(snapshot, targets)?;
+                self.require_prepared_targets_ready(snapshot, targets)?;
+                PreparedQueryService::from_binding(snapshot)
+                    .dynamic_filter_validation(targets, request.filters.values())
+                    .map_err(query_route_failure)
+            },
+        )
     }
 
     fn service_status(&self, request: &ExtensionRequest) -> ExtensionResponse {
@@ -344,7 +363,9 @@ where
             Ok(request) => request,
             Err(response) => return response,
         };
-        self.with_prepared(|snapshot| Ok(snapshot.discovery_at(self.runtime.now())))
+        self.with_prepared(None, PreparedRead::Catalog, |snapshot| {
+            Ok(snapshot.discovery_at(self.runtime.now()))
+        })
     }
 
     fn course_search(&self, request: &ExtensionRequest) -> ExtensionResponse {
@@ -355,26 +376,32 @@ where
         if request.filters.contract_version() != QueryContractVersion::V3 {
             return api_error_response(400, ApiErrorCode::InvalidFilter);
         }
-        self.with_prepared(|snapshot| {
-            let stage_started = Instant::now();
-            let targets = self.prepared_search_targets(snapshot, request.filters.values())?;
-            trace_route_stage("target_selection", "course_search", stage_started);
-            let stage_started = Instant::now();
-            self.validate_prepared_targets(snapshot, &targets)?;
-            trace_route_stage("target_validation", "course_search", stage_started);
-            let stage_started = Instant::now();
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            trace_route_stage("refresh_request", "course_search", stage_started);
-            let stage_started = Instant::now();
-            self.require_prepared_targets_ready(snapshot, &targets)?;
-            trace_route_stage("ready_check", "course_search", stage_started);
-            let stage_started = Instant::now();
-            let result = PreparedQueryService::from_binding(snapshot)
-                .course_search(&targets, &request, self.runtime.now())
-                .map_err(query_route_failure);
-            trace_route_stage("query_runtime", "course_search", stage_started);
-            result
-        })
+        self.with_search_targets(
+            "course_search",
+            request.filters.values(),
+            if request.filters.values().text().is_some() {
+                PreparedRead::KeywordSearch
+            } else {
+                PreparedRead::CatalogAndOpen
+            },
+            |snapshot, targets| {
+                let stage_started = Instant::now();
+                self.validate_prepared_targets(snapshot, targets)?;
+                trace_route_stage("target_validation", "course_search", stage_started);
+                let stage_started = Instant::now();
+                self.request_prepared_target_refresh(snapshot, targets)?;
+                trace_route_stage("refresh_request", "course_search", stage_started);
+                let stage_started = Instant::now();
+                self.require_prepared_targets_ready(snapshot, targets)?;
+                trace_route_stage("ready_check", "course_search", stage_started);
+                let stage_started = Instant::now();
+                let result = PreparedQueryService::from_binding(snapshot)
+                    .course_search(targets, &request, self.runtime.now())
+                    .map_err(query_route_failure);
+                trace_route_stage("query_runtime", "course_search", stage_started);
+                result
+            },
+        )
     }
 
     fn section_search(&self, request: &ExtensionRequest) -> ExtensionResponse {
@@ -385,15 +412,23 @@ where
         if request.filters.contract_version() != QueryContractVersion::V3 {
             return api_error_response(400, ApiErrorCode::InvalidFilter);
         }
-        self.with_prepared(|snapshot| {
-            let targets = self.prepared_search_targets(snapshot, request.filters.values())?;
-            self.validate_prepared_targets(snapshot, &targets)?;
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            self.require_prepared_targets_ready(snapshot, &targets)?;
-            PreparedQueryService::from_binding(snapshot)
-                .section_search(&targets, &request, self.runtime.now())
-                .map_err(query_route_failure)
-        })
+        self.with_search_targets(
+            "section_search",
+            request.filters.values(),
+            if request.filters.values().text().is_some() {
+                PreparedRead::KeywordSearch
+            } else {
+                PreparedRead::CatalogAndOpen
+            },
+            |snapshot, targets| {
+                self.validate_prepared_targets(snapshot, targets)?;
+                self.request_prepared_target_refresh(snapshot, targets)?;
+                self.require_prepared_targets_ready(snapshot, targets)?;
+                PreparedQueryService::from_binding(snapshot)
+                    .section_search(targets, &request, self.runtime.now())
+                    .map_err(query_route_failure)
+            },
+        )
     }
 
     fn course_detail(&self, request: &ExtensionRequest) -> ExtensionResponse {
@@ -406,7 +441,7 @@ where
         }
         let target = request.key.target();
         let targets = vec![target];
-        self.with_prepared(|snapshot| {
+        self.with_prepared(Some(&targets), PreparedRead::CatalogAndOpen, |snapshot| {
             self.validate_prepared_targets(snapshot, &targets)?;
             self.request_prepared_target_refresh(snapshot, &targets)?;
             self.require_prepared_targets_ready(snapshot, &targets)?;
@@ -426,7 +461,7 @@ where
         }
         let target = request.key.target();
         let targets = vec![target];
-        self.with_prepared(|snapshot| {
+        self.with_prepared(Some(&targets), PreparedRead::CatalogAndOpen, |snapshot| {
             self.validate_prepared_targets(snapshot, &targets)?;
             self.request_prepared_target_refresh(snapshot, &targets)?;
             self.require_prepared_targets_ready(snapshot, &targets)?;
@@ -525,33 +560,54 @@ where
         })
     }
 
-    fn prepared_search_targets(
+    fn with_search_targets<T: Serialize>(
         &self,
-        snapshot: &PreparedServingSnapshot,
+        route: &'static str,
         filters: &NormalizedFilterValuesV1,
-    ) -> Result<Vec<TermCampusKey>, ProductRouteFailure> {
-        if !filters.campuses().is_empty() {
-            return Ok(filters
+        read: PreparedRead,
+        operation: impl FnOnce(
+            &PreparedServingBinding,
+            &[TermCampusKey],
+        ) -> Result<T, ProductRouteFailure>,
+    ) -> ExtensionResponse {
+        let started = Instant::now();
+        let explicit = !filters.campuses().is_empty();
+        let requested = if explicit {
+            filters
                 .campuses()
                 .iter()
                 .cloned()
                 .map(|campus| TermCampusKey::new(filters.term().clone(), campus))
-                .collect());
-        }
-
-        let targets = snapshot
-            .discovery()
-            .targets
-            .iter()
-            .map(|target| target.key.clone())
-            .filter(|target| target.term() == filters.term())
-            .filter(|target| is_product_campus(target.campus().as_str()))
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            Err(ProductRouteFailure::CatalogUnavailable)
+                .collect()
         } else {
-            Ok(targets)
-        }
+            product_target_keys(filters.term())
+        };
+        let scope_elapsed = started.elapsed();
+        self.with_prepared(Some(&requested), read, |snapshot| {
+            let started = Instant::now();
+            let implicit;
+            let selected = if explicit {
+                &requested
+            } else {
+                implicit = snapshot
+                    .discovery().targets.iter()
+                    .map(|target| &target.key)
+                    .filter(|target| target.term() == filters.term() && is_product_campus(target.campus().as_str()))
+                    .cloned()
+                    .collect();
+                &implicit
+            };
+            if selected.is_empty() {
+                return Err(ProductRouteFailure::CatalogUnavailable);
+            }
+            tracing::debug!(
+                target: "bcsp_performance",
+                phase = "target_selection",
+                route,
+                elapsed_us = u64::try_from((scope_elapsed + started.elapsed()).as_micros()).unwrap_or(u64::MAX),
+            );
+            operation(snapshot, selected)
+        })
     }
 
     fn request_prepared_target_refresh(
@@ -729,10 +785,11 @@ where
             .iter()
             .map(|term| term.term())
             .collect::<BTreeSet<_>>();
-        let discovered = self
+        let selector = self
             .runtime
-            .catalog_discovery(storage)
-            .map_err(ProductRouteFailure::Runtime)?
+            .catalog_discovery_selector_at(storage, self.runtime.now())
+            .map_err(ProductRouteFailure::Runtime)?;
+        let discovered = selector
             .targets
             .into_iter()
             .map(|target| target.key)
@@ -787,6 +844,8 @@ where
 
     fn with_prepared<T>(
         &self,
+        targets: Option<&[TermCampusKey]>,
+        read: PreparedRead,
         operation: impl FnOnce(&PreparedServingBinding) -> Result<T, ProductRouteFailure>,
     ) -> ExtensionResponse
     where
@@ -795,7 +854,10 @@ where
         // Bind exactly once before target selection or demand bookkeeping.
         // No storage lock is held here, so waiting out a committed
         // publication barrier cannot block the rebuild that clears it.
-        let snapshot = match self.prepared_serving.snapshot_within(self.admission_wait) {
+        let snapshot = match self
+            .prepared_serving
+            .snapshot_for(targets, read, self.admission_wait)
+        {
             Ok(snapshot) => snapshot,
             Err(error) => return product_failure_response(prepared_route_failure(error)),
         };

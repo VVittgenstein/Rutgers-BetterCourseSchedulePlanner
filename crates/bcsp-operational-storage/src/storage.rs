@@ -18,13 +18,13 @@ use crate::{
     BeginRefreshAttemptCommand, CatalogCandidateOpenSnapshot, CatalogCounts,
     CatalogDeliveryRewrite, CatalogDeliveryRewriteReport, CatalogFailureAudit,
     CatalogRefreshCommand, CatalogSnapshot, CatalogTargetVersion, CourseFtsCorpusSignature,
-    CourseTextSearchTokens, CourseVariantSearchHit, CourseVariantSearchResult,
-    EmptySnapshotDecision, FinishRefreshFailureCommand, MigrationRecord, ProvenanceEntityKind,
-    PublishOutcome, PublishedCatalogSnapshot, PublishedCourseFtsDocument, RefreshFailureStage,
-    RefreshObservation, RefreshStatus, StorageError, StorageIntegrityReport, StorageResult,
-    StorageTransactionState, StoredCanonicalFacts, StoredCourseGroup, StoredCourseVariant,
-    StoredOccurrence, StoredProvenance, StoredSection, TargetState, WalCheckpointMode,
-    WalCheckpointReport,
+    CourseFtsScan, CourseFtsSignatures, CourseTextSearchTokens, CourseVariantSearchHit,
+    CourseVariantSearchResult, EmptySnapshotDecision, FinishRefreshFailureCommand, MigrationRecord,
+    ProvenanceEntityKind, PublishOutcome, PublishedCatalogSnapshot, PublishedCourseFtsDocument,
+    RefreshFailureStage, RefreshObservation, RefreshStatus, StorageError, StorageIntegrityReport,
+    StorageResult, StorageTransactionState, StoredCanonicalFacts, StoredCourseGroup,
+    StoredCourseVariant, StoredOccurrence, StoredProvenance, StoredSection, TargetState,
+    WalCheckpointMode, WalCheckpointReport,
 };
 
 /// Upper bound SQLite keeps the `-wal` file at after a checkpoint that resets
@@ -713,7 +713,7 @@ impl OperationalStorage {
     /// have never published (`current_content_version == 0`), unlike the selector-derived
     /// discovery enumeration.
     pub fn catalog_target_versions(&self) -> StorageResult<Vec<CatalogTargetVersion>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT target_id, current_content_version FROM catalog_targets ORDER BY target_id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -729,13 +729,29 @@ impl OperationalStorage {
         .collect()
     }
 
+    /// Returns one target's in-place derivation stamp. Legacy rows use rule version 1.
+    pub fn catalog_derivation_version(&self, target: &TermCampusKey) -> StorageResult<u32> {
+        let stamp: Option<i64> = self
+            .connection
+            .prepare_cached(
+                "SELECT derivation_version FROM catalog_derivation_state WHERE target_id = ?1",
+            )?
+            .query_row([target_id(target)], |row| row.get(0))
+            .optional()?;
+        u32::try_from(stamp.unwrap_or(1)).map_err(|_| StorageError::InvalidStoredProjection {
+            table: "catalog_derivation_state",
+            field: "derivation_version",
+            reason: "outside the supported range",
+        })
+    }
+
     /// The derivation version stamped on each target, keyed by target.
     ///
     /// A target without a row was last written by the legacy v1 derivation rule.
     pub fn catalog_derivation_versions(&self) -> StorageResult<BTreeMap<TermCampusKey, u32>> {
         let mut statement = self
             .connection
-            .prepare("SELECT target_id, derivation_version FROM catalog_derivation_state")?;
+            .prepare_cached("SELECT target_id, derivation_version FROM catalog_derivation_state")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -931,7 +947,7 @@ impl OperationalStorage {
     }
 
     pub fn serving_section_keys(&self, target: &TermCampusKey) -> StorageResult<Vec<SectionKey>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT section_index FROM catalog_sections
              WHERE target_id = ?1 ORDER BY section_index",
         )?;
@@ -946,7 +962,7 @@ impl OperationalStorage {
     }
 
     pub fn sections(&self, target: &TermCampusKey) -> StorageResult<Vec<StoredSection>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT section_index, course_string, fingerprint, section_number,
                     catalog_status, section_course_type, delivery_modality,
                     synchronicity, canonical_facts_json, canonical_sha256
@@ -990,7 +1006,7 @@ impl OperationalStorage {
         &self,
         target: &TermCampusKey,
     ) -> StorageResult<Vec<StoredCanonicalFacts>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT entity_kind, entity_key, canonical_facts_json FROM (
                  SELECT 'COURSE_GROUP' AS entity_kind, course_string AS entity_key,
                         canonical_facts_json
@@ -1042,7 +1058,7 @@ impl OperationalStorage {
         &self,
         target: &TermCampusKey,
     ) -> StorageResult<Vec<StoredCourseVariant>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT course_string, fingerprint, subject_code, course_number, title,
                     description, credits_summary, supplement, search_document,
                     canonical_sha256, raw_multiplicity, canonical_facts_json
@@ -1103,11 +1119,10 @@ impl OperationalStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let current_version = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-                [target_id(target)],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([target_id(target)], |row| row.get::<_, i64>(0))
             .optional()?
             .map(i64_to_u64)
             .transpose()?;
@@ -1123,7 +1138,7 @@ impl OperationalStorage {
 
         let fts_query = fts5_literal_and_query(tokens);
         let ordered_keys = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare_cached(
                 "SELECT f.course_string, f.fingerprint
                  FROM catalog_course_fts AS f
                  JOIN catalog_course_variants AS v
@@ -1193,11 +1208,10 @@ impl OperationalStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let current_version = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-                [target_id(target)],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([target_id(target)], |row| row.get::<_, i64>(0))
             .optional()?
             .map(i64_to_u64)
             .transpose()?;
@@ -1212,7 +1226,7 @@ impl OperationalStorage {
         }
 
         let documents = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare_cached(
                 "SELECT f.course_string, f.fingerprint, f.content_version, f.document
                    FROM catalog_course_fts AS f
                    JOIN catalog_course_variants AS v
@@ -1265,60 +1279,163 @@ impl OperationalStorage {
         &self,
         mut visit: impl FnMut(PublishedCourseFtsDocument) -> StorageResult<()>,
     ) -> StorageResult<CourseFtsCorpusSignature> {
-        let mut statement = self.connection.prepare(
-            "SELECT target_id, course_string, fingerprint, content_version, document
-               FROM catalog_course_fts
-              ORDER BY rowid",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-            ))
+        Ok(self
+            .walk_fts_rows(None, false, false, || Ok(()), |doc, _| visit(doc))?
+            .0
+            .signatures
+            .corpus)
+    }
+
+    pub fn visit_course_fts_with_signatures(
+        &self,
+        target: Option<&TermCampusKey>,
+        mut visit: impl FnMut(PublishedCourseFtsDocument) -> StorageResult<()>,
+    ) -> StorageResult<CourseFtsSignatures> {
+        Ok(self
+            .walk_fts_rows(target, true, false, || Ok(()), |doc, _| visit(doc))?
+            .0
+            .signatures)
+    }
+
+    /// Streams bounded batches in authoritative row order. The digest at each
+    /// boundary covers the entire prefix, including keys, versions and text.
+    /// A recoverable scan reports rejected owners; consumers must discard any
+    /// earlier rows they received for those owners.
+    pub fn visit_prepared_fts_chunks(
+        &self,
+        isolate: bool,
+        check: impl FnMut() -> StorageResult<()>,
+        mut visit: impl FnMut(&[PublishedCourseFtsDocument], [u8; 32]) -> StorageResult<()>,
+    ) -> StorageResult<CourseFtsScan> {
+        let mut chunk = Vec::new();
+        let mut bytes = 0_usize;
+        let (report, tail) = self.walk_fts_rows(None, true, isolate, check, |doc, digest| {
+            bytes = bytes.saturating_add(doc.document.len());
+            chunk.push(doc);
+            if chunk.len() == 128 || bytes >= 256 * 1024 {
+                visit(&chunk, digest.checkpoint())?;
+                chunk.clear();
+                bytes = 0;
+            }
+            Ok(())
         })?;
-        let mut hasher = Sha256::new();
-        let mut row_count = 0_u64;
-        let mut document_bytes = 0_u64;
-        for row in rows {
-            let (stored_target, course_string, fingerprint, version, document) = row?;
-            let (term, campus) =
-                stored_target
-                    .split_once('/')
-                    .ok_or(StorageError::InvalidStoredProjection {
-                        table: "catalog_course_fts",
-                        field: "target_id",
-                        reason: "expected term/campus identity",
-                    })?;
-            let group = CourseGroupKey::try_new(term, campus, &course_string)?;
-            let document = PublishedCourseFtsDocument {
-                key: CourseVariantKey::try_new(group, &fingerprint)?,
-                content_version: i64_to_u64(version)?,
-                document,
-            };
-            hash_fts_corpus_field(&mut hasher, stored_target.as_bytes())?;
-            hash_fts_corpus_field(&mut hasher, course_string.as_bytes())?;
-            hash_fts_corpus_field(&mut hasher, fingerprint.as_bytes())?;
-            hash_fts_corpus_field(&mut hasher, &document.content_version.to_le_bytes())?;
-            hash_fts_corpus_field(&mut hasher, document.document.as_bytes())?;
-            row_count = row_count
-                .checked_add(1)
-                .ok_or(StorageError::StoredIntegerOutOfRange)?;
-            document_bytes = document_bytes
-                .checked_add(
-                    u64::try_from(document.document.len())
-                        .map_err(|_| StorageError::StoredIntegerOutOfRange)?,
-                )
-                .ok_or(StorageError::StoredIntegerOutOfRange)?;
-            visit(document)?;
+        if !chunk.is_empty() {
+            visit(&chunk, tail)?;
         }
-        Ok(CourseFtsCorpusSignature {
-            row_count,
-            document_bytes,
-            sha256: format!("{:x}", hasher.finalize()),
-        })
+        Ok(report)
+    }
+
+    /// Rechecks the same partitions without buffering documents or building an index.
+    pub fn verify_course_fts(
+        &self,
+        isolate: bool,
+        check: impl FnMut() -> StorageResult<()>,
+    ) -> StorageResult<CourseFtsScan> {
+        Ok(self
+            .walk_fts_rows(None, true, isolate, check, |_, _| Ok(()))?
+            .0)
+    }
+
+    fn walk_fts_rows(
+        &self,
+        target: Option<&TermCampusKey>,
+        by_target: bool,
+        isolate: bool,
+        mut check: impl FnMut() -> StorageResult<()>,
+        mut visit: impl FnMut(PublishedCourseFtsDocument, &FtsDigest) -> StorageResult<()>,
+    ) -> StorageResult<(CourseFtsScan, [u8; 32])> {
+        let sql = if target.is_some() {
+            "SELECT target_id, course_string, fingerprint, content_version, document
+             FROM catalog_course_fts WHERE target_id = ?1 ORDER BY rowid"
+        } else {
+            "SELECT target_id, course_string, fingerprint, content_version, document
+             FROM catalog_course_fts ORDER BY rowid"
+        };
+        let mut statement = self.connection.prepare_cached(sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(target.map(target_id)))?;
+        let mut global = FtsDigest::default();
+        let mut targets = BTreeMap::<TermCampusKey, FtsDigest>::new();
+        let mut has_unassigned_rows = false;
+        let mut failed_targets = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            check()?;
+            // Failure here cannot safely be assigned to any campus.
+            let owner = || -> StorageResult<_> {
+                let stored: String = row.get(0)?;
+                Ok((target_from_id(&stored)?, stored))
+            };
+            let (owner, stored_target) = match owner() {
+                Ok(pair) => pair,
+                Err(_) if isolate => {
+                    has_unassigned_rows = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if failed_targets.contains(&owner) {
+                continue;
+            }
+            let result = decode_fts_document(row, &owner).and_then(|document| {
+                let fields: [&[u8]; 5] = [
+                    stored_target.as_bytes(),
+                    document.key.group().course_string().as_str().as_bytes(),
+                    document.key.fingerprint().as_str().as_bytes(),
+                    &document.content_version.to_le_bytes(),
+                    document.document.as_bytes(),
+                ];
+                if by_target {
+                    let digest = match targets.get_mut(&owner) {
+                        Some(existing) => existing,
+                        None => targets.entry(owner.clone()).or_default(),
+                    };
+                    digest.update(&fields, document.document.len())?;
+                }
+                global.update(&fields, document.document.len())?;
+                Ok(document)
+            });
+            match result {
+                Ok(document) => visit(document, &global)?,
+                Err(_) if isolate => {
+                    targets.remove(&owner);
+                    failed_targets.insert(owner);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let tail = global.checkpoint();
+        let by_target: BTreeMap<_, _> = targets
+            .into_iter()
+            .map(|(key, digest)| (key, digest.finish()))
+            .collect();
+        let corpus = if failed_targets.is_empty() {
+            global.finish()
+        } else {
+            // Late corruption can invalidate already visited rows of one owner.
+            // Compose the fingerprint exclusively from complete healthy partitions.
+            let mut healthy = FtsDigest::default();
+            healthy.hash.update(b"bcsp-fts/healthy-partitions/v1");
+            for (key, part) in &by_target {
+                hash_fts_corpus_field(&mut healthy.hash, target_id(key).as_bytes())?;
+                hash_fts_corpus_field(&mut healthy.hash, part.sha256.as_bytes())?;
+                healthy.rows = healthy
+                    .rows
+                    .checked_add(part.row_count)
+                    .ok_or(StorageError::StoredIntegerOutOfRange)?;
+                healthy.bytes = healthy
+                    .bytes
+                    .checked_add(part.document_bytes)
+                    .ok_or(StorageError::StoredIntegerOutOfRange)?;
+            }
+            healthy.finish()
+        };
+        Ok((
+            CourseFtsScan {
+                has_unassigned_rows,
+                signatures: CourseFtsSignatures { corpus, by_target },
+                failed_targets,
+            },
+            tail,
+        ))
     }
 
     pub fn course_fts_corpus_signature(&self) -> StorageResult<CourseFtsCorpusSignature> {
@@ -1346,11 +1463,10 @@ impl OperationalStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let current_version = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-                [target_id(target)],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([target_id(target)], |row| row.get::<_, i64>(0))
             .optional()?
             .map(i64_to_u64)
             .transpose()?;
@@ -1371,7 +1487,7 @@ impl OperationalStorage {
         let query = query.unwrap_or("");
         let sql_limit = i64::try_from(limit).map_err(|_| StorageError::StoredIntegerOutOfRange)?;
         let terms = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare_cached(
                 "SELECT DISTINCT vocab.term
                    FROM temp.catalog_course_fts_vocab AS vocab
                    JOIN catalog_course_fts AS f ON f.rowid = vocab.doc
@@ -1398,6 +1514,32 @@ impl OperationalStorage {
         Ok(terms)
     }
 
+    /// Streams the target/version vocabulary into the dictionary used by a
+    /// prepared build. Its caller rechecks the full FTS signature before publication.
+    pub fn course_fts_term_set(
+        &self,
+        target: &TermCampusKey,
+        version: u64,
+    ) -> StorageResult<BTreeSet<String>> {
+        if version == 0 {
+            return Err(StorageError::InvalidCommand {
+                field: "content_version",
+                reason: "requires a published Catalog",
+            });
+        }
+        self.connection.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.catalog_course_fts_vocab USING fts5vocab(main, catalog_course_fts, instance)")?;
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT DISTINCT vocab.term FROM temp.catalog_course_fts_vocab AS vocab
+             JOIN catalog_course_fts AS f ON f.rowid = vocab.doc
+             WHERE f.target_id = ?1 AND f.content_version = ?2",
+        )?;
+        Ok(stmt
+            .query_map(params![target_id(target), u64_to_i64(version)?], |row| {
+                row.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Tests one exact tokenizer term against a fixed published Catalog
     /// content version. Unlike filter-option discovery, this lookup has no
     /// result window whose ordering could hide a valid selected value.
@@ -1417,11 +1559,10 @@ impl OperationalStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let current_version = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-                [target_id(target)],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([target_id(target)], |row| row.get::<_, i64>(0))
             .optional()?
             .map(i64_to_u64)
             .transpose()?;
@@ -1439,8 +1580,9 @@ impl OperationalStorage {
             "CREATE VIRTUAL TABLE IF NOT EXISTS temp.catalog_course_fts_vocab
              USING fts5vocab(main, catalog_course_fts, instance);",
         )?;
-        let found = transaction.query_row(
-            "SELECT EXISTS(
+        let found = transaction
+            .prepare_cached(
+                "SELECT EXISTS(
                  SELECT 1
                    FROM temp.catalog_course_fts_vocab AS vocab
                    JOIN catalog_course_fts AS f ON f.rowid = vocab.doc
@@ -1450,9 +1592,11 @@ impl OperationalStorage {
                     AND t.current_content_version = ?2
                     AND lower(vocab.term) = lower(?3)
              )",
-            params![target_id(target), u64_to_i64(content_version)?, term],
-            |row| row.get::<_, bool>(0),
-        )?;
+            )?
+            .query_row(
+                params![target_id(target), u64_to_i64(content_version)?, term],
+                |row| row.get::<_, bool>(0),
+            )?;
         transaction.commit()?;
         Ok(found)
     }
@@ -1604,6 +1748,66 @@ impl OperationalStorage {
     }
 }
 
+fn decode_fts_document(
+    row: &rusqlite::Row<'_>,
+    owner: &TermCampusKey,
+) -> StorageResult<PublishedCourseFtsDocument> {
+    let group = CourseGroupKey::try_new(
+        owner.term().as_str(),
+        owner.campus().as_str(),
+        &row.get::<_, String>(1)?,
+    )?;
+    let content_version = i64_to_u64(row.get(3)?)?;
+    if content_version == 0 {
+        return Err(StorageError::InvalidStoredProjection {
+            table: "catalog_course_fts",
+            field: "content_version",
+            reason: "expected a published version",
+        });
+    }
+    Ok(PublishedCourseFtsDocument {
+        key: CourseVariantKey::try_new(group, &row.get::<_, String>(2)?)?,
+        content_version,
+        document: row.get(4)?,
+    })
+}
+
+#[derive(Default)]
+struct FtsDigest {
+    hash: Sha256,
+    rows: u64,
+    bytes: u64,
+}
+
+impl FtsDigest {
+    fn checkpoint(&self) -> [u8; 32] {
+        self.hash.clone().finalize().into()
+    }
+    fn update(&mut self, fields: &[&[u8]], bytes: usize) -> StorageResult<()> {
+        let next_rows = self
+            .rows
+            .checked_add(1)
+            .ok_or(StorageError::StoredIntegerOutOfRange)?;
+        let next_bytes = self
+            .bytes
+            .checked_add(u64::try_from(bytes).map_err(|_| StorageError::StoredIntegerOutOfRange)?)
+            .ok_or(StorageError::StoredIntegerOutOfRange)?;
+        for field in fields {
+            hash_fts_corpus_field(&mut self.hash, field)?;
+        }
+        self.rows = next_rows;
+        self.bytes = next_bytes;
+        Ok(())
+    }
+    fn finish(self) -> CourseFtsCorpusSignature {
+        CourseFtsCorpusSignature {
+            row_count: self.rows,
+            document_bytes: self.bytes,
+            sha256: format!("{:x}", self.hash.finalize()),
+        }
+    }
+}
+
 fn hash_fts_corpus_field(hasher: &mut Sha256, field: &[u8]) -> StorageResult<()> {
     let length = u64::try_from(field.len()).map_err(|_| StorageError::StoredIntegerOutOfRange)?;
     hasher.update(length.to_le_bytes());
@@ -1717,7 +1921,7 @@ fn load_refresh_observation(
 ) -> StorageResult<Option<RefreshObservation>> {
     let observation_id_text = observation_id.to_string();
     let row = connection
-        .query_row(
+        .prepare_cached(
             "SELECT t.term_id, t.campus_code, o.attempt_sequence,
                     o.started_at, o.completed_at,
                     o.status, o.source_content_sha256, o.semantic_sha256, o.source_bytes,
@@ -1727,31 +1931,30 @@ fn load_refresh_observation(
              FROM catalog_refresh_observations o
              JOIN catalog_targets t ON t.target_id = o.target_id
              WHERE o.observation_id = ?1",
-            [&observation_id_text],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, Option<bool>>(13)?,
-                    row.get::<_, Option<i64>>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                    row.get::<_, Option<String>>(17)?,
-                    row.get::<_, Option<String>>(18)?,
-                ))
-            },
-        )
+        )?
+        .query_row([&observation_id_text], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, Option<bool>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<String>>(18)?,
+            ))
+        })
         .optional()?;
     let Some(row) = row else {
         return Ok(None);
@@ -1823,7 +2026,7 @@ fn load_target_state(
     target: &TermCampusKey,
 ) -> StorageResult<Option<TargetState>> {
     let row = connection
-        .query_row(
+        .prepare_cached(
             "SELECT current_content_version, last_attempt_sequence,
                     accepted_semantic_hash,
                     group_count, variant_count, section_count, occurrence_count,
@@ -1831,24 +2034,23 @@ fn load_target_state(
                     last_published_observation_id, last_nonempty_observation_id,
                     pending_empty_observation_id
              FROM catalog_targets WHERE target_id = ?1",
-            [target_id(target)],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )
+        )?
+        .query_row([target_id(target)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })
         .optional()?;
     let Some(row) = row else {
         return Ok(None);
@@ -2068,7 +2270,7 @@ fn load_catalog_snapshot(
     content_version: u64,
 ) -> StorageResult<CatalogSnapshot> {
     let target_id = target_id(target);
-    let mut group_statement = connection.prepare(
+    let mut group_statement = connection.prepare_cached(
         "SELECT course_string, canonical_facts_json, content_version
          FROM catalog_course_groups WHERE target_id = ?1 ORDER BY course_string",
     )?;
@@ -2094,7 +2296,7 @@ fn load_catalog_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut variant_statement = connection.prepare(
+    let mut variant_statement = connection.prepare_cached(
         "SELECT course_string, fingerprint, subject_code, course_number, title,
                 description, credits_summary, supplement, search_document,
                 canonical_sha256, raw_multiplicity, canonical_facts_json, content_version
@@ -2142,7 +2344,7 @@ fn load_catalog_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut section_statement = connection.prepare(
+    let mut section_statement = connection.prepare_cached(
         "SELECT section_index, course_string, fingerprint, section_number,
                 catalog_status, section_course_type, delivery_modality, synchronicity,
                 canonical_facts_json, canonical_sha256, content_version
@@ -2196,7 +2398,7 @@ fn load_catalog_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut occurrence_statement = connection.prepare(
+    let mut occurrence_statement = connection.prepare_cached(
         "SELECT section_index, occurrence_key, ordinal, weekday, start_minute, end_minute,
                 time_knowledge, requiredness, occurrence_kind, modality, synchronicity,
                 evidence, normalization_reason, location, building, room, raw_sha256,
@@ -2322,7 +2524,7 @@ fn load_catalog_snapshot(
         })
         .collect::<StorageResult<Vec<_>>>()?;
 
-    let mut provenance_statement = connection.prepare(
+    let mut provenance_statement = connection.prepare_cached(
         "SELECT entity_kind, entity_key, field_name, source_sha256, source_ordinal,
                 detail_json, content_version
          FROM catalog_provenance WHERE target_id = ?1
@@ -3930,6 +4132,24 @@ mod tests {
     use tempfile::TempDir;
 
     const FTS_INTEGRITY_TARGET: &str = "TERM/CAMPUS";
+
+    #[test]
+    fn fts_digest_can_continue_after_a_row_exceeds_its_byte_count() {
+        let mut digest = FtsDigest {
+            bytes: u64::MAX - 1,
+            ..FtsDigest::default()
+        };
+        let previous = digest.checkpoint();
+        assert!(matches!(
+            digest.update(&[b"ab"], 2),
+            Err(StorageError::StoredIntegerOutOfRange)
+        ));
+        assert_eq!(digest.checkpoint(), previous);
+        digest.update(&[b"c"], 1).unwrap();
+        let signature = digest.finish();
+        assert_eq!(signature.row_count, 1);
+        assert_eq!(signature.document_bytes, u64::MAX);
+    }
 
     #[test]
     fn captured_interrupt_handle_cancels_an_active_operational_statement() {

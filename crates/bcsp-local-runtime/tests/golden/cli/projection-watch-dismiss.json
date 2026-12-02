@@ -1,0 +1,17 @@
+{
+  "accepted": true,
+  "events": [
+    {
+      "alertId": "<uuid>",
+      "episodeId": "<uuid>",
+      "section": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "<term>"
+      },
+      "type": "ALERT_UPDATED",
+      "visible": false,
+      "watchId": "<uuid>"
+    }
+  ]
+}

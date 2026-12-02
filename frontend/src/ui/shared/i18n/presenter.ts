@@ -1,3 +1,4 @@
+import type { BcspI18nRuntime } from './runtime';
 import type {
   CatalogSynchronicity,
   CatalogModality,
@@ -13,6 +14,9 @@ import type {
   OpenState,
   OpenUncertaintyReason,
   WatchNotificationMode,
+  WatchStoppedV1,
+  WatchStartRejectionReason,
+  ServiceStatusV2,
   WeekdayV1,
 } from '../product';
 import type { MessageKey } from './contract';
@@ -152,4 +156,55 @@ const filterOptionMessageKeys: Readonly<Record<string, MessageKey>> = {
 
 export function filterOptionMessageKey(value: string): MessageKey | undefined {
   return filterOptionMessageKeys[value];
+}
+
+export function deterministicTermLabel(term: string, i18n: BcspI18nRuntime): string {
+  const match = /^([0179])(\d{4})$/u.exec(term);
+  const season = match?.[1];
+  const year = match?.[2];
+  if (season === undefined || year === undefined) return term;
+  const key = season === '0' ? 'scope.term_winter'
+    : season === '1' ? 'scope.term_spring'
+      : season === '7' ? 'scope.term_summer'
+        : 'scope.term_fall';
+  return i18n.t(key, { year });
+}
+
+export const stopReasons = {
+  USER_REQUESTED: 'watch.reason.requested', CONNECTION_CLOSED: 'watch.reason.closed',
+  HEARTBEAT_TIMEOUT: 'watch.reason.timeout', SERVICE_STOPPING: 'watch.reason.service_stopping',
+  UNSUPPORTED_TARGET: 'watch.unsupported_target_detail', TERM_OUT_OF_RANGE: 'watch.term_out_of_range_detail',
+} as const satisfies Record<WatchStoppedV1['reason'], MessageKey>;
+
+export const startReasons = {
+  MAX_ACTIVE_WATCHES: 'watch.reason.max_active', ALREADY_ACTIVE: 'watch.reason.already_active',
+  SECTION_NOT_FOUND: 'watch.reason.missing', TARGET_UNAVAILABLE: 'watch.reason.unavailable',
+  UNSUPPORTED_TARGET: 'watch.unsupported_target_detail', TERM_OUT_OF_RANGE: 'watch.term_out_of_range_detail',
+  CONNECTION_CLOSING: 'watch.reason.closing',
+} as const satisfies Record<WatchStartRejectionReason, MessageKey>;
+
+export function watchReasonText(i18n: BcspI18nRuntime, messages: Readonly<Record<string, MessageKey>>, reason?: string): string {
+  const key = reason && Object.hasOwn(messages, reason) ? messages[reason] : undefined;
+  return i18n.t(key ?? 'watch.reason.unspecified');
+}
+
+export function describeTermStatus(status: ServiceStatusV2 | null, term: string, i18n: BcspI18nRuntime) {
+  const targets = status?.targets.filter((entry) => entry.target.term === term) ?? [];
+  const summary = status?.automaticTermSummaries.find((entry) => entry.term === term);
+  const total = summary?.totalTargetCount ?? Math.max(3, targets.length);
+  const ready = summary?.readyTargetCount ?? targets.filter((target) => target.usable).length;
+  const issues = status?.issues.filter((issue) => issue.target?.term === term) ?? [];
+  const active = status?.operations.some((operation) => operation.target.term === term)
+    || targets.some((target) => target.workState === 'QUEUED' || target.workState === 'RUNNING');
+  const retrying = targets.some((target) => target.nextRetryAt !== null)
+    || issues.some((issue) => issue.retryAt !== null);
+  const terminal = targets.some((target) => target.error !== null && target.nextRetryAt === null
+    && target.workState !== 'QUEUED' && target.workState !== 'RUNNING') || issues.some((issue) => issue.retryAt === null);
+  const readiness = ready === 0 ? 'none' : ready < total ? 'partial' : 'ready';
+  const attempted = active || retrying || terminal || targets.some((target) => target.snapshotAvailability !== 'UNREQUESTED');
+  const label = total === 0 ? i18n.t('scope.term_no_targets') : readiness === 'none' && attempted ? i18n.t('scope.term_no_ready')
+    : i18n.t(`scope.term_readiness_${readiness}`);
+  const activity = [active && i18n.t('scope.term_state_active'), retrying && i18n.t('scope.term_state_retry'),
+    terminal && i18n.t('scope.term_state_terminal')].filter(Boolean).join(' · ');
+  return { ready, total, readiness, label, activity, active, retrying, terminal };
 }

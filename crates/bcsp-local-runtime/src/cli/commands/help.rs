@@ -36,7 +36,7 @@ const DATA: &str = "In data, a field whose value is not known is null and named 
      only while freshUntil is later than meta.evaluatedAt. A list that --max-bytes shortened \
      loses whole items from its end and says so in truncated.";
 
-const OUTPUT: &str = "A command writes one JSON document and a line feed to stdout: \
+const OUTPUT: &str = "A JSON command ends with one result document and a line feed. watch events and watch wait --stream write preceding events as JSON Lines: \
      {\"cliContract\":1,\"ok\":true,\"command\":...,\"data\":...,\"meta\":...} on success, and \
      {\"cliContract\":1,\"ok\":false,\"command\":...,\"error\":...,\"meta\":...} on failure, \
      where error has code, retryable, hint and details. help succeeds with text and serve with \
@@ -206,7 +206,7 @@ pub(crate) fn command_help(command: &CommandSpec) -> String {
     text.push_str(&command.usage());
     text.push_str("\n\n");
     paragraph(&mut text, command.summary, 0);
-    for description in command.description {
+    for description in command.description.iter().chain(command.constraints()) {
         text.push('\n');
         paragraph(&mut text, description, 0);
     }
@@ -475,7 +475,10 @@ mod tests {
             let help = command_help(command);
             assert!(help.starts_with(&command.usage()), "{}", command.path());
             for line in help.lines() {
-                assert!(line.len() <= WIDTH, "{}: {line}", command.path());
+                // Keep complete executable examples on a single copyable line.
+                if !command.examples.contains(&line.trim()) {
+                    assert!(line.len() <= WIDTH, "{}: {line}", command.path());
+                }
                 assert!(!line.ends_with(' '), "{}: {line:?}", command.path());
             }
         }

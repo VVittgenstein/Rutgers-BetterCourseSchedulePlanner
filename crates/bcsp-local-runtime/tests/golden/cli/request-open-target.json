@@ -1,0 +1,10 @@
+{
+  "payload": {
+    "batch": {
+      "campus": "NB",
+      "term": "92026"
+    },
+    "contractVersion": 1
+  },
+  "protocolVersion": 1
+}

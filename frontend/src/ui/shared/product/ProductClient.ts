@@ -1,3 +1,4 @@
+import { PRODUCT_PROTOCOL_VERSION } from './contracts/common';
 import type {
   ApiErrorEnvelope,
   HttpRequestEnvelope,
@@ -84,7 +85,7 @@ export class ProductClient implements ProductClientPort {
     }
     const body = options.payload === undefined
       ? undefined
-      : JSON.stringify({ protocolVersion: 1, payload: options.payload } satisfies HttpRequestEnvelope<TRequest>);
+      : JSON.stringify({ protocolVersion: PRODUCT_PROTOCOL_VERSION, payload: options.payload } satisfies HttpRequestEnvelope<TRequest>);
     const response = await this.#fetch(`${this.#baseUrl}${path}`, {
       method: options.method,
       headers,
@@ -122,12 +123,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isSuccessEnvelope<T>(value: unknown): value is HttpSuccessEnvelope<T> {
-  return isRecord(value) && value.protocolVersion === 1 && Object.hasOwn(value, 'data');
+  return isRecord(value) && value.protocolVersion === PRODUCT_PROTOCOL_VERSION && Object.hasOwn(value, 'data');
 }
 
 function isApiErrorEnvelope(value: unknown): value is ApiErrorEnvelope {
   return isRecord(value)
-    && value.protocolVersion === 1
+    && value.protocolVersion === PRODUCT_PROTOCOL_VERSION
     && isRecord(value.error)
     && typeof value.error.code === 'string'
     && typeof value.error.messageKey === 'string'

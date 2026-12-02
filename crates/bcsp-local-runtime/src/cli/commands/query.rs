@@ -13,7 +13,6 @@
 //! once it is pulled in the page, and a term its listing does not have, end
 //! the command at once, since no wait changes them.
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bcsp_application::PRODUCT_SERVICE_STATUS_PATH;
@@ -49,7 +48,7 @@ pub(super) fn resolve_term(term: &TermArg, window: &ServiceTermWindowV2) -> Term
 }
 
 /// What one attempt at a request found.
-enum Attempt<T> {
+pub(super) enum Attempt<T> {
     /// The answer.
     Ready(T),
     /// Something the request needs is not ready yet: it is made again every
@@ -140,7 +139,7 @@ fn term_detail(status: &ServiceStatusV2, term: &TermId) -> serde_json::Value {
 }
 
 /// The instance has not listed the terms and campuses Rutgers offers yet.
-fn discovery_not_ready(status: &ServiceStatusV2) -> CliError {
+pub(super) fn discovery_not_ready(status: &ServiceStatusV2) -> CliError {
     CliError::cli(
         CliErrorCode::DiscoveryNotReady,
         "the instance has not yet listed the terms and campuses Rutgers offers, and serves none \
@@ -165,7 +164,7 @@ fn term_not_pulled(status: &ServiceStatusV2, targets: &[TermCampusKey]) -> CliEr
         CliErrorCode::TermNotPulled,
         format!(
             "the instance has no course data of term {term} on {} and is not downloading it: \
-             it prepares that term only once it is pulled in the page",
+             request it with RBCSP.exe terms pull {term}",
             campuses.join(", ")
         ),
     )
@@ -201,8 +200,8 @@ fn term_not_offered(status: &ServiceStatusV2, term: &TermId, offer: TermOffer) -
 
 /// A running instance a query command asks, with its repeat rules.
 pub(super) struct Query<'reach, 'package> {
-    client: InstanceClient<'reach, 'package>,
-    policy: RetryPolicy,
+    pub(super) client: InstanceClient<'reach, 'package>,
+    pub(super) policy: RetryPolicy,
     /// When `--timeout` runs out.
     deadline: Instant,
     window: Option<ServiceTermWindowV2>,
@@ -276,7 +275,7 @@ impl Query<'_, '_> {
     /// `--wait-ready` lasts, within `--timeout`. When that has passed, the
     /// command ends with the error of the last attempt, and when to try
     /// again.
-    fn until_ready<T>(
+    pub(super) fn until_ready<T>(
         &mut self,
         progress: &mut Progress<'_>,
         mut attempt: impl FnMut(&mut Self, &mut Progress<'_>) -> Result<Attempt<T>, CliError>,
@@ -296,7 +295,7 @@ impl Query<'_, '_> {
                 error.code_name(),
                 NOT_READY_INTERVAL.as_secs()
             ));
-            thread::sleep(NOT_READY_INTERVAL);
+            progress.sleep(NOT_READY_INTERVAL)?;
         }
     }
 
@@ -362,6 +361,10 @@ impl Query<'_, '_> {
 
     /// The moment the answers are judged at: freshness flags are computed
     /// against it, and `meta.evaluatedAt` reports it.
+    pub(super) fn evaluate_at(&mut self, at: OffsetDateTime) {
+        self.evaluated_at = Some(at);
+    }
+
     pub(super) fn evaluate(&mut self) -> OffsetDateTime {
         let now = OffsetDateTime::now_utc().truncate_to_millisecond();
         self.evaluated_at = Some(now);
@@ -383,6 +386,14 @@ where
     let args = &invocation.args;
     let mut response = reach_and_run(invocation, progress, work);
     response.view = args.accepts("--view").then(|| args.choice("--view"));
+    if !args.values("--location").is_empty()
+        && matches!(
+            args.values("--location-mode").as_slice(),
+            [crate::cli::args::Value::Enum("any-meeting")]
+        )
+    {
+        response.warnings.push(crate::cli::output::Warning {code:"LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED",message:"The request carries ANY_MEETING. The local engine evaluates every required in-person meeting.".into()});
+    }
     response
 }
 
@@ -399,18 +410,27 @@ where
         Ok(reach) => reach,
         Err(error) => return Response::failure(error),
     };
+    if let Err(error) = progress.check_cancelled() {
+        return Response::failure(error);
+    }
     let instance = match reach.running_instance(progress) {
         Ok(instance) => instance,
         Err(error) => return Response::failure(error),
     };
+    // A watch stays bound to the instance it discovered. Reconnection and
+    // cleanup must never launch a replacement after that instance exits.
+    let same_instance_only =
+        args.spec().words[0] == "watch" || args.spec().id == crate::cli::spec::CommandId::TermsPull;
+    if same_instance_only {
+        reach.disable_launch();
+    }
     let mut query = Query {
         client: InstanceClient::new(&mut reach, instance),
         policy: RetryPolicy {
             wait_ready: args.duration("--wait-ready"),
-            // Every query changes nothing, so a second arrival is harmless,
-            // and it may go to whichever instance serves the package now.
+            // Watch mutations carry a stable receipt ID on every transport retry.
             resend_after_transport_failure: true,
-            same_instance_only: false,
+            same_instance_only,
         },
         deadline: invocation.deadline(),
         window: None,
@@ -576,7 +596,12 @@ impl FilterDraft {
         input.availability = args.windows("--available");
         input.meeting_locations = MeetingLocationFilterV2 {
             locations: tokens(args, "--location")?,
-            ..MeetingLocationFilterV2::default()
+            mode: match args.choice("--location-mode") {
+                "all-required-meetings" => {
+                    bcsp_contracts::MeetingLocationMatchModeV2::AllRequiredMeetings
+                }
+                _ => bcsp_contracts::MeetingLocationMatchModeV2::AnyMeeting,
+            },
         };
         input.exam_codes = tokens(args, "--exam")?;
         input.permission = match args.choice("--permission") {

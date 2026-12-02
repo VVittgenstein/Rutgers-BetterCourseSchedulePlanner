@@ -10,10 +10,7 @@ use bcsp_contracts::{
     WatchNotificationMode, WatchPolicyV1, WatchServerEventV1, WatchStartItemResultV1,
     WatchStartItemV1, WatchStartItemsV1, WatchStartRejectionReason, WatchStartResultV1,
 };
-use bcsp_watch::{
-    MAX_SELECTED_SECTIONS, SectionSelection, SelectionChange, SelectionError, WatchClock,
-    WatchInstant, WatchManager,
-};
+use bcsp_watch::{WatchClock, WatchInstant, WatchManager};
 use time::{Duration, OffsetDateTime};
 
 const BASE_WALL_TIME: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
@@ -197,30 +194,6 @@ fn active_mixer(
         } => Some(episode_ids),
         _ => None,
     })
-}
-
-#[test]
-fn a_browser_session_accepts_nine_unique_sections_and_rejects_the_tenth() {
-    let mut selection = SectionSelection::new();
-
-    for index in 1..=MAX_SELECTED_SECTIONS {
-        assert_eq!(selection.add(section(index)), Ok(SelectionChange::Added));
-    }
-
-    assert_eq!(
-        selection.add(section(MAX_SELECTED_SECTIONS + 1)),
-        Err(SelectionError::LimitExceeded)
-    );
-    assert_eq!(
-        selection.sections(),
-        (1..=9).map(section).collect::<Vec<_>>()
-    );
-
-    assert_eq!(
-        selection.add(section(1)),
-        Ok(SelectionChange::AlreadySelected),
-        "an idempotent retry must not consume capacity"
-    );
 }
 
 #[test]
@@ -973,3 +946,6 @@ fn continuous_alarm_aggregates_acknowledges_times_out_resumes_and_rearms() {
 
     assert_eq!(manager.connection_watches(connection).len(), 3);
 }
+
+#[path = "watch_acceptance/properties.rs"]
+mod properties;

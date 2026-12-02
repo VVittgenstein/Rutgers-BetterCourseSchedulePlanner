@@ -1,14 +1,10 @@
+import { assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { chromium } from 'playwright';
-import { localBootstrapFixture } from './local-bootstrap-fixture.mjs';
 
-const baseUrl = process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
-const executablePath = process.env.BCSP_BROWSER_EXECUTABLE
-  ?? (process.platform === 'win32'
-    ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-    : undefined);
+const baseUrl = process.env.BCSP_PUBLIC_BASE_URL ?? process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
 const outputDirectory = resolve(
   process.cwd(),
   process.env.BCSP_VISUAL_OUTPUT ?? 'test-results/watch-flow',
@@ -22,12 +18,12 @@ const observedAt = '2030-01-15T14:00:00.000Z';
 const freshUntil = '2030-01-15T14:00:45.000Z';
 const success = (data) => ({ protocolVersion: 1, data });
 const known = (value) => ({ knowledge: 'KNOWN', presence: { presence: 'PRESENT', value } });
-const groupKey = { campus: 'NB', courseString: '01:198:211', term: '2026-9' };
+const groupKey = { campus: 'NB', courseString: '01:198:211', term: '92026' };
 const variantKey = { fingerprint: 'synthetic-watch-visual', group: groupKey };
 const sectionKeys = ['00001', '00003', '00004'].map((index) => ({
   campus: 'NB',
   index,
-  term: '2026-9',
+  term: '92026',
 }));
 
 const point = {
@@ -53,15 +49,16 @@ const discovery = {
     lastSuccess: point,
     latestAttempt: point,
   },
+  coreCodeDictionaries: [],
   subjects: [{
     code: '198',
     label: known('Computer Science'),
     provenance: { kind: 'DISCOVERY', discovery: provenance },
-    target: { campus: 'NB', term: '2026-9' },
+    target: { campus: 'NB', term: '92026' },
   }],
   targets: [{
     campusLabel: known('New Brunswick'),
-    key: { campus: 'NB', term: '2026-9' },
+    key: { campus: 'NB', term: '92026' },
     provenance,
     termLabel: known('Fall 2026'),
   }],
@@ -198,7 +195,7 @@ function batchStatus(profile) {
   const stale = profile === 'STALE';
   return {
     contractVersion: 1,
-    batch: { term: '2026-9', campus: 'NB' },
+    batch: { term: '92026', campus: 'NB' },
     catalogContentVersion: unknown ? null : 11,
     latestAttempt: {
       attemptSequence: 12,
@@ -274,7 +271,16 @@ function sectionStatus(sectionKey, profile) {
 
 async function installApi(page, scenario) {
   const routes = new Map([
-    ['/api/v1/local/bootstrap', localBootstrapFixture()],
+    ['/api/v1/session/validate', { valid: true }],
+    ['/api/v1/service/status', {
+      contractVersion: 2, runtime: 'PUBLIC', level: 'READY', observedAt, discovery: discovery.status,
+      termWindow: { currentTerm: groupKey.term, nextTerm: '12027', visibleTerms: [
+        { term: groupKey.term, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
+      ] },
+      automaticTermSummaries: [{ term: groupKey.term, readyTargetCount: 1, totalTargetCount: 1 }], issues: [], operations: [],
+      targets: [{ target: { term: groupKey.term, campus: 'NB' }, usable: true, primary: true, snapshotAvailability: 'READY',
+        catalogContentVersion: 11, lastCompleteAt: observedAt, nextRetryAt: null, stage: null, error: null, workState: 'IDLE' }],
+    }],
     ['/api/v1/query/filter-schema', filterSchema],
     ['/api/v1/catalog/discovery', discovery],
     ['/api/v1/query/courses', courseResponse],
@@ -283,6 +289,13 @@ async function installApi(page, scenario) {
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url());
     let response = routes.get(url.pathname);
+    if (url.pathname === '/api/v1/query/filter-options') {
+      response = { contractVersion: 3, field: route.request().postDataJSON().payload.field, options: [], targetVersions: [], truncated: false };
+    }
+    if (url.pathname === '/api/v1/open/batch-status') {
+      const { batch, sectionKeys: requested } = route.request().postDataJSON().payload;
+      response = { contractVersion: 1, batch, refresh: batchStatus(scenario.profile), sections: requested.map((key) => sectionStatus(key, scenario.profile)) };
+    }
     if (url.pathname === '/api/v1/open/status') response = batchStatus(scenario.profile);
     if (url.pathname === '/api/v1/open/section-status') {
       const request = route.request().postDataJSON();
@@ -506,15 +519,16 @@ async function installBrowserFakes(page, scenario) {
 
 async function selectSyntheticSections(page, count) {
   await page.getByRole('heading', { name: 'Search courses' }).waitFor();
-  await page.getByLabel('Search text').fill('synthetic systems');
+  await page.locator('[data-scope-cell="campus-NB"] input').check();
+  await page.locator('[data-scope-cell="scope-action"] button').click();
   await page.getByRole('button', { name: 'Search', exact: true }).click();
-  await page.getByRole('heading', { name: '01:198:211' }).waitFor();
+  await page.locator('[data-course-group="01:198:211"] summary').click();
   for (const sectionKey of sectionKeys.slice(0, count)) {
     await page.getByRole('button', {
-      name: `Select Section ${sectionKey.index} for watch`,
+      name: `Add to watch Section ${sectionKey.index}`,
     }).click();
   }
-  await page.getByRole('link', { name: /Watch desk/u }).click();
+  await page.locator('.bcsp-navigation a[href="/watch"]').click();
   await page.getByRole('heading', { name: 'Watch desk' }).first().waitFor();
   await page.getByLabel(`${count} of 9 selected`).waitFor();
 }
@@ -530,7 +544,7 @@ async function startWatch(page, scenario) {
     }).check();
   }
   await page.getByRole('button', { name: /Start selected/u }).click();
-  await page.getByText('WATCHING', { exact: true }).first().waitFor();
+  await page.locator('.watch-workspace__item .watch-workspace__badge[data-state="READY"]').first().waitFor();
 }
 
 async function assertNoOverflow(page, name) {
@@ -566,18 +580,55 @@ async function assertSharedMessageSiblings(page, name) {
   }
 }
 
+async function assertWatchPanelGeometry(page, name) {
+  const issues = await page.locator('.watch-workspace:visible').evaluate((desk) => {
+    const errors = [];
+    const count = desk.querySelector('.watch-workspace__count');
+    const range = document.createRange();
+    range.selectNodeContents(count);
+    const style = getComputedStyle(count);
+    const innerWidth = count.getBoundingClientRect().width - parseFloat(style.paddingLeft)
+      - parseFloat(style.paddingRight) - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth);
+    if (Math.abs(innerWidth - range.getBoundingClientRect().width) > 1) errors.push('selected count width');
+
+    for (const badge of desk.querySelectorAll(".watch-workspace__badge:is([data-state='SELECTED'], [data-state='NOT_WATCHING'])")) {
+      const mark = getComputedStyle(badge, '::before');
+      if (mark.backgroundColor !== 'rgba(0, 0, 0, 0)' || mark.borderTopColor !== 'rgb(122, 122, 122)'
+        || getComputedStyle(badge).color !== 'rgb(183, 183, 183)') errors.push('idle badge');
+    }
+    for (const quiet of desk.querySelectorAll('.bcsp-action--quiet:disabled')) {
+      if (getComputedStyle(quiet).borderTopColor !== 'rgba(0, 0, 0, 0)') errors.push('disabled quiet action');
+    }
+    if (matchMedia('(max-width: 47.999rem)').matches) {
+      for (const alert of desk.querySelectorAll('.watch-workspace__alert')) {
+        const button = alert.querySelector('button');
+        if (button && Math.abs(button.getBoundingClientRect().left
+          - alert.firstElementChild.getBoundingClientRect().left) > 1) errors.push('narrow alert action');
+      }
+    }
+    return errors;
+  });
+  if (issues.length) throw new Error(name + ': ' + issues.join(', '));
+}
+
 async function assertScenario(page, scenario) {
   await page.getByLabel('Watch session status').waitFor();
-  await page.getByRole('heading', { name: 'Freshness / lag / circuit / counters' }).waitFor();
+  await assertWatchPanelGeometry(page, scenario.name);
+  const linkSizes = await page.locator('a.watch-workspace__index, .watch-toast__links a').evaluateAll((links) => {
+    const min = matchMedia('(pointer: fine)').matches ? 24 : 44;
+    return links.filter((link) => link.getBoundingClientRect().height < min).map((link) => link.textContent);
+  });
+  if (linkSizes.length) throw new Error(scenario.name + ': undersized links ' + linkSizes.join(', '));
+  await page.locator('.watch-telemetry > details > summary').click();
   await page.getByRole('status').filter({ hasText: /Audio /u }).waitFor();
   if (scenario.name.startsWith('active-')) {
-    await page.getByRole('heading', { name: /Section 00001 .* UNACKNOWLEDGED/u }).waitFor();
+    await page.getByRole('heading', { name: /Section 00001 .* Open seat needs acknowledgement/u }).waitFor();
     await page.locator('.watch-telemetry__batch[data-freshness="FRESH"]').waitFor();
     await assertSharedMessageSiblings(page, scenario.name);
   } else if (scenario.name === 'continuous-acd-desktop') {
     await page.getByText(/mixer 3 episodes/u).waitFor();
     for (const index of ['00001', '00003', '00004']) {
-      await page.getByRole('heading', { name: new RegExp(`Section ${index} .* UNACKNOWLEDGED`, 'u') }).waitFor();
+      await page.getByRole('heading', { name: new RegExp(`Section ${index} .* Open seat needs acknowledgement`, 'u') }).waitFor();
     }
     const alerts = await page.locator('.watch-workspace__alert').count();
     if (alerts !== 3) throw new Error(`${scenario.name}: expected 3 A/C/D alerts, received ${alerts}`);
@@ -589,7 +640,7 @@ async function assertScenario(page, scenario) {
   } else if (scenario.name === 'audio-blocked-desktop') {
     await page.waitForTimeout(250);
     const audioStatus = await page.getByRole('status').filter({ hasText: /Audio /u }).textContent();
-    if (!audioStatus?.includes('Audio BLOCKED')) {
+    if (!audioStatus?.includes('Audio Blocked')) {
       const notices = await page.locator('.watch-toast').allTextContents();
       const audioDebug = await page.evaluate(() => ({
         audioContextName: globalThis.AudioContext?.name,
@@ -605,14 +656,14 @@ async function assertScenario(page, scenario) {
     await assertSharedMessageSiblings(page, scenario.name);
   } else if (scenario.name === 'stale-desktop') {
     await page.locator('.watch-telemetry__batch[data-freshness="STALE"]').waitFor();
-    await page.getByText('LATEST_ATTEMPT_FAILED', { exact: true }).first().waitFor();
-    await page.getByText(/RETRY_AFTER .* RATE_LIMITED/u).waitFor();
+    await page.getByText('Latest refresh attempt failed', { exact: true }).first().waitFor();
+    await page.getByText(/Retry after .* RATE_LIMITED/u).waitFor();
   } else if (scenario.name === 'unknown-disconnect-mobile') {
     await page.getByRole('button', { name: 'Disconnect' }).click();
     await page.getByRole('heading', { name: 'Watch connection ended' }).waitFor();
     await page.locator('.watch-telemetry__batch[data-freshness="UNKNOWN"]').waitFor();
     await page.locator('.watch-telemetry__section[data-freshness="UNKNOWN"]').waitFor();
-    await page.getByText('NEVER_OBSERVED', { exact: true }).first().waitFor();
+    await page.getByText('Never observed', { exact: true }).first().waitFor();
     const staleOpenBadge = await page.locator('.watch-workspace__item .watch-workspace__badge[data-state="OPEN"]').count();
     if (staleOpenBadge !== 0) {
       throw new Error(`${scenario.name}: disconnected selection retained a stale OPEN badge`);
@@ -622,15 +673,16 @@ async function assertScenario(page, scenario) {
         label: metric.querySelector('dt')?.textContent,
         value: metric.querySelector('dd')?.textContent,
       })));
-    const selected = metrics.find(({ label }) => label === 'Selected')?.value;
+    const selected = await page.locator('.watch-workspace__count').innerText();
     const active = metrics.find(({ label }) => label === 'Active')?.value;
-    if (selected !== '1' || active !== '0') {
+    if (selected !== '1/9' || active !== '0') {
       throw new Error(`${scenario.name}: disconnect state selected=${selected} active=${active}`);
     }
   }
 }
 
 const scenarios = [
+  { name: 'two-selected-1280', profile: 'FRESH', selected: 2, start: false, viewport: { width: 1280, height: 720 } },
   { name: 'active-desktop', profile: 'FRESH', selected: 1, start: true, viewport: { width: 1440, height: 1800 } },
   { name: 'active-mobile', profile: 'FRESH', selected: 1, start: true, viewport: { width: 390, height: 844 } },
   {
@@ -669,28 +721,36 @@ if (selectedScenarios.length === 0) {
 
 await mkdir(outputDirectory, { recursive: true });
 const browser = await chromium.launch({
-  ...(executablePath === undefined ? {} : { executablePath }),
+  ...browserLaunchOptions(),
   args: ['--disable-gpu'],
-  headless: true,
 });
 
 const warmupPage = await browser.newPage({ viewport: { width: 320, height: 240 } });
-await warmupPage.setContent('<style>html,body{margin:0;background:#efeee8}</style>');
+await warmupPage.setContent('<style>html,body{margin:0;background:#1e1e1e}</style>');
 await warmupPage.screenshot();
 await warmupPage.close();
 
 try {
   for (const scenario of selectedScenarios) {
     const page = await browser.newPage({
-      colorScheme: 'light',
+      colorScheme: 'dark',
       locale: 'en-US',
       reducedMotion: 'reduce',
       viewport: scenario.viewport,
+      ...touchOptions(scenario.viewport.width),
     });
+    await assertPointer(page);
+    if (!useOfflineFixture('public')) {
+      await captureLivePage(page, baseUrl, '/watch', resolve(outputDirectory, scenario.name + '-live.png'));
+      await page.close();
+      continue;
+    }
     await installBrowserFakes(page, scenario);
+    await installCaptureBuild(page, 'public', baseUrl);
     await installApi(page, scenario);
-    await page.goto(`${baseUrl}/local.html`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${baseUrl}/public.html`, { waitUntil: 'domcontentloaded' });
     await selectSyntheticSections(page, scenario.selected);
+    if (scenario.name === 'two-selected-1280') await assertTwoSelectedStart(page);
     if (scenario.start) await startWatch(page, scenario);
     await assertScenario(page, scenario);
     await settleVisualLayout(page);

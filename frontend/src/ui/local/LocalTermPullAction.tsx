@@ -84,7 +84,7 @@ export function LocalTermPullAction({
           reason === null ? null : disabledReasonId,
           failedTerm === term?.term ? failureId : null,
         ].filter((value): value is string => value !== null).join(' ') || undefined}
-        className="bcsp-action bcsp-action--accent"
+        className="bcsp-action"
         disabled={!action.enabled}
         onClick={runPull}
         type="button"

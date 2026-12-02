@@ -1,9 +1,5 @@
 //! The instance route, over a real loopback server.
-//!
-//! Every runtime here is served WITHOUT `PreparedLocalRuntime::start`, which
-//! would also start the official refresh and reach Rutgers. The server is the
-//! same shared host `start` binds, carrying the same three routes: the local
-//! route extension, the local watch route and the presence route.
+//! Tests start the production loopback routes with upstream refresh disabled.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,14 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bcsp_application::{
-    ExtensionRequest, LoopbackServer, RequestMethod, RouteExtension, SecondaryWebSocketRoute,
-    SessionNonce, WebSocketExtension, spawn_loopback_server_with_sockets,
-};
+use bcsp_application::{ExtensionRequest, RequestMethod, RouteExtension, SessionNonce};
 use bcsp_local_runtime::{
     LOCAL_INSTANCE_PATH, LOCAL_PRESENCE_SOCKET_PATH, LocalHeadlessIdleExit,
     LocalInstanceLifecycleV1, LocalInstanceV1, LocalLaunchMode, LocalRouteExtension,
-    LocalRuntimePaths, LocalWatchRoute, PersonalSurface, PreparedLocalRuntime,
+    LocalRuntimePaths, PersonalSurface, PreparedLocalRuntime,
 };
 use bcsp_local_user_state::PersonalStateStore;
 use time::OffsetDateTime;
@@ -47,9 +40,12 @@ impl TestDirectory {
     }
 }
 
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        cleanup::remove_directory(&self.0);
     }
 }
 
@@ -64,8 +60,7 @@ fn package(temp: &TestDirectory) -> LocalRuntimePaths {
 /// A runtime on a loopback port, served the way `start` serves it minus the
 /// official refresh.
 struct Served {
-    prepared: PreparedLocalRuntime,
-    server: LoopbackServer,
+    running: bcsp_local_runtime::RunningLocalRuntime,
     origin: String,
     authority: String,
     nonce: String,
@@ -73,27 +68,12 @@ struct Served {
 
 impl Served {
     async fn new(prepared: PreparedLocalRuntime) -> Self {
-        let extension: Arc<dyn RouteExtension> = prepared.route_extension();
-        let watch: Arc<dyn WebSocketExtension> = Arc::new(LocalWatchRoute::new(
-            prepared.watch_socket(),
-            prepared.desired_watch(),
-        ));
-        let presence: Arc<dyn WebSocketExtension> = prepared.presence();
-        let presence = SecondaryWebSocketRoute::new(LOCAL_PRESENCE_SOCKET_PATH, presence).unwrap();
-        let server = spawn_loopback_server_with_sockets(
-            extension,
-            watch,
-            vec![presence],
-            prepared.nonce().clone(),
-        )
-        .await
-        .unwrap();
-        let origin = server.origin().to_owned();
+        let running = prepared.without_upstream_refresh().start().await.unwrap();
+        let origin = running.origin().to_owned();
         let authority = origin.strip_prefix("http://").unwrap().to_owned();
-        let nonce = prepared.nonce().as_str().to_owned();
+        let nonce = running.nonce().as_str().to_owned();
         Self {
-            prepared,
-            server,
+            running,
             origin,
             authority,
             nonce,
@@ -129,11 +109,7 @@ impl Served {
     }
 
     async fn shutdown(self) {
-        let Self {
-            prepared, server, ..
-        } = self;
-        server.shutdown().await.unwrap();
-        drop(prepared);
+        self.running.shutdown().await.unwrap();
     }
 }
 
@@ -374,12 +350,14 @@ async fn a_host_only_read_reports_the_runtime_and_the_bootstrap_nonce() {
             "idleExit",
             "lifecycle",
             "mode",
+            "packageId",
             "pages",
             "pid",
             "release",
             "sessionNonce",
             "startedAt",
             "watchConnections",
+            "watchReceipts",
         ]),
     );
     assert_eq!(instance["contractVersion"], 1);
@@ -389,11 +367,12 @@ async fn a_host_only_read_reports_the_runtime_and_the_bootstrap_nonce() {
     assert_eq!(instance["pid"], std::process::id());
     assert_eq!(instance["pages"], 0);
     assert_eq!(instance["watchConnections"], 0);
+    assert_eq!(instance["watchReceipts"], true);
     assert!(instance["idleExit"].is_null(), "{instance}");
     let started_at = timestamp(&instance["startedAt"]);
     assert!(started_at >= before, "{started_at} < {before}");
     assert!(started_at <= OffsetDateTime::now_utc());
-    assert_eq!(started_at, served.prepared.started_at());
+    assert_eq!(started_at, served.running.prepared().started_at());
 
     // The same answer decodes as the published contract type.
     let typed: LocalInstanceV1 = serde_json::from_value(instance.clone()).unwrap();
@@ -558,6 +537,7 @@ fn an_extension_built_without_a_runtime_does_not_invent_an_instance() {
         prepared.operational().database(),
         PersonalStateStore::open(prepared.paths().database()).unwrap(),
         prepared.watch_socket(),
+        prepared.prepared_serving_registry(),
     );
     let routes = LocalRouteExtension::new(SessionNonce::generate(), Box::new(surface), || {});
     let response = routes.handle(ExtensionRequest::new(
@@ -578,7 +558,7 @@ fn an_extension_built_without_a_runtime_does_not_invent_an_instance() {
 async fn the_instance_route_answers_while_the_operational_storage_lock_is_held() {
     let temp = TestDirectory::new("storage-lock");
     let served = Served::new(PreparedLocalRuntime::open(package(&temp)).unwrap()).await;
-    let hold = HeldMutex::hold(served.prepared.operational().database());
+    let hold = HeldMutex::hold(served.running.prepared().operational().database());
 
     let authority = served.authority.clone();
     let instance = tokio::time::timeout(

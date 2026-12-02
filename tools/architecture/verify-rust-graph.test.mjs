@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
   EXTERNAL_DEPENDENCY_SPEC,
@@ -145,6 +148,10 @@ assert.deepEqual(GRAPH_SPEC['bcsp-operational-storage'].external, [
   ['thiserror', 'normal'],
   ['time', 'normal'],
 ]);
+expectFailure((metadata) => {
+  packageByName(metadata, 'bcsp-domain').dependencies.push(externalDependency('proptest', 'dev'));
+}, /bcsp-domain.*proptest/);
+
 assert.deepEqual(GRAPH_SPEC['bcsp-query'].external, [
   ['proptest', 'dev'],
   ['thiserror', 'normal'],
@@ -536,4 +543,24 @@ assert.equal(jsonText.trim(), JSON.stringify(JSON.parse(jsonText)));
     );
   }
 }
+
+// Exercise the executable's aggregation with two independent failures.
+{
+  const root = mkdtempSync(path.join(tmpdir(), 'rbcsp-graph-'));
+  try {
+    mkdirSync(path.join(root, 'src'));
+    writeFileSync(path.join(root, 'src/lib.rs'), '');
+    writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname="unexpected"\nversion="0.1.0"\nedition="2024"\n');
+    const script = new URL('./verify-rust-graph.mjs', import.meta.url).href;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { main } from ${JSON.stringify(script)}; await main(${JSON.stringify(root)})`],
+      { encoding: 'utf8', windowsHide: true });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stdout, /root Cargo\.toml/);
+    assert.match(run.stdout, /workspace member set mismatch/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 process.stdout.write('verify-rust-graph tests: PASS\n');

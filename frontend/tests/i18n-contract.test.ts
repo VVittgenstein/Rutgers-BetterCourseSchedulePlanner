@@ -1,3 +1,4 @@
+import { localMessage } from '../src/ui/local/i18n/catalog';
 import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
@@ -128,4 +129,23 @@ describe('shared i18n contract', () => {
       '数量不能相加',
     );
   });
+});
+
+it('keeps personalized watch text out of both shared catalogs', () => {
+  for (const catalog of Object.values(messages)) {
+    expect(Object.keys(catalog).some((key) => key.startsWith('watch.intent.'))).toBe(false);
+    expect(Object.values(catalog).join(' ')).not.toMatch(/saved watch|已保存的监看/iu);
+  }
+});
+
+it('keeps singular and plural counts parallel in the result, diagnosis and local history text', () => {
+  expect(lookupMessage('en-US', 'search.diagnosis.count_unit_one')).toBe('course');
+  expect(lookupMessage('en-US', 'search.diagnosis.count_unit_other')).toBe('courses');
+  expect(lookupMessage('en-US', 'result.page_summary_one')).toContain('{{number}} result');
+  expect(lookupMessage('en-US', 'result.page_summary_other')).toContain('{{number}} results');
+  expect(localMessage('en-US', 'local.history.audible', { count: 1, number: 1 })).toBe('1 audible cue');
+  expect(localMessage('en-US', 'local.history.audible', { count: 3, number: 3 })).toBe('3 audible cues');
+  for (const form of ['one', 'other'] as const) {
+    expect(localMessage('zh-CN', form === 'one' ? 'local.history.audible_one' : 'local.history.audible_other', { number: 2 })).toBe('2 次声音提示');
+  }
 });

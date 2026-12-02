@@ -21,15 +21,6 @@ const ONE_SHOT_CUE: WatchAudioCueV1 = {
   emittedAt: '1970-01-01T00:00:00Z',
 };
 
-const CONTINUOUS_CUE: WatchAudioCueV1 = {
-  ...ONE_SHOT_CUE,
-  cueId: '00000000-0000-4000-8000-000000000004',
-  trigger: {
-    kind: 'CONTINUOUS_EPISODE',
-    episodeId: '00000000-0000-4000-8000-000000000005',
-  },
-};
-
 class FakeParam implements WatchAudioParamPort {
   readonly changes: Array<readonly [string, number, number]> = [];
 

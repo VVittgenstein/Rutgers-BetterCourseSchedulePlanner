@@ -2,6 +2,7 @@ import { useId, useMemo, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 import { isMessageKey } from '../i18n/contract';
+import { describeTermStatus, deterministicTermLabel } from '../i18n/presenter';
 import { useBcspI18n, type BcspI18nRuntime } from '../i18n/runtime';
 import {
   isServiceStatusV2,
@@ -14,13 +15,14 @@ import {
 } from '../product';
 import type { SearchScope } from './SearchSession';
 
+export { deterministicTermLabel };
+
 const MAIN_CAMPUSES = ['NB', 'NK', 'CM'] as const;
 
 export type TermPublicationState = ServiceTermPublicationV2;
 
 const QUERY_SCOPE_CSS = String.raw`
-/* Term & campus block (spec v2 section 6 step 2): two option columns, 44px rows,
-   no cell borders; cell ids and DOM order are unchanged. */
+/* The grid preserves term and campus reading order. */
 .query-scope {
   display: grid;
   min-width: 0;
@@ -34,9 +36,7 @@ const QUERY_SCOPE_CSS = String.raw`
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-body);
   font-weight: 600;
-  letter-spacing: 0;
   line-height: 1.25rem;
-  text-transform: none;
 }
 .query-scope__matrix {
   display: grid;
@@ -52,18 +52,18 @@ const QUERY_SCOPE_CSS = String.raw`
 .query-scope__option {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 0.625rem;
+  gap: 0.5rem;
   align-items: center;
   min-height: var(--bcsp-control-h);
-  padding: 0.375rem 0.625rem;
+  padding: 0.25rem 0.5rem;
   border-radius: var(--bcsp-radius-2);
   cursor: pointer;
 }
 .query-scope__option input {
-  width: 1.125rem;
-  height: 1.125rem;
+  width: var(--bcsp-check-size);
+  height: var(--bcsp-check-size);
   margin: 0;
-  accent-color: var(--bcsp-accent);
+  accent-color: var(--bcsp-accent-text);
 }
 .query-scope__option:has(input:focus-visible) {
   z-index: 1;
@@ -74,8 +74,8 @@ const QUERY_SCOPE_CSS = String.raw`
 .query-scope__option-copy { display: grid; gap: 0.125rem; min-width: 0; }
 .query-scope__option-copy strong {
   font-size: var(--bcsp-text-body);
-  font-weight: 600;
-  line-height: 1.25rem;
+  font-weight: 400;
+  line-height: var(--bcsp-lh-body);
   overflow-wrap: anywhere;
 }
 .query-scope__term-meta,
@@ -86,7 +86,6 @@ const QUERY_SCOPE_CSS = String.raw`
   color: var(--bcsp-ink-muted);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
 }
 /* Term readiness has to be readable without hovering, so the meta line wraps
@@ -102,21 +101,22 @@ const QUERY_SCOPE_CSS = String.raw`
   font-size: inherit;
   font-variant-numeric: tabular-nums;
 }
-/* Selected term: tinted row with a 3px accent bar at the left edge. */
+/* Selected term: tinted row with a 2px accent bar at the left edge. */
 .query-scope__term::before {
   position: absolute;
   top: 0.375rem;
   bottom: 0.375rem;
   left: 0;
-  width: 3px;
-  border-radius: var(--bcsp-radius-pill);
+  width: 2px;
+  border-radius: var(--bcsp-radius-1);
   background: transparent;
   content: '';
 }
 .query-scope__term[data-selected='true'] { background: var(--bcsp-surface-selected); }
-.query-scope__term[data-selected='true']::before { background: var(--bcsp-accent); }
-.query-scope__term[data-readiness='none'] .query-scope__option-copy strong { color: var(--bcsp-ink-muted); }
-/* Campus rows: mono code pill + name; details render inline beneath. */
+.query-scope__term[data-selected='true']::before { background: var(--bcsp-accent-text); }
+.query-scope__term[data-selected='true'] .query-scope__option-copy strong { color: var(--bcsp-ink); font-weight: 600; }
+.query-scope__term[data-readiness='none']:not([data-selected='true']) .query-scope__option-copy strong { color: var(--bcsp-ink-muted); }
+/* Campus codes and target diagnostics */
 .query-scope__campus-copy {
   display: flex;
   align-items: center;
@@ -125,16 +125,17 @@ const QUERY_SCOPE_CSS = String.raw`
 }
 .query-scope__campus-copy strong {
   display: inline-flex;
-  height: 1.375rem;
+  height: 1.125rem;
   flex: none;
   align-items: center;
   padding: 0 0.375rem;
   border-radius: var(--bcsp-radius-1);
-  background: var(--bcsp-surface-2);
+  background: transparent;
   font-size: var(--bcsp-text-micro);
   font-weight: 600;
-  letter-spacing: 0;
   line-height: 1;
+  border: 1px solid var(--bcsp-line);
+  color: var(--bcsp-ink-2);
 }
 .query-scope__campus-copy strong samp { font-size: inherit; }
 /* The campus name wraps rather than truncating: a half-shown campus is worse
@@ -184,13 +185,15 @@ const QUERY_SCOPE_CSS = String.raw`
   line-height: var(--bcsp-lh-meta);
   overflow-wrap: anywhere;
 }
-/* "Applied": a success-toned disabled pill with a CSS check (string kept). */
+/* Applied scope indicator */
 .bcsp-action.query-scope__applied,
 .bcsp-action.query-scope__applied:disabled {
-  border-color: var(--bcsp-ok-line);
-  border-radius: var(--bcsp-radius-pill);
+  justify-content: flex-start;
+  padding-inline: 0;
+  text-align: start;
   color: var(--bcsp-ok);
-  background: var(--bcsp-ok-tint);
+  background: transparent;
+  border: 0;
 }
 .query-scope__applied::before {
   width: 0.3125rem;
@@ -231,18 +234,9 @@ const QUERY_SCOPE_CSS = String.raw`
   line-height: var(--bcsp-lh-body);
 }
 @media (hover: hover) and (pointer: fine) {
-  .query-scope__option:hover:not(:has(input:disabled)) { background: var(--bcsp-surface-2); }
-  .query-scope__term[data-selected='true'] .query-scope__option:hover { background: transparent; }
+  .query-scope__option:hover:not(:has(input:disabled)) { background: var(--bcsp-hover-soft); }
+  .query-scope__term[data-selected='true'] .query-scope__option:hover { background: var(--bcsp-accent-tint-strong); --bcsp-focus: var(--bcsp-accent-text); --bcsp-ink-muted: var(--bcsp-ink-2); }
 }
-[data-bcsp-locale='zh-CN'] .query-scope__term-meta,
-[data-bcsp-locale='zh-CN'] .query-scope__campus-details,
-[data-bcsp-locale='zh-CN'] .query-scope__status,
-[data-bcsp-locale='zh-CN'] .query-scope__error,
-[data-bcsp-locale='zh-CN'] .query-scope__campus-copy strong {
-  font-size: 0.8125rem;
-  line-height: 1.25rem;
-}
-/* Match the workspace collapse: below it the two option columns stack. */
 @media (max-width: 47.999rem) {
   .query-scope__matrix { grid-template-columns: minmax(0, 1fr); }
   .query-scope[data-scope-layout] [data-scope-cell] { grid-column: auto; grid-row: auto; }
@@ -252,18 +246,6 @@ const QUERY_SCOPE_CSS = String.raw`
   .query-scope[data-scope-layout] [data-scope-cell] { grid-column: auto; grid-row: auto; }
 }
 `;
-
-export function deterministicTermLabel(term: string, i18n: BcspI18nRuntime): string {
-  const match = /^([0179])(\d{4})$/u.exec(term);
-  const season = match?.[1];
-  const year = match?.[2];
-  if (season === undefined || year === undefined) return term;
-  const key = season === '0' ? 'scope.term_winter'
-    : season === '1' ? 'scope.term_spring'
-      : season === '7' ? 'scope.term_summer'
-        : 'scope.term_fall';
-  return i18n.t(key, { year });
-}
 
 /** A refresh stage is an internal enum; the user only ever sees the translated
  * phrase. An unrecognised value keeps its raw code so a new server stage is
@@ -317,12 +299,6 @@ function targetStatus(
   if (status === null || !isServiceStatusV2(status)) return null;
   return status.targets.find((target) =>
     target.target.term === term && target.target.campus === campus) ?? null;
-}
-
-function termReadiness(status: ServiceStatus | null, term: string): 'none' | 'partial' | 'ready' {
-  const ready = MAIN_CAMPUSES.filter((campus) => targetStatus(status, term, campus)?.usable === true).length;
-  if (ready === 0) return 'none';
-  return ready === MAIN_CAMPUSES.length ? 'ready' : 'partial';
 }
 
 export function termPublicationState(
@@ -394,7 +370,7 @@ export function resolveQueryScopeAction({
   const allReady = readyCount === MAIN_CAMPUSES.length;
   const active = termTargets.some((target) => target?.workState === 'QUEUED'
     || target?.workState === 'RUNNING'
-    || (target?.workState === 'RETRY_WAIT' && target.nextRetryAt !== null));
+    || (target?.nextRetryAt != null));
   const observation = {
     active,
     allReady,
@@ -532,21 +508,9 @@ export function QueryScopeControl({
       : i18n.t('scope.selected_not_ready');
 
   const termCell = (term: ServiceVisibleTermV2) => {
-    const readiness = termReadiness(status, term.term);
-    const readyCount = MAIN_CAMPUSES.filter((campus) => targetStatus(status, term.term, campus)?.usable === true).length;
-    const readinessLabel = readiness === 'ready'
-      ? i18n.t('scope.term_readiness_ready')
-      : readiness === 'partial'
-        ? i18n.t('scope.term_readiness_partial', { count: readyCount })
-        : i18n.t('scope.term_readiness_none');
-    const termTargets = MAIN_CAMPUSES.map((campus) => targetStatus(status, term.term, campus));
-    const activityKey = termTargets.some((target) => target?.workState === 'QUEUED' || target?.workState === 'RUNNING')
-      ? 'scope.term_state_active'
-      : termTargets.some((target) => target?.workState === 'RETRY_WAIT' && target.nextRetryAt !== null)
-        ? 'scope.term_state_retry'
-        : termTargets.some((target) => target?.workState === 'RETRY_WAIT' && target.nextRetryAt === null && target.error !== null)
-          ? 'scope.term_state_terminal'
-          : null;
+    const { readiness, ready, total, label, activity } = describeTermStatus(
+      status && isServiceStatusV2(status) ? status : null, term.term, i18n,
+    );
     return (
       <div className="query-scope__cell query-scope__term" data-readiness={readiness} data-selected={candidate.term === term.term} data-scope-cell={`term-${term.relativeOffset}`} key={term.term}>
         <label className="query-scope__option">
@@ -559,8 +523,9 @@ export function QueryScopeControl({
           <span className="query-scope__option-copy">
             <strong>{deterministicTermLabel(term.term, i18n)}</strong>
             <span className="query-scope__term-meta">
-              {i18n.t(termPosition(term.relativeOffset))} / <samp>{term.term}</samp> / {readinessLabel}
-              {activityKey === null ? null : <> / {i18n.t(activityKey)}</>}
+              {i18n.t(termPosition(term.relativeOffset))} · <samp>{term.term}</samp> · {label}{' '}
+              <data value={ready}>{ready}/{total}</data>
+              {activity && <> · {activity}</>}
             </span>
           </span>
         </label>
@@ -683,7 +648,7 @@ export function QueryScopeControl({
       key="search"
     >
       <button
-        className="bcsp-action bcsp-action--accent"
+        className={scopeAction.kind === 'APPLY' && scopeAction.enabled ? 'bcsp-action' : 'bcsp-action bcsp-action--accent'}
         aria-busy={searchPending || undefined}
         aria-describedby={!effectiveSearchAvailable && !searchPending ? searchReasonId : undefined}
         disabled={!effectiveSearchAvailable || searchPending}
@@ -715,7 +680,7 @@ export function QueryScopeControl({
       className="query-scope"
       data-scope-layout={runtime === 'LOCAL' ? 'local-2x5' : 'public-2x3-search'}
     >
-      <style data-bcsp-query-scope="">{QUERY_SCOPE_CSS}</style>
+      <style data-bcsp-query-scope="" href="bcsp-query-scope" precedence="bcsp">{QUERY_SCOPE_CSS}</style>
       <fieldset className="bcsp-plain-fieldset">
         <legend className="query-scope__legend">{i18n.t('scope.title')}</legend>
         <div className="query-scope__matrix">

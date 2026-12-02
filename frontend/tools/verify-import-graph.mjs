@@ -125,12 +125,12 @@ const EXPECTED_ROOT_STATIC_FILES = Object.freeze([
 
 const REQUIRED_PACKAGE_SCRIPT_FRAGMENTS = Object.freeze({
   guard: ['npm run guard:imports', 'npm run test:guard'],
-  'guard:imports': ['verify-import-graph.mjs'],
-  'test:guard': ['verify-import-graph.test.mjs', 'verify-target-build.test.mjs'],
-  build: ['npm run build:local', 'npm run build:public'],
-  'build:local': ['npm run guard:imports', 'vite build --config vite.local.config.ts', 'verify-target-build.mjs local'],
-  'build:public': ['npm run guard:imports', 'vite build --config vite.public.config.ts', 'verify-target-build.mjs public'],
-  verify: ['npm run guard', 'npm run test:i18n', 'npm run typecheck', 'npm run build'],
+  'guard:imports': ['node ./tools/verify-import-graph.mjs'],
+  'test:guard': ['node --test ./tools/verify-import-graph.test.mjs ./tools/verify-target-build.test.mjs'],
+  build: ['node ./tools/build-targets.mjs local public'],
+  'build:local': ['node ./tools/build-targets.mjs local'],
+  'build:public': ['node ./tools/build-targets.mjs public'],
+  verify: ['npm run test:guard', 'npm run test:i18n', 'npm run typecheck', 'npm run build'],
 });
 
 function toPosixPath(value) {
@@ -1250,21 +1250,21 @@ export function validateRepositoryStaticFileUniverse(filePaths) {
 
 export function validatePackageScripts(scripts) {
   const errors = [];
+  for (const [name, command] of Object.entries(scripts ?? {})) {
+    if (/^(?:pre|post)?(?:build|bundle)(?::|$)/u.test(name)) {
+      const expected = REQUIRED_PACKAGE_SCRIPT_FRAGMENTS[name]?.[0];
+      if (!expected || command !== expected) errors.push(name + ': build commands must use the guarded target runner');
+    } else if (/\bvite\s+build\b/u.test(command)) {
+      errors.push(name + ': direct Vite builds bypass the target runner');
+    }
+  }
   for (const [scriptName, fragments] of Object.entries(REQUIRED_PACKAGE_SCRIPT_FRAGMENTS)) {
     const command = scripts?.[scriptName];
     if (typeof command !== 'string') {
       errors.push(`${scriptName}: required package script is missing`);
       continue;
     }
-    let cursor = 0;
-    for (const fragment of fragments) {
-      const index = command.indexOf(fragment, cursor);
-      if (index < 0) {
-        errors.push(`${scriptName}: must run ${fragments.join(' then ')}`);
-        break;
-      }
-      cursor = index + fragment.length;
-    }
+    if (command !== fragments.join(' && ')) errors.push(scriptName + ': expected ' + fragments.join(' && '));
   }
   return errors;
 }
@@ -1434,7 +1434,7 @@ export function verifyRepositoryImportGraph(root = frontendRoot) {
   return report;
 }
 
-function renderHumanReport(report) {
+export function renderHumanReport(report) {
   if (report.state === 'PASS') {
     return [
       'Frontend import graph: PASS',

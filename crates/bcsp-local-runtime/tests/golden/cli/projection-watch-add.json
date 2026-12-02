@@ -1,0 +1,21 @@
+{
+  "items": [
+    {
+      "changed": true,
+      "reason": "NO_WATCH_CONNECTION",
+      "revision": 1,
+      "section": "<term>/NB/10001",
+      "state": "NOT_RUNNING"
+    },
+    {
+      "changed": true,
+      "reason": "NO_WATCH_CONNECTION",
+      "revision": 2,
+      "section": "<term>/NB/10002",
+      "state": "NOT_RUNNING"
+    }
+  ],
+  "note": "RBCSP polls for open seats only while a web page is open or a command-line watch connection is active.",
+  "outcome": "COMMITTED",
+  "replayed": false
+}

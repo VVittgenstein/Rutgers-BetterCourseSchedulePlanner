@@ -3,6 +3,7 @@ use bcsp_contracts::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_COURSE_TEXT_SEARCH_TOKENS: usize = 32;
 const MAX_COURSE_TEXT_SEARCH_TOKEN_BYTES: usize = 128;
@@ -106,6 +107,20 @@ pub struct CourseFtsCorpusSignature {
     pub row_count: u64,
     pub document_bytes: u64,
     pub sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CourseFtsSignatures {
+    pub corpus: CourseFtsCorpusSignature,
+    pub by_target: BTreeMap<TermCampusKey, CourseFtsCorpusSignature>,
+}
+
+/// Fingerprints of the usable partitions and the owners of rejected source rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CourseFtsScan {
+    pub has_unassigned_rows: bool,
+    pub signatures: CourseFtsSignatures,
+    pub failed_targets: BTreeSet<TermCampusKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

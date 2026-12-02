@@ -1,14 +1,11 @@
+import { assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { chromium } from 'playwright';
 import { localBootstrapFixture } from './local-bootstrap-fixture.mjs';
 
-const baseUrl = process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
-const executablePath = process.env.BCSP_BROWSER_EXECUTABLE
-  ?? (process.platform === 'win32'
-    ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-    : undefined);
+const baseUrl = process.env.BCSP_LOCAL_BASE_URL ?? process.env.BCSP_VISUAL_BASE_URL ?? 'http://127.0.0.1:4173';
 const outputDirectory = resolve(
   process.cwd(),
   process.env.BCSP_VISUAL_OUTPUT ?? 'test-results/ui-shell',
@@ -107,7 +104,7 @@ function serviceStatus(level, phase, availability, targetCount = 5) {
     },
     contractVersion: 1,
     discovery: discoveryStatus,
-    issues,
+    issues: level === 'DEGRADED' ? Array.from({ length: 60 }, (_, index) => ({ ...issues[0], code: 'DIAGNOSTIC_' + index })) : issues,
     level,
     observedAt,
     open: {
@@ -143,21 +140,39 @@ const scenarios = [
 
 await mkdir(outputDirectory, { recursive: true });
 const browser = await chromium.launch({
-  ...(executablePath === undefined ? {} : { executablePath }),
-  headless: true,
+  ...browserLaunchOptions(),
 });
 
 try {
   for (const scenario of scenarios) {
     const page = await browser.newPage({
-      colorScheme: 'light',
+      colorScheme: 'dark',
       locale: 'en-US',
       reducedMotion: 'reduce',
       viewport: scenario.viewport,
+      ...touchOptions(scenario.viewport.width),
+    });
+    await assertPointer(page);
+    if (!useOfflineFixture('local')) {
+      await captureLivePage(page, baseUrl, '/', resolve(outputDirectory, scenario.name + '-live.png'));
+      await page.close();
+      continue;
+    }
+    await installCaptureBuild(page, 'local', baseUrl);
+    const bootstrap = localBootstrapFixture();
+    await page.route('**/api/v1/local/saved-views', (route) => route.fulfill({ json: success({
+      stateRevision: bootstrap.state.stateRevision, currentFilters: bootstrap.state.currentFilters, views: [],
+    }) }));
+    await page.route('**/api/v1/local/settings', (route) => {
+      if (route.request().method() === 'PUT') {
+        const { value } = route.request().postDataJSON().payload;
+        bootstrap.state.settings = { revision: bootstrap.state.settings.revision + 1, value };
+      }
+      return route.fulfill({ json: success(bootstrap.state.settings) });
     });
     await page.route('**/api/v1/local/bootstrap', async (route) => {
       await route.fulfill({
-        body: JSON.stringify(success(localBootstrapFixture())),
+        body: JSON.stringify(success(bootstrap)),
         contentType: 'application/json',
       });
     });
@@ -228,7 +243,7 @@ try {
         ? 'Catalog index unavailable'
         : scenario.targetCount === 0
           ? 'No catalog targets available'
-          : 'Build a precise search';
+          : 'Search courses';
     try {
       await page.getByRole('heading', { name: expected }).first().waitFor();
     } catch (error) {
@@ -239,6 +254,8 @@ try {
       await page.locator('.bcsp-language__button').nth(1).click();
       await page.getByRole('heading', { name: '搜索课程', exact: true }).first().waitFor();
     }
+    await page.locator('.bcsp-service-status').waitFor();
+    if (!scenario.loading && !scenario.error) await page.locator('.bcsp-search-workspace__filters').waitFor();
     const measurements = await page.evaluate(() => {
       const rectangle = (selector) => {
         const element = document.querySelector(selector);
@@ -248,6 +265,10 @@ try {
       };
       return {
       clientWidth: document.documentElement.clientWidth,
+      maxContent: parseFloat(getComputedStyle(document.documentElement).fontSize) * 100,
+      gutter: parseFloat(getComputedStyle(document.querySelector('.bcsp-workspace')).paddingLeft),
+      folded: document.querySelector('.bcsp-service-status:not([data-expanded])') !== null,
+      statusRows: getComputedStyle(document.querySelector('.bcsp-service-status')).gridTemplateRows.split(' ').length,
       filter: rectangle('.bcsp-search-workspace__filters'),
       railCount: document.querySelectorAll('.bcsp-rail').length,
       results: rectangle('.bcsp-search-workspace__results'),
@@ -255,6 +276,20 @@ try {
       scrollWidth: document.documentElement.scrollWidth,
       };
     });
+    const folded = page.locator('.bcsp-service-status:not([data-expanded])');
+    if (await folded.count()) {
+      const layout = await folded.evaluate((card) => {
+        const summary = card.querySelector('summary');
+        return {
+          gap: getComputedStyle(summary).columnGap,
+          underline: getComputedStyle(summary).textDecorationLine,
+          progress: card.querySelector('progress').getBoundingClientRect().width,
+        };
+      });
+      if (layout.gap !== '6px' || layout.underline !== 'none' || (scenario.viewport.width < 768 && layout.progress < 56)) {
+        throw new Error(scenario.name + ': folded status geometry ' + JSON.stringify(layout));
+      }
+    }
     if (measurements.scrollWidth > measurements.clientWidth) {
       throw new Error(`${scenario.name}: horizontal overflow ${measurements.scrollWidth}/${measurements.clientWidth}`);
     }
@@ -265,15 +300,31 @@ try {
       if (measurements.search === null || measurements.results === null || measurements.filter === null) {
         throw new Error(`${scenario.name}: search workspace measurements unavailable`);
       }
-      if (scenario.viewport.width >= 1920 && measurements.search.width < scenario.viewport.width * 0.9) {
+      if (scenario.viewport.width >= 1920 && Math.abs(measurements.search.width - (measurements.maxContent - 2 * measurements.gutter)) > 2) {
         throw new Error(`${scenario.name}: search workspace uses only ${measurements.search.width}/${scenario.viewport.width}px`);
       }
-      if (scenario.viewport.width >= 1920 && measurements.results.width < scenario.viewport.width * 0.6) {
+      if (scenario.viewport.width >= 1920 && measurements.results.width < measurements.search.width - measurements.filter.width - 32) {
         throw new Error(`${scenario.name}: result column uses only ${measurements.results.width}/${scenario.viewport.width}px`);
       }
+      if (scenario.level === 'READY' && (!measurements.folded || measurements.statusRows !== 2)) throw new Error(scenario.name + ': expected two status rows');
       if (scenario.viewport.width <= 390 && Math.abs(measurements.search.width - measurements.results.width) > 2) {
         throw new Error(`${scenario.name}: narrow layout did not stack to one column`);
       }
+    }
+    if (!scenario.loading && !scenario.error) {
+      const toggle = page.locator('.bcsp-service-status__detail > summary');
+      const before = await toggle.boundingBox();
+      await toggle.click();
+      const after = await toggle.boundingBox();
+      if (scenario.level === 'DEGRADED') {
+        const rail = page.locator('.bcsp-search-workspace__filters');
+        await page.waitForFunction(() => parseFloat(getComputedStyle(document.querySelector('[data-search-mode="courses"]')).getPropertyValue('--bcsp-rail-offset')) > innerHeight);
+        const railHeight = await rail.evaluate((el) => el.getBoundingClientRect().height);
+        if (railHeight < 256) throw new Error(scenario.name + ': diagnostic expansion collapsed the rail to ' + railHeight);
+      }
+      if (!before || !after || Math.abs(before.height - after.height) > 1) throw new Error(scenario.name + ': diagnostics trigger changed height');
+      await toggle.click();
+      await page.evaluate(() => scrollTo(0, 0));
     }
     await page.screenshot({
       animations: 'disabled',

@@ -109,6 +109,9 @@ pub(super) fn start(invocation: &Invocation<'_>, progress: &mut Progress<'_>) ->
     match reach.running_instance(progress) {
         Err(error) => Response::failure(error),
         Ok(instance) => {
+            if let Err(error) = instance.require_verified() {
+                return about(&instance, false, Err(error));
+            }
             let launched = reach.launched();
             let report = StartReport {
                 instance: instance.report(),
@@ -182,6 +185,9 @@ pub(super) fn stop(invocation: &Invocation<'_>, progress: &mut Progress<'_>) -> 
         }
         Ok(Discovery::Live(instance)) => instance,
     };
+    if let Err(error) = instance.require_verified() {
+        return about(&instance, false, Err(error));
+    }
     let instance = if instance.running() {
         if !force {
             let refusal = match instance.facts() {

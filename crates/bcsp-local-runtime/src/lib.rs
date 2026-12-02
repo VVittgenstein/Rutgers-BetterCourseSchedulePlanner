@@ -12,6 +12,7 @@ mod extension;
 mod history;
 mod instance;
 mod lifecycle;
+mod package_id;
 mod path;
 mod personal;
 mod policy;
@@ -22,7 +23,7 @@ mod watch;
 pub use bootstrap::{
     LocalBootstrapError, LocalPrimaryDatabase, LocalRuntimeState, OperationalGate,
 };
-pub use cli::{CliPackage, run_cli, run_cli_with};
+pub use cli::{CliPackage, run_cli, run_cli_with, run_cli_with_cancellation};
 pub use console::{
     LocalConsole, LocalConsoleEvent, LocalConsoleLayer, LocalConsoleLocale, LocalConsoleSink,
     LocalExitReason,

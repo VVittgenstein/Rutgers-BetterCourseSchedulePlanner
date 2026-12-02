@@ -1,3 +1,5 @@
+import { SEARCH_CONTROL_MOTION_CSS } from './searchControlMotionStyles';
+
 export const SEARCH_WORKSPACE_CSS = String.raw`
 /* Course search workspace (spec v2 section 5.4): a sticky rail card at the
    left, results at the right. The rail width literal below is pinned by
@@ -30,19 +32,18 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 .bcsp-search-workspace__filters {
   container-type: inline-size;
   position: sticky;
-  top: calc(var(--bcsp-navigation-height, 3.5rem) + var(--bcsp-readiness-height, 0px) + 1rem);
+  top: calc(var(--bcsp-navigation-height, 3rem) + var(--bcsp-readiness-height, 0px) + 1rem);
   align-self: start;
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - var(--bcsp-navigation-height, 3.5rem) - var(--bcsp-readiness-height, 0px) - 2rem);
-  max-height: calc(100dvh - var(--bcsp-navigation-height, 3.5rem) - var(--bcsp-readiness-height, 0px) - 2rem);
+  max-height: max(16rem, calc(100vh - var(--bcsp-navigation-height, 3rem) - var(--bcsp-readiness-height, 0px) - 2rem - var(--bcsp-rail-offset, 0px)));
+  max-height: max(16rem, calc(100dvh - var(--bcsp-navigation-height, 3rem) - var(--bcsp-readiness-height, 0px) - 2rem - var(--bcsp-rail-offset, 0px)));
   overflow: auto;
   overscroll-behavior: contain;
   touch-action: pan-y;
   border: 1px solid var(--bcsp-line);
   border-radius: var(--bcsp-radius-3);
   background: var(--bcsp-paper-raised);
-  box-shadow: var(--bcsp-elev-1);
   scrollbar-width: none;
   scrollbar-gutter: auto;
 }
@@ -55,14 +56,23 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   height: 0;
 }
 
-.bcsp-search-workspace__filters:hover,
 .bcsp-search-workspace__filters:focus-within {
   scrollbar-width: thin;
   scrollbar-color: var(--bcsp-line-strong) transparent;
 }
 
-.bcsp-search-workspace__filters:hover::-webkit-scrollbar,
+@media (hover: hover) and (pointer: fine) {
+  .bcsp-search-workspace__filters:hover {
+    scrollbar-width: thin;
+    scrollbar-color: var(--bcsp-line-strong) transparent;
+  }
+}
+
 .bcsp-search-workspace__filters:focus-within::-webkit-scrollbar { width: 8px; }
+
+@media (hover: hover) and (pointer: fine) {
+  .bcsp-search-workspace__filters:hover::-webkit-scrollbar { width: 8px; }
+}
 
 .bcsp-search-workspace__filters::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
@@ -94,9 +104,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-subtitle);
   font-weight: 600;
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-subtitle);
-  text-transform: none;
 }
 
 .bcsp-search-workspace__header p {
@@ -119,22 +127,23 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   gap: 0.75rem;
   align-items: start;
   margin: 0;
-  padding: 0.75rem 1rem;
+  padding: 0.5rem 0.75rem;
   border: 1px solid var(--bcsp-danger-line);
-  border-radius: 0.5rem;
-  color: var(--bcsp-ink);
+  border-radius: var(--bcsp-radius-2);
+  color: var(--bcsp-danger);
   background: var(--bcsp-danger-tint);
-  font-size: var(--bcsp-text-body);
-  line-height: var(--bcsp-lh-body);
+  font-size: var(--bcsp-text-meta);
+  line-height: 1.6;
   overflow-wrap: anywhere;
+  --bcsp-ink-muted: var(--bcsp-ink-2);
 }
 
 .bcsp-search-workspace__scope-error::before {
-  width: 1rem;
-  height: 1rem;
+  width: 0.5rem;
+  height: 0.5rem;
   margin-top: 0.1875rem;
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-danger);
+  border-radius: var(--bcsp-radius-1);
+  background: var(--bcsp-danger-mark);
   content: '';
 }
 
@@ -147,13 +156,12 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--bcsp-space-2);
   align-items: center;
-  min-height: 4.5rem;
+  min-height: calc(var(--bcsp-control-h) + 2 * var(--bcsp-space-2));
   margin-top: auto;
   padding: var(--bcsp-space-2) var(--bcsp-space-4);
   padding-bottom: max(var(--bcsp-space-2), env(safe-area-inset-bottom));
   border-top: 1px solid var(--bcsp-line);
   background: var(--bcsp-paper-raised);
-  box-shadow: var(--bcsp-elev-up);
 }
 
 .bcsp-search-workspace__submit-summary {
@@ -178,7 +186,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   min-width: 0;
 }
 
-.bcsp-search-workspace__submit .bcsp-action { min-width: 7rem; }
+.bcsp-search-workspace__submit .bcsp-action { min-width: 3.5rem; }
 
 .bcsp-search-workspace__submit .query-scope__status {
   margin: 0;
@@ -190,6 +198,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 
 /* ---- Results column ---- */
 .bcsp-search-workspace__results {
+  scroll-margin-top: calc(var(--bcsp-navigation-height) + var(--bcsp-readiness-height, 0px));
   padding: 0;
   background: transparent;
 }
@@ -200,45 +209,51 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   align-content: start;
 }
 
-.bcsp-search-workspace__state:not([data-query-state='courses']) {
-  min-height: 26rem;
-  align-content: center;
+.bcsp-search-state__retry { font-variant-numeric: tabular-nums; }
+.bcsp-search-state__retry:disabled {
+  color: var(--bcsp-ink-2);
+  border-color: var(--bcsp-danger-line);
+  background: var(--bcsp-danger-tint);
 }
+.bcsp-search-state__countdown { display: inline-grid; }
+.bcsp-search-state__countdown::before { content: attr(data-width-label); visibility: hidden; grid-area: 1 / 1; }
+.bcsp-search-state__countdown > span { grid-area: 1 / 1; }
 
-/* Compact state panels (spec 4.13): centred column, 40px glyph circle, 16px title. */
+/* Search feedback */
 .bcsp-search-state {
   display: grid;
   max-width: 28rem;
   justify-items: center;
-  gap: var(--bcsp-space-3);
+  gap: 0.5rem;
   margin: 0 auto;
-  padding: var(--bcsp-space-6) var(--bcsp-space-4);
+  padding: 2rem 0.75rem;
   text-align: center;
 }
 
 .bcsp-search-state__marker {
   display: inline-flex;
-  width: 2.5rem;
-  height: 2.5rem;
   align-items: center;
   justify-content: center;
-  border-radius: var(--bcsp-radius-pill);
-  color: var(--bcsp-ink-2);
-  background: var(--bcsp-surface-2);
+  color: var(--bcsp-ink-muted);
   font-family: var(--bcsp-font-sans);
-  font-size: 1.125rem;
+  font-size: 1.5rem;
   font-weight: 600;
   line-height: 1;
 }
 
-.bcsp-search-state--error .bcsp-search-state__marker {
-  color: var(--bcsp-danger);
+.bcsp-search-state--error {
+  --bcsp-ink-muted: var(--bcsp-ink-2);
+  border: 1px solid var(--bcsp-danger-line);
+  border-radius: var(--bcsp-radius-3);
   background: var(--bcsp-danger-tint);
 }
 
 .bcsp-search-state--loading .bcsp-search-state__marker {
-  color: var(--bcsp-info);
-  background: var(--bcsp-info-tint);
+  width: 1rem;
+  height: 1rem;
+  border: 2px solid var(--bcsp-info);
+  border-top-color: transparent;
+  border-radius: var(--bcsp-radius-pill);
 }
 
 .bcsp-search-state__copy {
@@ -250,19 +265,17 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 
 .bcsp-search-state__copy h4 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--bcsp-text-title);
   font-weight: 600;
-  letter-spacing: 0;
-  line-height: 1.5rem;
-  text-transform: none;
+  line-height: var(--bcsp-lh-title);
   text-wrap: balance;
 }
 
 .bcsp-search-state__copy > span {
   max-width: 58ch;
   color: var(--bcsp-ink-muted);
-  font-size: var(--bcsp-text-body-lg);
-  line-height: var(--bcsp-lh-body-lg);
+  font-size: var(--bcsp-text-meta);
+  line-height: var(--bcsp-lh-meta);
 }
 
 /* Recovery controls under a failure: the same row as .bcsp-state-panel__action. */
@@ -299,11 +312,9 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   min-width: 0;
   margin: 0;
   color: var(--bcsp-ink-muted);
-  font-family: var(--bcsp-font-mono);
+  font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-meta);
-  text-transform: none;
   /* A Section identity from the address can be one long word (up to 64 characters
      per segment); it wraps instead of widening the page. */
   overflow-wrap: anywhere;
@@ -316,16 +327,14 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   gap: var(--bcsp-space-1);
   padding: 0 0.75rem;
   border-radius: var(--bcsp-radius-2);
-  color: var(--bcsp-ink-2);
+  color: var(--bcsp-accent-text);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-body);
-  font-weight: 600;
-  letter-spacing: 0;
+  font-weight: 400;
   text-decoration: none;
-  text-transform: none;
 }
 
-/* Empty-result diagnosis: a quiet card with 44px action rows. */
+/* Empty-result diagnosis */
 .bcsp-search-diagnosis {
   max-width: 28rem;
   margin: 0 auto var(--bcsp-space-4);
@@ -339,9 +348,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   margin: 0 0 0.25rem;
   font-size: var(--bcsp-text-subtitle);
   font-weight: 600;
-  letter-spacing: 0;
   line-height: var(--bcsp-lh-subtitle);
-  text-transform: none;
 }
 
 .bcsp-search-diagnosis p {
@@ -385,6 +392,7 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 .bcsp-search-diagnosis__action data {
   color: var(--bcsp-ink-muted);
   font-family: var(--bcsp-font-mono);
+  font-variant-ligatures: none;
   font-size: var(--bcsp-text-data);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -397,20 +405,14 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
 
 @media (hover: hover) and (pointer: fine) {
   .bcsp-search-workspace__back:hover {
-    color: var(--bcsp-ink);
-    background: var(--bcsp-surface-2);
+    color: var(--bcsp-accent-text);
+    background: var(--bcsp-hover);
+    text-decoration: underline;
   }
 
   .bcsp-search-diagnosis__action:not(:disabled):hover {
-    background: var(--bcsp-surface-2);
+    background: var(--bcsp-hover);
   }
-}
-
-[data-bcsp-locale='zh-CN'] .bcsp-search-workspace__submit-summary,
-[data-bcsp-locale='zh-CN'] .bcsp-search-workspace__submit .query-scope__status,
-[data-bcsp-locale='zh-CN'] .bcsp-search-workspace__route-meta {
-  font-size: 0.8125rem;
-  line-height: 1.25rem;
 }
 
 @container (max-width: 20rem) {
@@ -418,50 +420,44 @@ export const SEARCH_WORKSPACE_CSS = String.raw`
   .bcsp-search-workspace__submit .bcsp-action { width: 100%; }
 }
 
-@media (max-width: 67.999rem) {
-  .bcsp-search-workspace {
-    grid-template-columns: minmax(22rem, 26rem) minmax(0, 1fr);
-  }
+@media (min-width: 48rem) and (max-height: 24rem) {
+  .bcsp-search-workspace__filters { position: static; max-height: none; }
 }
 
-/* Workspace boundary: below this point the rail is an in-flow card above the results. */
 @media (max-width: 47.999rem) {
   .bcsp-search-workspace {
     grid-template-columns: minmax(0, 1fr);
     row-gap: var(--bcsp-space-4);
   }
 
+  .bcsp-search-workspace[data-has-results] { margin-top: 0; }
+  .bcsp-search-workspace[data-has-results] > .bcsp-search-workspace__results { grid-row: 1; }
   .bcsp-search-workspace__filters {
     position: static;
+    scroll-margin-top: calc(var(--bcsp-navigation-height) + var(--bcsp-readiness-height, 0px));
     top: auto;
     max-height: none;
     overflow: visible;
-    box-shadow: none;
   }
 
   /* The rail no longer scrolls, so its sticky bands sit under the app bar instead. */
-  .bcsp-search-workspace__filters .filter-panel__active {
-    top: calc(var(--bcsp-navigation-height, 3.5rem) + var(--bcsp-readiness-height, 0px));
-  }
+  .bcsp-search-workspace__filters .filter-panel__active { position: static; }
 
   .bcsp-search-workspace__filters .filter-panel__group-head {
-    top: calc(var(--bcsp-navigation-height, 3.5rem) + var(--bcsp-readiness-height, 0px) + var(--bcsp-rail-strip-h, 3.25rem));
+    top: calc(var(--bcsp-navigation-height, 3rem) + var(--bcsp-readiness-height, 0px));
   }
 
   .bcsp-search-workspace__filters .filter-panel__row {
-    scroll-margin-top: calc(var(--bcsp-navigation-height, 3.5rem) + var(--bcsp-readiness-height, 0px) + var(--bcsp-rail-strip-h, 3.25rem) + 3rem);
+    scroll-margin-top: calc(var(--bcsp-navigation-height, 3rem) + var(--bcsp-readiness-height, 0px) + 2.5rem);
   }
 
   .bcsp-search-workspace__submit {
+    position: static;
     border-radius: 0 0 var(--bcsp-radius-3) var(--bcsp-radius-3);
-  }
-
-  .bcsp-search-workspace__state:not([data-query-state='courses']) {
-    min-height: 18rem;
   }
 }
 `;
 
 export function SearchWorkspaceStyles() {
-  return <style data-bcsp-search-workspace-styles="">{SEARCH_WORKSPACE_CSS}</style>;
+  return <style data-bcsp-search-workspace-styles="" href="bcsp-search-workspace-styles" precedence="bcsp">{SEARCH_WORKSPACE_CSS + SEARCH_CONTROL_MOTION_CSS}</style>;
 }

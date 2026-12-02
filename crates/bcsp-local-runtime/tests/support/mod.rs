@@ -174,7 +174,6 @@ use bcsp_rutgers_client::{
     decode_catalog_payload, decode_discovery_payload,
 };
 use bcsp_watch::{WatchManagerError, WatchStartAdmission};
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// The one section every fixture publishes, on the one product campus.
@@ -216,10 +215,12 @@ pub fn seed_query_scope_with(
     discovered_terms: &[&str],
     courses: &[serde_json::Value],
 ) {
-    let completed = (OffsetDateTime::now_utc() - time::Duration::seconds(1))
+    let now = prepared.core().now();
+    let completed = (now - time::Duration::seconds(1))
         .format(&Rfc3339)
         .expect("fixture completion timestamp");
-    let started = (OffsetDateTime::now_utc() - time::Duration::seconds(2))
+    let attempt_start = now - time::Duration::seconds(2);
+    let started = attempt_start
         .format(&Rfc3339)
         .expect("fixture start timestamp");
     let terms = ready_terms
@@ -335,7 +336,7 @@ pub fn seed_query_scope_with(
                 run_id,
                 target,
                 captured_catalog_content_version: content_version,
-                rutgers_day: "2026-07-17".to_owned(),
+                rutgers_day: bcsp_open::rutgers_day_at(attempt_start).unwrap(),
                 started_at: started.clone(),
                 lane: OpenRequestLane::ActiveWatch,
                 requested_interval_seconds: Some(30),

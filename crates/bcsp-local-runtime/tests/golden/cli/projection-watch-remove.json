@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "changed": true,
+      "section": "<term>/NB/10001"
+    },
+    {
+      "changed": true,
+      "section": "<term>/NB/10002"
+    }
+  ],
+  "outcome": "COMMITTED",
+  "replayed": false
+}

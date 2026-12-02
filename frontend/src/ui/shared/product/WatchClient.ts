@@ -1,3 +1,4 @@
+import { PRODUCT_PROTOCOL_VERSION } from './contracts/common';
 import type {
   TraceId,
   WsClientEnvelope,
@@ -250,7 +251,7 @@ export class WatchClient implements WatchClientPort {
     }
     const messageId = this.#messageId();
     const frame = JSON.stringify({
-      protocolVersion: 1,
+      protocolVersion: PRODUCT_PROTOCOL_VERSION,
       messageId,
       payload: command,
     } satisfies WsClientEnvelope<WatchClientCommandV1>);
@@ -536,7 +537,7 @@ function decodeServerEnvelope(data: unknown): WsServerEnvelope<WatchServerEventV
       || value === null
       || Array.isArray(value)
       || !('protocolVersion' in value)
-      || value.protocolVersion !== 1
+      || value.protocolVersion !== PRODUCT_PROTOCOL_VERSION
       || !('messageId' in value)
       || typeof value.messageId !== 'string'
       || !('payload' in value)

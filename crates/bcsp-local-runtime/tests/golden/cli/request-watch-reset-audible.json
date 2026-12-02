@@ -1,0 +1,15 @@
+{
+  "messageId": "<uuid>",
+  "payload": {
+    "type": "RESET_AUDIBLE_COUNT",
+    "watch": {
+      "activeWatchId": "00000000-0000-4000-8000-000000001101",
+      "sectionKey": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "92026"
+      }
+    }
+  },
+  "protocolVersion": 1
+}

@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use bcsp_application::{
     RefreshPolicy, RefreshPolicyProvider, RefreshPolicyReadError, SharedRuntimeContext,
-    SystemApplicationClock,
 };
 use bcsp_contracts::{SystemTraceIdSource, TraceIdSource};
 use bcsp_local_user_state::{PersonalStateError, PersonalStateStore};
@@ -70,15 +69,22 @@ impl RefreshPolicyProvider for LocalRefreshPolicyProvider {
 }
 
 pub type LocalRuntimeCore =
-    SharedRuntimeContext<SystemApplicationClock, LocalRefreshPolicyProvider>;
+    SharedRuntimeContext<fn() -> time::OffsetDateTime, LocalRefreshPolicyProvider>;
 
 pub fn create_local_runtime_core(policy: LocalRefreshPolicyProvider) -> LocalRuntimeCore {
+    create_local_runtime_core_with_clock(policy, time::OffsetDateTime::now_utc)
+}
+
+pub(crate) fn create_local_runtime_core_with_clock(
+    policy: LocalRefreshPolicyProvider,
+    clock: fn() -> time::OffsetDateTime,
+) -> LocalRuntimeCore {
     let mut ids = SystemTraceIdSource;
     SharedRuntimeContext::new(
         OpenCounterAudience::Local {
             run_id: ids.next_trace_id(),
         },
-        SystemApplicationClock,
+        clock,
         policy,
     )
 }

@@ -18,6 +18,7 @@ use super::spec::{self, CommandId, CommandSpec, EnumValue, OptionSpec, ValueKind
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Value {
     Flag,
+    Uuid(bcsp_contracts::TraceId),
     Duration(Duration),
     Integer(u64),
     /// The canonical spelling from the table.
@@ -420,7 +421,7 @@ pub(crate) fn unknown_command(typed: &str, candidates: &[String]) -> CliError {
 pub(crate) fn parse(spec: &'static CommandSpec, rest: Vec<String>) -> Result<ParsedArgs, CliError> {
     let mut positionals = Vec::new();
     let mut given: Vec<(&'static OptionSpec, Value)> = Vec::new();
-    let mut words = rest.into_iter();
+    let mut words = rest.into_iter().peekable();
     let mut options_ended = false;
     while let Some(word) = words.next() {
         if options_ended || !word.starts_with("--") || word == "--" {
@@ -484,6 +485,12 @@ pub(crate) fn parse(spec: &'static CommandSpec, rest: Vec<String>) -> Result<Par
             ));
         }
         given.push((option, value));
+        if option.name == "--section" {
+            while let Some(text) = words.next_if(|word| !word.starts_with('-')) {
+                let key = parse_value(option, &text).map_err(|e| usage(option.name, e))?;
+                given.push((option, key));
+            }
+        }
     }
     let positional_values = check_positionals(spec, &positionals)?;
     for option in spec.options.iter().filter(|option| option.required) {
@@ -491,6 +498,23 @@ pub(crate) fn parse(spec: &'static CommandSpec, rest: Vec<String>) -> Result<Par
             return Err(usage(
                 option.name,
                 format!("{} needs {}", spec.path(), option.name),
+            ));
+        }
+    }
+    let has = |name: &str| given.iter().any(|(o, _)| o.name == name);
+    if spec.id == CommandId::ServiceStatus && has("--campus") && !has("--term") {
+        return Err(usage("--campus", "--campus requires --term"));
+    }
+    if spec.id == CommandId::WatchAck {
+        let valid = if has("--all") {
+            positionals.is_empty() && !has("--episode") && !has("--watch-id")
+        } else {
+            positionals.len() == 1 && has("--episode")
+        };
+        if !valid {
+            return Err(usage(
+                "--all",
+                "Use --all alone or give KEY and --episode UUID.",
             ));
         }
     }
@@ -612,6 +636,17 @@ fn parse_kind(kind: ValueKind, text: &str) -> Result<Value, String> {
                 return Err("the text holds a control character".to_owned());
             }
             Value::Text(text.to_owned())
+        }
+        ValueKind::Uuid => Value::Uuid(text.parse().map_err(|_| "expected a UUID".to_owned())?),
+        ValueKind::DurationOrUnlimited if text.eq_ignore_ascii_case("unlimited") => {
+            Value::Enum("unlimited")
+        }
+        ValueKind::DurationOrUnlimited => {
+            let duration = parse_duration(text)?;
+            if duration.is_zero() {
+                return Err("expected a positive duration or unlimited".into());
+            }
+            Value::Duration(duration)
         }
         ValueKind::Term => Value::Term(input::term(text)?),
         ValueKind::Campus => Value::Campus(input::campus(text)?),
@@ -1030,7 +1065,7 @@ mod tests {
             ),
             ("catalog subjects --term 92026 --limit 0", "--limit"),
             ("catalog subjects --term 92026 --view full", "--view"),
-            ("service status --term 92026", "--term"),
+            ("service status --campus NB", "--campus"),
         ] {
             let error = refused(line);
             assert_eq!(error.code_name(), "USAGE_ERROR", "{line}");

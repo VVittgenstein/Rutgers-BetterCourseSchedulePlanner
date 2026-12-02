@@ -2165,3 +2165,79 @@ fn all_required_meeting_locations_treat_unknown_requiredness_as_required() {
         "an explicitly optional meeting leaves no applicable location constraint"
     );
 }
+
+proptest::proptest! {
+    #[test]
+    fn combined_section_filters_match_the_independent_index_and_open_clauses(
+        index in 1..100_000u32,
+        selected in proptest::collection::vec(1..100_000u32, 0..12),
+        include_index in proptest::bool::ANY,
+        states in proptest::collection::vec(proptest::sample::select(vec![
+            LiveOpenStateV1::Open, LiveOpenStateV1::Closed, LiveOpenStateV1::Unknown,
+        ]), 0..6),
+        actual in proptest::sample::select(vec![LiveOpenStateV1::Open, LiveOpenStateV1::Closed, LiveOpenStateV1::Unknown]),
+        age in 0..1000i64, lifetime in 0..1000i64,
+    ) {
+        let mut catalog = empty_catalog("NB", 1);
+        let keys = add_course(&mut catalog, "01:198:111", &format!("{index:05}"), 'a');
+        let mut raw = neutral_input();
+        raw.section_indexes = selected
+            .iter()
+            .map(|n| bcsp_contracts::SectionIndex::try_from(format!("{n:05}")).unwrap())
+            .collect();
+        if include_index {
+            raw.section_indexes.push(keys.section.index().clone());
+        }
+        raw.open_statuses.clone_from(&states);
+        let index_outcome =
+            if raw.section_indexes.is_empty() || raw.section_indexes.contains(keys.section.index()) {
+                MatchOutcome::Match
+            } else {
+                MatchOutcome::NoMatch
+            };
+        let state_outcome = if states.is_empty() {
+            MatchOutcome::Match
+        } else if age > lifetime || actual == LiveOpenStateV1::Unknown {
+            if states.contains(&LiveOpenStateV1::Unknown) {
+                MatchOutcome::Match
+            } else {
+                MatchOutcome::Uncertain
+            }
+        } else if states.contains(&actual) {
+            MatchOutcome::Match
+        } else {
+            MatchOutcome::NoMatch
+        };
+        let evidence = LiveOpenEvidenceV1 {
+            state: actual,
+            observed_at: Some(now()),
+            fresh_until: Some(now() + Duration::seconds(lifetime)),
+            uncertainty: None,
+        };
+        let (evaluation, fields) = evaluate_section_filters(
+            &catalog.sections[0],
+            None,
+            &evidence,
+            now() + Duration::seconds(age),
+            &normalized(raw),
+        );
+        let field = |id| {
+            fields
+                .iter()
+                .find(|value| value.field_id == id)
+                .unwrap()
+                .explanation
+                .outcome()
+        };
+        proptest::prop_assert_eq!(field(FilterFieldId::SectionIndex), index_outcome);
+        proptest::prop_assert_eq!(field(FilterFieldId::SectionOpenStatus), state_outcome);
+        proptest::prop_assert_eq!(
+            evaluation.outcome(),
+            if index_outcome == MatchOutcome::NoMatch {
+                index_outcome
+            } else {
+                state_outcome
+            }
+        );
+    }
+}

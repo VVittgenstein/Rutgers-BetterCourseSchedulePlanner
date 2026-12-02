@@ -24,12 +24,6 @@ pub struct PublicOperationalStore {
 }
 
 impl PublicOperationalStore {
-    /// Opens the canonical production database without consulting the process
-    /// working directory, environment variables, or a fallback location.
-    pub fn open_production() -> Result<Self, PublicOperationsError> {
-        Self::open_for_state_root(PUBLIC_STATE_ROOT)
-    }
-
     /// Opens a public operational database below an explicit absolute state root.
     ///
     /// Production uses [`PUBLIC_STATE_ROOT`]. The explicit form lets disposable

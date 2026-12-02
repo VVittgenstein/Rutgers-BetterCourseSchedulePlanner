@@ -12,8 +12,6 @@ import type {
   FilterOptionsResponseV2,
   SectionDetailRequestV1,
   SectionDetailResponseV1,
-  SectionQueryRequestV1,
-  SectionQueryResponseV1,
 } from './contracts/query';
 import type {
   OpenBatchStatusRequestV1,
@@ -33,7 +31,6 @@ export const PRODUCT_API_ROUTES = {
   serviceStatus: { method: 'GET', path: '/api/v1/service/status' },
   catalogDiscovery: { method: 'POST', path: '/api/v1/catalog/discovery' },
   courseSearch: { method: 'POST', path: '/api/v1/query/courses' },
-  sectionSearch: { method: 'POST', path: '/api/v1/query/sections' },
   courseDetail: { method: 'POST', path: '/api/v1/query/course-detail' },
   sectionDetail: { method: 'POST', path: '/api/v1/query/section-detail' },
   openStatus: { method: 'POST', path: '/api/v1/open/status' },
@@ -65,10 +62,6 @@ export interface ProductApiPort {
     request: CourseQueryRequestV1,
     signal?: AbortSignal,
   ): Promise<CourseQueryResponseV1>;
-  searchSections(
-    request: SectionQueryRequestV1,
-    signal?: AbortSignal,
-  ): Promise<SectionQueryResponseV1>;
   courseDetail(
     request: CourseDetailRequestV1,
     signal?: AbortSignal,
@@ -158,17 +151,6 @@ export class ProductApi implements ProductApiPort {
   ): Promise<CourseQueryResponseV1> {
     return this.#client.post<CourseQueryRequestV1, CourseQueryResponseV1>(
       PRODUCT_API_ROUTES.courseSearch.path,
-      request,
-      signal,
-    );
-  }
-
-  searchSections(
-    request: SectionQueryRequestV1,
-    signal?: AbortSignal,
-  ): Promise<SectionQueryResponseV1> {
-    return this.#client.post<SectionQueryRequestV1, SectionQueryResponseV1>(
-      PRODUCT_API_ROUTES.sectionSearch.path,
       request,
       signal,
     );

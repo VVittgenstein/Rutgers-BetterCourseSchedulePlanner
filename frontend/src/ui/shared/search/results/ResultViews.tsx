@@ -1,4 +1,5 @@
-import { createContext, useContext, useId, useState, type MouseEvent } from 'react';
+import { courseGroupIdentity } from '../../routing';
+import { createContext, useContext, useId, useLayoutEffect, useState, type MouseEvent } from 'react';
 
 import type {
   CatalogFieldKnowledge,
@@ -15,7 +16,6 @@ import type {
   SectionDetailResponseV1,
   SectionKey,
   SectionQueryItemV1,
-  SectionQueryResponseV1,
 } from '../../product';
 import type { MessageKey } from '../../i18n/contract';
 import {
@@ -40,12 +40,11 @@ export interface SectionDisclosureStateProps {
 }
 
 export interface CourseResultsViewProps extends ResultNavigationProps, SectionDisclosureStateProps {
+  readonly filtersChanged?: boolean;
+  readonly searchFormId?: string;
+  readonly searchDisabled?: boolean;
+  readonly onEditFilters?: (() => void) | undefined;
   readonly response: CourseQueryResponseV1;
-  readonly onPageChange: (page: number) => void;
-}
-
-export interface SectionResultsViewProps extends ResultNavigationProps {
-  readonly response: SectionQueryResponseV1;
   readonly onPageChange: (page: number) => void;
 }
 
@@ -213,7 +212,7 @@ function variantHeadline(variant: NormalizedCourseVariantV1, fallback: string): 
   return title ?? fallback;
 }
 
-/** The quiet 12.5px line under a headline: only facts that carry information. */
+/** Metadata shown alongside the course identifier. */
 function variantMetaItems(
   variant: NormalizedCourseVariantV1,
   i18n: BcspI18nRuntime,
@@ -221,7 +220,7 @@ function variantMetaItems(
 ): string[] {
   const items: string[] = [];
   const credits = options.credits ? reported(variant.credits, formatCredits) : null;
-  if (credits !== null) items.push(i18n.t('result.credits_value', { credits }));
+  if (credits !== null) items.push(i18n.t('result.credits_value', { count: Number(credits), credits }));
   const subject = reported(variant.subjectDescription);
   if (subject !== null) items.push(subject);
   const level = levelText(variant.level, i18n);
@@ -377,7 +376,7 @@ function EvidenceNote({ item }: { readonly item: SectionQueryItemV1 }) {
 function Occurrences({ occurrences }: { readonly occurrences: readonly NormalizedOccurrenceV1[] }) {
   const i18n = useBcspI18n();
   return (
-    <div className="search-results__schedule" aria-label={i18n.t('result.meeting_occurrences')}>
+    <div className="search-results__schedule" role="group" aria-label={i18n.t('result.meeting_occurrences')}>
       {occurrences.length === 0 ? (
         <p className="search-results__schedule-line">{i18n.t('result.no_occurrences')}</p>
       ) : occurrences.map((occurrence) => (
@@ -393,10 +392,12 @@ function Occurrences({ occurrences }: { readonly occurrences: readonly Normalize
 }
 
 function SectionResult({
+  heading: Heading = 'h3',
   item,
   sectionHref,
   onSectionNavigate,
 }: {
+  readonly heading?: 'h2' | 'h3' | 'h4';
   readonly item: SectionQueryItemV1;
   readonly sectionHref: (key: SectionKey) => string;
   readonly onSectionNavigate?: ((key: SectionKey) => void) | undefined;
@@ -419,7 +420,7 @@ function SectionResult({
       <header className="search-results__section-header">
         <div className="search-results__section-summary">
           <div className="search-results__section-identity">
-            <h4 className="search-results__section-title">{item.section.key.index}</h4>
+            <Heading className="search-results__section-title">{item.section.key.index}</Heading>
             <LiveBadge section={item} />
           </div>
           <div className="search-results__section-body">
@@ -474,7 +475,7 @@ function VariantResult({
         <div>
           {named ? <span className="search-results__eyebrow">{label}</span> : null}
           <h3 className="search-results__variant-title">{named ? headline : label}</h3>
-          <div className="search-results__identity" aria-label={i18n.t('result.variant_fields')}>
+          <div className="search-results__identity" role="group" aria-label={i18n.t('result.variant_fields')}>
             <MetaItems items={variantMetaItems(item.variant, i18n, { credits: true })} />
           </div>
         </div>
@@ -483,6 +484,7 @@ function VariantResult({
         </div>
       </header>
       <SectionDisclosure
+        sectionHeading="h4"
         disclosureId={formatVariantDisclosureId(item.variant)}
         expandedSectionDisclosures={expandedSectionDisclosures}
         onSectionDisclosureChange={onSectionDisclosureChange}
@@ -495,6 +497,7 @@ function VariantResult({
 }
 
 function SectionDisclosure({
+  sectionHeading = 'h3',
   disclosureId,
   expandedSectionDisclosures,
   onSectionDisclosureChange,
@@ -502,6 +505,7 @@ function SectionDisclosure({
   sectionHref,
   onSectionNavigate,
 }: {
+  readonly sectionHeading?: 'h3' | 'h4';
   readonly disclosureId: string;
   readonly expandedSectionDisclosures?: ReadonlySet<string> | undefined;
   readonly onSectionDisclosureChange?: ((disclosureId: string, expanded: boolean) => void) | undefined;
@@ -540,7 +544,8 @@ function SectionDisclosure({
         }}
       >
         <span>{i18n.t(expanded ? 'result.sections_collapse' : 'result.sections_expand', {
-          count: i18n.formatNumber(sections.length),
+          count: sections.length,
+          number: i18n.formatNumber(sections.length),
         })}</span>
         <span aria-hidden="true" className="search-results__section-disclosure-action">
           {expanded ? '−' : '+'}
@@ -550,6 +555,7 @@ function SectionDisclosure({
         <div className="search-results__section-list" id={contentId}>
           {sections.map((section) => (
             <SectionResult
+              heading={sectionHeading}
               item={section}
               key={formatSectionKey(section.section.key)}
               onSectionNavigate={onSectionNavigate}
@@ -603,6 +609,7 @@ function CourseGroupResult({
         </div>
         <button
           className="search-results__button"
+          data-course-key={courseGroupIdentity(item.group.key)}
           onClick={() => onCourseDetail(item.group.key)}
           type="button"
         >
@@ -638,45 +645,80 @@ function CourseGroupResult({
   );
 }
 
-function Pagination({ page, onPageChange }: {
+interface PaginationProps {
+  readonly disabled: boolean;
   readonly page: PageInfoV1;
   readonly onPageChange: (page: number) => void;
-}) {
+}
+
+function PageButtons({ page, onPageChange, disabled, showPage = false }: PaginationProps & { readonly showPage?: boolean }) {
   const i18n = useBcspI18n();
-  const hasPrevious = page.page > 1;
-  const hasNext = page.page < page.totalPages;
+  return (
+    <div className="search-results__pagination-actions">
+      <button className="search-results__button" disabled={disabled || page.page <= 1} onClick={() => onPageChange(page.page - 1)} type="button">
+        {i18n.t('common.previous')}
+      </button>
+      {showPage && <span className="search-results__page-label" data-width-label={i18n.t('result.current_page', {
+        page: i18n.formatNumber(Math.max(1, page.totalPages)), pages: i18n.formatNumber(Math.max(1, page.totalPages)),
+      })}><span>{i18n.t('result.current_page', {
+        page: i18n.formatNumber(page.page), pages: i18n.formatNumber(Math.max(1, page.totalPages)),
+      })}</span></span>}
+      <button className="search-results__button" disabled={disabled || page.page >= page.totalPages} onClick={() => onPageChange(page.page + 1)} type="button">
+        {i18n.t('common.next')}
+      </button>
+    </div>
+  );
+}
+
+function Pagination({ page, onPageChange, disabled, response }: PaginationProps & { readonly response: CourseQueryResponseV1 }) {
+  const i18n = useBcspI18n();
+  const hintId = useId();
+  const [draft, setDraft] = useState(String(page.page));
+  useLayoutEffect(() => setDraft(String(page.page)), [response, page.page, page.totalPages]);
+  const maximum = Math.max(1, page.totalPages);
+  const number = Number(draft);
+  const invalid = !Number.isInteger(number) || number < 1 || number > maximum;
   return (
     <nav className="search-results__pagination" aria-label={i18n.t('result.pages')}>
       <span className="search-results__page-label">
-        {i18n.t('result.page_summary', {
-          count: i18n.formatNumber(page.total),
-          page: i18n.formatNumber(page.page),
-          pages: i18n.formatNumber(page.totalPages || 1),
-        })}
+        {i18n.t('result.page_summary', { count: page.total, number: i18n.formatNumber(page.total), page: i18n.formatNumber(page.page), pages: i18n.formatNumber(maximum) })}
       </span>
-      <div className="search-results__pagination-actions">
-        <button
-          className="search-results__button"
-          disabled={!hasPrevious}
-          onClick={() => onPageChange(page.page - 1)}
-          type="button"
-        >
-          {i18n.t('common.previous')}
-        </button>
-        <button
-          className="search-results__button"
-          disabled={!hasNext}
-          onClick={() => onPageChange(page.page + 1)}
-          type="button"
-        >
-          {i18n.t('common.next')}
-        </button>
+      <div>
+        <PageButtons disabled={disabled} page={page} onPageChange={onPageChange} />
+        <label className="search-results__jump">
+          {i18n.t('result.page_number')}
+          <input disabled={disabled} type="number" min={1} max={maximum} step={1} value={draft}
+            aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return;
+              event.preventDefault();
+              if (!disabled && !invalid && number !== page.page) onPageChange(number);
+            }}
+          />
+        </label>
+        {invalid && <p className="bcsp-field__error" id={hintId}>{i18n.t('result.page_range', { pages: maximum })}</p>}
       </div>
     </nav>
   );
 }
 
-function ResultsHeader({ kind, page }: { readonly kind: string; readonly page: PageInfoV1 }) {
+export function ChangedFiltersNotice({ formId, changed, disabled }: {
+  readonly formId: string; readonly changed: boolean; readonly disabled: boolean;
+}) {
+  const i18n = useBcspI18n();
+  return (
+    <div className="search-results__changed" data-visible={changed} aria-hidden={!changed}>
+      <span>{i18n.t('result.changed_filters')}</span>
+      <button className="bcsp-action" type="submit" form={formId} disabled={disabled || !changed}>{i18n.t('action.search')}</button>
+    </div>
+  );
+}
+
+function ResultsHeader({ kind, page, onEditFilters, onPageChange, disabled }: PaginationProps & {
+  readonly kind: string;
+  readonly onEditFilters?: (() => void) | undefined;
+}) {
   const i18n = useBcspI18n();
   return (
     <header className="search-results__header">
@@ -685,11 +727,25 @@ function ResultsHeader({ kind, page }: { readonly kind: string; readonly page: P
         <h1 className="search-results__heading">{kind}</h1>
       </div>
       <data className="search-results__count" value={page.total}>{i18n.formatNumber(page.total)}</data>
+      <div className="search-results__header-pages"><PageButtons disabled={disabled} page={page} onPageChange={onPageChange} showPage /></div>
+      {onEditFilters && (
+        <a className="search-results__edit" href="#bcsp-search-filter-title" onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          event.preventDefault();
+          onEditFilters();
+        }}>
+          {i18n.t('result.edit_filters')}
+        </a>
+      )}
     </header>
   );
 }
 
 export function CourseResultsView({
+  filtersChanged = false,
+  searchFormId,
+  searchDisabled = false,
+  onEditFilters,
   expandedSectionDisclosures,
   response,
   onCourseDetail,
@@ -706,7 +762,8 @@ export function CourseResultsView({
     <SharedOpenDoubtContext.Provider value={shared}>
     <section className="search-results" aria-label={i18n.t('result.course_results_label')}>
       <SearchResultsStyles />
-      <ResultsHeader kind={i18n.t('result.course_results')} page={response.page} />
+      <ResultsHeader disabled={searchDisabled} kind={i18n.t('result.course_results')} onEditFilters={onEditFilters} page={response.page} onPageChange={onPageChange} />
+      {searchFormId && <ChangedFiltersNotice formId={searchFormId} changed={filtersChanged} disabled={searchDisabled} />}
       <SharedOpenDoubtNotice reason={shared} />
       {visibleItems.length === 0 ? (
         <p className="search-results__empty">{i18n.t('result.no_courses')}</p>
@@ -725,82 +782,44 @@ export function CourseResultsView({
           ))}
         </div>
       )}
-      <Pagination onPageChange={onPageChange} page={response.page} />
+      <Pagination response={response} disabled={searchDisabled} onPageChange={onPageChange} page={response.page} />
     </section>
     </SharedOpenDoubtContext.Provider>
   );
 }
 
-export function SectionResultsView({
-  response,
-  onCourseDetail,
-  sectionHref,
-  onSectionNavigate,
-  onPageChange,
-}: SectionResultsViewProps) {
-  const i18n = useBcspI18n();
-  const visibleItems = response.items.filter(({ section }) => section.explanation.outcome !== 'NO_MATCH');
-  const shared = sharedOpenDoubt(visibleItems.map(({ section }) => section));
-  return (
-    <SharedOpenDoubtContext.Provider value={shared}>
-    <section className="search-results" aria-label={i18n.t('result.section_results_label')}>
-      <SearchResultsStyles />
-      <ResultsHeader kind={i18n.t('result.section_results')} page={response.page} />
-      <SharedOpenDoubtNotice reason={shared} />
-      {visibleItems.length === 0 ? (
-        <p className="search-results__empty">{i18n.t('result.no_sections')}</p>
-      ) : (
-        <div className="search-results__list">
-          {visibleItems.map((item) => (
-            <article className="search-results__standalone-section" key={formatSectionKey(item.section.section.key)}>
-              <header className="search-results__group-header">
-                <div>
-                  <h2 className="search-results__group-title">
-                    {variantHeadline(item.variant, item.variant.key.group.courseString)}
-                  </h2>
-                  <div className="search-results__identity">
-                    <data
-                      className="search-results__meta"
-                      value={item.variant.key.group.courseString}
-                    >
-                      {item.variant.key.group.courseString}
-                    </data>
-                    <MetaItems items={variantMetaItems(item.variant, i18n, { credits: true })} />
-                  </div>
-                </div>
-                <button
-                  className="search-results__button"
-                  onClick={() => onCourseDetail(item.variant.key.group)}
-                  type="button"
-                >
-                  {i18n.t('result.course_detail')}
-                </button>
-              </header>
-              <SectionResult
-                item={item.section}
-                onSectionNavigate={onSectionNavigate}
-                sectionHref={sectionHref}
-              />
-            </article>
-          ))}
-        </div>
-      )}
-      <Pagination onPageChange={onPageChange} page={response.page} />
-    </section>
-    </SharedOpenDoubtContext.Provider>
-  );
+function namedCode(code: string | null, name: string | null, i18n: BcspI18nRuntime) {
+  return name === null && code !== null ? i18n.t('result.code_value', { code }) : joinParts([code, name], ' · ');
 }
 
 function DetailFields({
   headline,
   variant,
+  sections,
 }: {
   readonly headline: string;
   readonly variant: NormalizedCourseVariantV1;
+  readonly sections: readonly SectionQueryItemV1[];
 }) {
   const i18n = useBcspI18n();
   const title = reported(variant.title);
   const expandedTitle = reported(variant.expandedTitle);
+  const campusNames = new Map<string, Set<string>>();
+  for (const section of sections) {
+    for (const occurrence of section.occurrences) {
+      const code = reported(occurrence.campus);
+      const name = reported(occurrence.campusName);
+      if (code && name && code !== name) {
+        const names = campusNames.get(code) ?? new Set<string>();
+        names.add(name);
+        campusNames.set(code, names);
+      }
+    }
+  }
+  const locations = reported(variant.campusLocations, (codes) => codes.map((code) => {
+    const names = campusNames.get(code);
+    return namedCode(code, names?.size === 1 ? [...names][0]! : null, i18n);
+  }).join(', '));
   const fields: readonly (readonly [string, string | null])[] = [
     [i18n.t('result.title'), title === headline ? null : title],
     [i18n.t('result.expanded_title'), expandedTitle === headline ? null : expandedTitle],
@@ -816,10 +835,10 @@ function DetailFields({
     ],
     [
       i18n.t('result.offering_unit'),
-      joinParts([reported(variant.offeringUnit), reported(variant.offeringUnitTitle)], ' · '),
+      namedCode(reported(variant.offeringUnit), reported(variant.offeringUnitTitle), i18n),
     ],
     [i18n.t('course.core_codes'), reported(variant.coreCodes, (codes) => codes.join(', '))],
-    [i18n.t('result.campus_locations'), reported(variant.campusLocations, (values) => values.join(', '))],
+    [i18n.t('result.campus_locations'), locations],
     [i18n.t('result.synopsis_url'), reported(variant.synopsisUrl)],
   ];
   return (
@@ -879,7 +898,7 @@ export function CourseDetailView({
                   <OutcomeBadge explanation={variant.explanation} />
                 </header>
               ) : null}
-              <DetailFields headline={cardHeadline} variant={variant.variant} />
+              <DetailFields headline={cardHeadline} variant={variant.variant} sections={variant.sections} />
               <SectionDisclosure
                 disclosureId={formatVariantDisclosureId(variant.variant)}
                 expandedSectionDisclosures={expandedSectionDisclosures}
@@ -901,7 +920,7 @@ export function SectionDetailView({ response, sectionHref, onSectionNavigate }: 
   const { section, variant } = response;
   const headline = variantHeadline(variant, variant.key.group.courseString);
   return (
-    <section className="search-results" aria-label={i18n.t('search.section_detail_title')}>
+    <div className="search-results">
       <SearchResultsStyles />
       <article className="search-results__detail">
         <header className="search-results__detail-header">
@@ -913,7 +932,7 @@ export function SectionDetailView({ response, sectionHref, onSectionNavigate }: 
           </div>
           <OutcomeBadge explanation={section.explanation} />
         </header>
-        <DetailFields headline={headline} variant={variant} />
+        <DetailFields headline={headline} variant={variant} sections={[section]} />
         <dl className="search-results__field-list">
           <div className="search-results__field">
             <dt className="search-results__label">{i18n.t('result.section_subtitle')}</dt>
@@ -926,7 +945,7 @@ export function SectionDetailView({ response, sectionHref, onSectionNavigate }: 
           <div className="search-results__field">
             <dt className="search-results__label">{i18n.t('section.exam_code')}</dt>
             <dd className="search-results__value">
-              {formatKnowledge(section.section.examCode, i18n)} · {formatKnowledge(section.section.examCodeText, i18n)}
+              {joinParts([reported(section.section.examCode), reported(section.section.examCodeText)], ' · ') ?? formatKnowledge(section.section.examCode, i18n)}
             </dd>
           </div>
           <div className="search-results__field search-results__field--full-row">
@@ -936,7 +955,7 @@ export function SectionDetailView({ response, sectionHref, onSectionNavigate }: 
             </dd>
           </div>
         </dl>
-        <div className="search-results__live" aria-label={i18n.t('result.live_freshness')}>
+        <div className="search-results__live" role="group" aria-label={i18n.t('result.live_freshness')}>
           <Fact
             label={i18n.t('result.open_state')}
             value={i18n.t(openStateMessageKeys[section.open.state])}
@@ -953,11 +972,12 @@ export function SectionDetailView({ response, sectionHref, onSectionNavigate }: 
           />
         </div>
         <SectionResult
+          heading="h2"
           item={section}
           onSectionNavigate={onSectionNavigate}
           sectionHref={sectionHref}
         />
       </article>
-    </section>
+    </div>
   );
 }

@@ -1,0 +1,67 @@
+{
+  "batch": {
+    "campus": "NB",
+    "term": "<term>"
+  },
+  "catalogContentVersion": 1,
+  "circuit": {
+    "diagnosticRecheckRequired": false,
+    "openedAt": null,
+    "reason": null,
+    "retryAt": null,
+    "state": "CLOSED"
+  },
+  "contractVersion": 1,
+  "counterSnapshot": {
+    "dayTimezone": "America/New_York",
+    "runCounts": {
+      "attempted": 0,
+      "empty": 0,
+      "failed": 0,
+      "succeeded": 0
+    },
+    "rutgersDay": "<date>",
+    "todayCounts": {
+      "attempted": 1,
+      "empty": 0,
+      "failed": 0,
+      "succeeded": 1
+    }
+  },
+  "freshness": {
+    "freshUntil": "<time>",
+    "lastKnownGoodAgeSeconds": "<seconds>",
+    "observedAt": "<time>",
+    "state": "FRESH",
+    "uncertainty": null
+  },
+  "lastBodyChangeAt": "<time>",
+  "lastStateChangeAt": "<time>",
+  "lastValidObservation": {
+    "canonicalSetHash": "a0c29bde6608ccc9a0546b86a49e7d84db0a32a16120a7a7f9926516576373df",
+    "catalogContentVersion": 1,
+    "observationId": "<uuid>",
+    "observationSequence": 1,
+    "observedAt": "<time>",
+    "stateHash": "935684676352a91c35b943e9e5aae80e20bdb2bf3d90199065628cc36adec1fc"
+  },
+  "latestAttempt": {
+    "attemptSequence": 1,
+    "classification": "VALID_APPLIED",
+    "completedAt": "<time>",
+    "failureClass": null,
+    "startedAt": "<time>"
+  },
+  "latestFailure": null,
+  "scheduler": {
+    "activeWatchCount": 0,
+    "actualStartToStartIntervalMilliseconds": null,
+    "failureStreak": 0,
+    "inFlight": false,
+    "lane": "GENERAL",
+    "nextDueAt": null,
+    "requestedEffectiveIntervalSeconds": 30,
+    "requestedGeneralIntervalSeconds": 30,
+    "schedulerLagMilliseconds": 0
+  }
+}

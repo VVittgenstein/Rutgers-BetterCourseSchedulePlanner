@@ -12,6 +12,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+#[cfg(test)]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,18 +48,15 @@ pub(crate) const NOT_READY_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Method {
     Get,
+    ScopedGet,
     Post,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the watch commands of a later phase")
-    )]
     Put,
 }
 
 impl Method {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Get => "GET",
+            Self::Get | Self::ScopedGet => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
         }
@@ -67,7 +65,7 @@ impl Method {
     /// Whether the host treats the request as a state change, which needs
     /// the Origin and the session.
     const fn changes_state(self) -> bool {
-        !matches!(self, Self::Get)
+        matches!(self, Self::Post | Self::Put)
     }
 }
 
@@ -107,6 +105,20 @@ impl Request {
         ))
     }
 
+    pub(crate) fn scoped_get(path: String) -> Self {
+        Self {
+            method: Method::ScopedGet,
+            ..Self::get(path)
+        }
+    }
+
+    pub(crate) fn put_json(path: &str, payload: &impl serde::Serialize) -> Result<Self, CliError> {
+        let mut request = Self::post_json(path, payload)
+            .map_err(|e| CliError::cli(CliErrorCode::Internal, e.to_string()))?;
+        request.method = Method::Put;
+        Ok(request)
+    }
+
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
@@ -119,11 +131,13 @@ impl Request {
             self.method.as_str(),
             self.path
         );
-        if self.method.changes_state() {
+        if !matches!(self.method, Method::Get) {
             head.push_str(&format!("Origin: http://127.0.0.1:{port}\r\n"));
             if let Some(nonce) = nonce {
                 head.push_str(&format!("x-bcsp-session: {nonce}\r\n"));
             }
+        }
+        if self.method.changes_state() {
             head.push_str("Content-Type: application/json\r\n");
             head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
         }
@@ -555,6 +569,26 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
         Self { reach, instance }
     }
 
+    pub(crate) fn set_deadline(&mut self, until: Instant) {
+        self.reach.set_deadline(until);
+    }
+
+    pub(crate) fn instance(&self) -> &LiveInstance {
+        &self.instance
+    }
+
+    pub(crate) fn rediscover(&mut self, progress: &mut Progress<'_>) -> Result<(), CliError> {
+        self.instance = self.find_again(
+            RetryPolicy {
+                same_instance_only: true,
+                wait_ready: Duration::ZERO,
+                resend_after_transport_failure: false,
+            },
+            progress,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn into_instance(self) -> LiveInstance {
         self.instance
     }
@@ -582,58 +616,79 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
         let mut busy_retries = 0_usize;
         let mut found_again = false;
         loop {
-            if request.method.changes_state() && self.instance.nonce().is_none() {
+            progress.check_cancelled()?;
+            if request.method == Method::Put
+                || matches!(
+                    request.path(),
+                    "/api/v1/local/exit" | "/api/v1/local/terms/pull"
+                )
+            {
+                self.instance.require_verified()?;
+            }
+            if !matches!(request.method, Method::Get) && self.instance.nonce().is_none() {
                 self.fetch_session(policy, progress)?;
             }
+            progress.check_cancelled()?;
             let attempt = exchange(
                 self.instance.port(),
                 request,
                 self.instance.nonce(),
                 deadline,
             );
-            let error = match attempt {
-                Ok(response) if response.is_success() => return Ok(response),
-                Ok(response) if matches!(response.status, 403 | 421) && !found_again => {
-                    found_again = true;
-                    progress.note(format_args!(
-                        "the instance refused the request with HTTP {}; finding it again",
-                        response.status
-                    ));
-                    self.instance = self.find_again(policy, progress)?;
-                    continue;
-                }
-                Ok(response) => server_error(request.path(), &response),
-                Err(TransportError::Connection(_) | TransportError::Truncated)
-                    if !found_again && policy.resend_after_transport_failure =>
-                {
-                    found_again = true;
-                    progress.note(format_args!(
-                        "the connection to the instance failed; finding it again"
-                    ));
-                    self.instance = self.find_again(policy, progress)?;
-                    continue;
-                }
-                Err(TransportError::TimedOut) => {
-                    return Err(CliError::cli(
-                        CliErrorCode::InstanceUnreachable,
-                        format!("{} did not answer within --timeout", request.path()),
-                    )
-                    .with_retry_after(2));
-                }
-                Err(error @ (TransportError::Malformed(_) | TransportError::TooLarge)) => {
-                    return Err(CliError::cli(
-                        CliErrorCode::ResponseMalformed,
-                        format!("the answer to {} was refused: {error}", request.path()),
-                    ));
-                }
-                Err(error) => {
-                    return Err(CliError::cli(
-                        CliErrorCode::InstanceUnreachable,
-                        format!("{} failed: {error}", request.path()),
-                    )
-                    .with_retry_after(2));
-                }
-            };
+            let error =
+                match attempt {
+                    Ok(response) if response.is_success() => return Ok(response),
+                    Ok(response)
+                        if request.method == Method::Put
+                            && matches!(response.status, 409 | 503)
+                            && serde_json::from_slice::<
+                                HttpSuccessEnvelope<serde::de::IgnoredAny>,
+                            >(&response.body)
+                            .is_ok() =>
+                    {
+                        return Ok(response);
+                    }
+                    Ok(response) if matches!(response.status, 403 | 421) && !found_again => {
+                        found_again = true;
+                        progress.note(format_args!(
+                            "the instance refused the request with HTTP {}; finding it again",
+                            response.status
+                        ));
+                        self.instance = self.find_again(policy, progress)?;
+                        continue;
+                    }
+                    Ok(response) => server_error(request.path(), &response),
+                    Err(TransportError::Connection(_) | TransportError::Truncated)
+                        if !found_again && policy.resend_after_transport_failure =>
+                    {
+                        found_again = true;
+                        progress.note(format_args!(
+                            "the connection to the instance failed; finding it again"
+                        ));
+                        self.instance = self.find_again(policy, progress)?;
+                        continue;
+                    }
+                    Err(TransportError::TimedOut) => {
+                        return Err(CliError::cli(
+                            CliErrorCode::InstanceUnreachable,
+                            format!("{} did not answer within --timeout", request.path()),
+                        )
+                        .with_retry_after(2));
+                    }
+                    Err(error @ (TransportError::Malformed(_) | TransportError::TooLarge)) => {
+                        return Err(CliError::cli(
+                            CliErrorCode::ResponseMalformed,
+                            format!("the answer to {} was refused: {error}", request.path()),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(CliError::cli(
+                            CliErrorCode::InstanceUnreachable,
+                            format!("{} failed: {error}", request.path()),
+                        )
+                        .with_retry_after(2));
+                    }
+                };
             let (delay, until) = match unavailable_kind(&error) {
                 Unavailable::Busy if busy_retries < BUSY_RETRY_DELAYS.len() => {
                     busy_retries += 1;
@@ -652,7 +707,7 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
                 error.code_name(),
                 delay.as_secs()
             ));
-            thread::sleep(delay);
+            progress.sleep(delay)?;
         }
     }
 
@@ -664,6 +719,7 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
         policy: RetryPolicy,
         progress: &mut Progress<'_>,
     ) -> Result<LiveInstance, CliError> {
+        progress.check_cancelled()?;
         let found = self.reach.find_again(progress)?;
         if policy.same_instance_only && !found.is_same_as(&self.instance) {
             return Err(CliError::cli(
@@ -714,6 +770,18 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
         Ok(())
     }
 
+    pub(crate) fn watch_socket(
+        &mut self,
+        policy: RetryPolicy,
+        deadline: Instant,
+        p: &mut Progress<'_>,
+    ) -> Result<super::ws::Socket, CliError> {
+        p.check_cancelled()?;
+        if self.instance.nonce().is_none() {
+            self.fetch_session(policy, p)?;
+        }
+        super::ws::Socket::connect(&self.instance, deadline, p)
+    }
     /// Sends a GET and decodes the `data` of its answer.
     pub(crate) fn get_data<T: DeserializeOwned>(
         &mut self,
@@ -743,6 +811,39 @@ impl<'reach, 'package> InstanceClient<'reach, 'package> {
         let response = self.send(&request, policy, progress)?;
         success_data(path, &response)
     }
+}
+
+#[cfg(test)]
+fn accept_test(listener: &std::net::TcpListener) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+fn join_fixture<T>(thread: std::thread::JoinHandle<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !thread.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "fixture thread exceeded its deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    thread.join().expect("fixture thread")
 }
 
 #[cfg(test)]
@@ -859,14 +960,31 @@ mod tests {
         assert!(read_response(Cursor::new(unbounded.to_vec()), 10).is_ok());
     }
 
+    struct OneRequest {
+        rx: mpsc::Receiver<String>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+    impl OneRequest {
+        fn recv_timeout(&self, limit: Duration) -> Result<String, mpsc::RecvTimeoutError> {
+            self.rx.recv_timeout(limit)
+        }
+    }
+    impl Drop for OneRequest {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                join_fixture(worker);
+            }
+        }
+    }
+
     /// A one-shot server: hands the raw request to the test and writes
     /// `answer`, then optionally keeps the connection open for `hold`.
-    fn serve_once(answer: &'static [u8], hold: Duration) -> (u16, mpsc::Receiver<String>) {
+    fn serve_once(answer: &'static [u8], hold: Duration) -> (u16, OneRequest) {
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (requests, received) = mpsc::channel();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+        let worker = thread::spawn(move || {
+            let mut stream = accept_test(&listener).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -900,7 +1018,13 @@ mod tests {
             let _ = stream.flush();
             thread::sleep(hold);
         });
-        (port, received)
+        (
+            port,
+            OneRequest {
+                rx: received,
+                worker: Some(worker),
+            },
+        )
     }
 
     const NONCE: &str = "00000000-0000-4000-8000-0000000000aa";
@@ -923,7 +1047,7 @@ mod tests {
         )
         .expect("an answer");
         assert_eq!(response.body, b"{}");
-        let request = requests.recv().unwrap();
+        let request = requests.recv_timeout(Duration::from_secs(8)).unwrap();
         assert!(
             request.starts_with(&format!(
                 "GET /api/v1/local/instance HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
@@ -953,7 +1077,7 @@ mod tests {
         )
         .expect("an answer");
         assert_eq!(response.status, 204);
-        let request = requests.recv().unwrap();
+        let request = requests.recv_timeout(Duration::from_secs(8)).unwrap();
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
         assert!(
             head.contains(&format!("Origin: http://127.0.0.1:{port}")),
@@ -1113,6 +1237,20 @@ mod client_tests {
         .into_bytes()
     }
 
+    const PACKAGE_MARKER: &str = "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP";
+    const WATCH_ID: &str = "00000000-0000-4000-8000-000000001101";
+    const EPISODE_ID: &str = "00000000-0000-4000-8000-000000001102";
+    const ALERT_ID: &str = "00000000-0000-4000-8000-000000001103";
+    fn identified(mut response: Vec<u8>, id: &str) -> Vec<u8> {
+        if let Some(i) = response
+            .windows(PACKAGE_MARKER.len())
+            .position(|w| w == PACKAGE_MARKER.as_bytes())
+        {
+            response[i..i + PACKAGE_MARKER.len()].copy_from_slice(id.as_bytes());
+        }
+        response
+    }
+
     fn instance_answer() -> Vec<u8> {
         instance_answer_as(4242, NONCE)
     }
@@ -1122,7 +1260,7 @@ mod client_tests {
         answer(
             200,
             &format!(
-                r#"{{"protocolVersion":1,"data":{{"contractVersion":1,"mode":"HEADLESS","lifecycle":"RUNNING","release":"{}","pid":{pid},"startedAt":"2026-11-20T00:00:00Z","sessionNonce":"{nonce}","pages":0,"watchConnections":0,"idleExit":null}}}}"#,
+                r#"{{"protocolVersion":1,"data":{{"contractVersion":1,"mode":"HEADLESS","lifecycle":"RUNNING","release":"{}","packageId":"{PACKAGE_MARKER}","watchReceipts":true,"pid":{pid},"startedAt":"2026-11-20T00:00:00Z","sessionNonce":"{nonce}","pages":0,"watchConnections":0,"idleExit":null}}}}"#,
                 env!("CARGO_PKG_VERSION")
             ),
         )
@@ -1149,23 +1287,39 @@ mod client_tests {
     /// A fake instance answering each path from its own queue, in order,
     /// and recording every request's head.
     struct FakeInstance {
+        _dir: tempfile::TempDir,
+        package: CliPackage,
+        worker: Option<thread::JoinHandle<()>>,
         port: u16,
         seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for FakeInstance {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                join_fixture(worker);
+            }
+        }
     }
 
     impl FakeInstance {
         fn serve(script: Vec<(&'static str, Vec<u8>)>) -> Self {
             let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
+            let (dir, package) = package_at(port);
+            let id = package.paths().unwrap().package_id();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let mut queues: HashMap<&'static str, VecDeque<Vec<u8>>> = HashMap::new();
             for (path, response) in script {
-                queues.entry(path).or_default().push_back(response);
+                queues
+                    .entry(path)
+                    .or_default()
+                    .push_back(identified(response, &id));
             }
             let recorded = seen.clone();
-            thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 while queues.values().any(|queue| !queue.is_empty()) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    let Ok(mut stream) = accept_test(&listener) else {
                         return;
                     };
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1187,7 +1341,13 @@ mod client_tests {
                     let _ = stream.flush();
                 }
             });
-            Self { port, seen }
+            Self {
+                port,
+                seen,
+                _dir: dir,
+                package,
+                worker: Some(worker),
+            }
         }
 
         fn requests_to(&self, path: &str) -> Vec<String> {
@@ -1228,7 +1388,7 @@ mod client_tests {
             .unwrap_or(0);
         let mut body = vec![0_u8; length];
         let _ = stream.read_exact(&mut body);
-        head
+        head + &String::from_utf8_lossy(&body)
     }
 
     /// A package whose record names the fake instance.
@@ -1263,9 +1423,870 @@ mod client_tests {
 
     fn progress(sink: &mut Vec<u8>) -> Progress<'_> {
         Progress {
+            stdout: None,
+            cancel: None,
             stderr: sink,
             verbose: true,
         }
+    }
+
+    #[test]
+    fn desired_watch_retries_use_the_correct_receipt_identity_and_cas_snapshot() {
+        use crate::{LOCAL_DESIRED_WATCH_BATCH_PATH as BATCH, LOCAL_DESIRED_WATCH_PATH as SINGLE};
+        use serde_json::{Value, json};
+        let data = |status, value: Value| {
+            answer(
+                status,
+                &json!({"protocolVersion":1,"data":value}).to_string(),
+            )
+        };
+        for (outcome, status, count, exit, batch) in [
+            ("STALE_REVISION", 409, 4, 6, false),
+            ("STALE_GENERATION", 409, 4, 6, true),
+            ("AUTHORITY_FULL", 503, 4, 6, false),
+            ("AUTHORITY_FULL", 503, 4, 6, true),
+            ("LIMIT_EXCEEDED", 409, 1, 4, false),
+            ("MUTATION_ID_CONFLICT", 409, 1, 4, true),
+        ] {
+            let mut script = vec![
+                (LOCAL_INSTANCE_PATH, instance_answer()),
+                (LOCAL_INSTANCE_PATH, instance_answer()),
+            ];
+            let stale = outcome.starts_with("STALE");
+            let path = if batch { BATCH } else { SINGLE };
+            for attempt in 0..count {
+                if stale || attempt == 0 {
+                    script.push((SINGLE,data(200,json!({"contractVersion":1,"authorityGeneration":attempt+1,"entries":[]}))));
+                }
+                script.push((path,data(status,json!({"contractVersion":1,"authorityGeneration":attempt+1,"outcome":outcome,"replayed":false,"committed":null,"state":null}))));
+            }
+            let fake = FakeInstance::serve(script);
+            let package = fake.package.clone();
+            let mut args = vec!["watch", "add", "92026/NB/10001", "--no-start"];
+            if batch {
+                args.push("92026/NB/10002");
+            }
+            let mut out = Vec::new();
+            let actual = crate::run_cli_with(
+                args.into_iter().map(Into::into).collect(),
+                &package,
+                &mut out,
+                &mut Vec::new(),
+            );
+            let doc: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(actual, exit, "{doc}");
+            assert_eq!(doc["error"]["code"], outcome);
+            let requests: Vec<Value> = fake
+                .requests_to(path)
+                .iter()
+                .filter(|r| r.starts_with("PUT "))
+                .map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap())
+                .collect();
+            assert_eq!(requests.len(), count);
+            for (i, request) in requests.iter().enumerate() {
+                let body = &request["payload"];
+                assert_eq!(body["authorityGeneration"], if stale { i + 1 } else { 1 });
+                if i > 0 {
+                    assert_eq!(
+                        body["mutationId"] == requests[i - 1]["payload"]["mutationId"],
+                        !stale
+                    );
+                }
+            }
+            let mut first = requests[0].clone();
+            first["payload"]["mutationId"] = json!("<uuid>");
+            let file = if batch {
+                "request-watch-batch.json"
+            } else {
+                "request-watch-single.json"
+            };
+            crate::cli::golden::assert_matches(file, &crate::cli::golden::pretty(&first));
+        }
+    }
+
+    #[test]
+    fn a_stale_read_does_not_consume_the_retry_budget_of_a_new_mutation_id() {
+        use crate::LOCAL_DESIRED_WATCH_PATH as PATH;
+        use serde_json::{Value, json};
+        let envelope = |status, data: Value| {
+            answer(
+                status,
+                &json!({"protocolVersion":1,"data":data}).to_string(),
+            )
+        };
+        let state = |generation| {
+            envelope(
+                200,
+                json!({"contractVersion":1,"authorityGeneration":generation,"entries":[]}),
+            )
+        };
+        let refused = |status, outcome| {
+            envelope(
+                status,
+                json!({"contractVersion":1,"authorityGeneration":2,"outcome":outcome,"replayed":false}),
+            )
+        };
+        let mut script = vec![
+            (LOCAL_INSTANCE_PATH, instance_answer()),
+            (LOCAL_INSTANCE_PATH, instance_answer()),
+            (PATH, state(1)),
+            (PATH, refused(409, "STALE_GENERATION")),
+            (PATH, state(2)),
+        ];
+        for _ in 0..4 {
+            script.push((PATH, refused(503, "AUTHORITY_FULL")));
+        }
+        let server = FakeInstance::serve(script);
+        let package = server.package.clone();
+        let mut out = Vec::new();
+        let args = ["watch", "add", "92026/NB/10001", "--no-start"]
+            .map(Into::into)
+            .to_vec();
+        assert_eq!(
+            crate::run_cli_with(args, &package, &mut out, &mut Vec::new()),
+            6
+        );
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result["error"]["code"], "AUTHORITY_FULL");
+        assert_eq!(result["data"]["staleRetries"], 1);
+        assert_eq!(result["data"]["authorityFullRetries"], 3);
+        let calls = server.requests_to(PATH);
+        let ids:Vec<_>=calls.iter().filter(|r|r.starts_with("PUT ")).map(|r|{
+            serde_json::from_str::<Value>(r.split_once("\r\n\r\n").unwrap().1).unwrap()["payload"]["mutationId"].clone()
+        }).collect();
+        assert_eq!(ids.len(), 5);
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids[1..].iter().all(|id| id == &ids[1]));
+    }
+
+    #[test]
+    fn diagnostic_requests_use_the_documented_contracts_and_scoped_get_is_authenticated() {
+        for (name, path, arguments) in [
+            (
+                "terms-pull",
+                "/api/v1/local/terms/pull",
+                vec!["terms", "pull", "summer-2026"],
+            ),
+            (
+                "open-target",
+                "/api/v1/open/status",
+                vec!["open", "target", "--term", "fall-2026", "--campus", "nb"],
+            ),
+            (
+                "filters-validate",
+                "/api/v1/query/validate-dynamic-filters",
+                vec![
+                    "filters",
+                    "validate",
+                    "--term",
+                    "92026",
+                    "--campus",
+                    "NB",
+                    "--subject",
+                    "198",
+                ],
+            ),
+            (
+                "service-scoped",
+                "/api/v1/service/status",
+                vec![
+                    "service", "status", "--term", "92026", "--campus", "NB", "--campus", "CM",
+                ],
+            ),
+        ] {
+            let fake = FakeInstance::serve(vec![
+                (LOCAL_INSTANCE_PATH, instance_answer()),
+                (
+                    path,
+                    error_answer(500, "INTERNAL_ERROR", "error.internal_error"),
+                ),
+            ]);
+            let package = fake.package.clone();
+            let mut out = Vec::new();
+            assert_eq!(
+                crate::run_cli_with(
+                    arguments
+                        .into_iter()
+                        .chain(["--no-start"])
+                        .map(Into::into)
+                        .collect(),
+                    &package,
+                    &mut out,
+                    &mut Vec::new()
+                ),
+                1
+            );
+            let requests = fake.seen.lock().unwrap();
+            let request = requests.last().unwrap();
+            assert!(request.contains(&format!("x-bcsp-session: {NONCE}")));
+            if name == "service-scoped" {
+                assert!(request.starts_with("GET /api/v1/service/status?activeTerm=92026&activeCampus=CM&activeCampus=NB HTTP/1.1"));
+            } else {
+                let body: serde_json::Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                crate::cli::golden::assert_matches(
+                    &format!("request-{name}.json"),
+                    &crate::cli::golden::pretty(&body),
+                );
+            }
+        }
+    }
+
+    fn handshake(stream: TcpStream) -> tungstenite::WebSocket<TcpStream> {
+        use tungstenite::handshake::server::{Request as Upgrade, Response as Switching};
+        stream
+            .set_read_timeout(Some(Duration::from_secs(35)))
+            .unwrap();
+        #[expect(
+            clippy::result_large_err,
+            reason = "tungstenite sets the HTTP error type of its server callback"
+        )]
+        let check = |request: &Upgrade, mut response: Switching| {
+            assert_eq!(
+                request.uri().to_string(),
+                format!("/api/v1/watch?session={NONCE}")
+            );
+            let host = request.headers()["host"].to_str().unwrap();
+            assert_eq!(request.headers()["origin"], format!("http://{host}"));
+            assert_eq!(request.headers()["sec-websocket-protocol"], "bcsp.v1");
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", "bcsp.v1".parse().unwrap());
+            Ok(response)
+        };
+        tungstenite::accept_hdr(stream, check).unwrap()
+    }
+
+    #[test]
+    fn episode_control_frames_match_their_contract_and_wait_for_the_receipt_after_pong() {
+        use serde_json::{Value, json};
+        use tungstenite::Message;
+        for (verb, tail) in [
+            ("ack", vec!["92026/NB/10001", "--episode", EPISODE_ID]),
+            ("ack-all", vec!["--all"]),
+            ("resume", vec!["92026/NB/10001", "--episode", EPISODE_ID]),
+            (
+                "dismiss",
+                vec![
+                    "92026/NB/10001",
+                    "--episode",
+                    EPISODE_ID,
+                    "--alert",
+                    ALERT_ID,
+                ],
+            ),
+            ("reset-audible", vec!["92026/NB/10001"]),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (_temp, package) = package_at(listener.local_addr().unwrap().port());
+            let identity = package.paths().unwrap().package_id();
+            let fixture = thread::spawn(move || {
+                let mut http = accept_test(&listener).unwrap();
+                read_request(&mut http);
+                http.write_all(&identified(instance_answer(), &identity))
+                    .unwrap();
+                drop(http);
+                if verb != "ack-all" {
+                    let mut http = accept_test(&listener).unwrap();
+                    read_request(&mut http);
+                    let policy = json!({"notificationMode":"CONTINUOUS","maxAudible":3,"continuousDuration":{"kind":"UNLIMITED"}});
+                    let state = json!({"protocolVersion":1,"data":{"contractVersion":1,"authorityGeneration":1,"entries":[{
+                        "section":{"term":"92026","campus":"NB","index":"10001"},"policy":policy,"revision":1,"materializationEpoch":1,
+                        "materialized":{"authorityGeneration":1,"revision":1,"materializationEpoch":1,"policy":policy,"activeWatchId":WATCH_ID},
+                        "pendingDisarm":false,"blockedOnSlot":false,"failure":null}]}});
+                    http.write_all(&answer(200, &state.to_string())).unwrap();
+                }
+                let mut ws = handshake(accept_test(&listener).unwrap());
+                let subscribe: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                // Control traffic and unrelated broadcasts can arrive before private readiness.
+                ws.send(Message::Pong(
+                    subscribe["messageId"]
+                        .as_str()
+                        .unwrap()
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
+                ))
+                .unwrap();
+                ws.send(Message::text(json!({"protocolVersion":1,"messageId":ALERT_ID,"payload":{"type":"RECEIPT_READY"}}).to_string())).unwrap();
+                if verb == "ack-all" {
+                    ws.get_mut()
+                        .set_read_timeout(Some(Duration::from_millis(120)))
+                        .unwrap();
+                    assert!(
+                        matches!(ws.read(), Err(tungstenite::Error::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+                    );
+                    ws.get_mut()
+                        .set_read_timeout(Some(Duration::from_secs(35)))
+                        .unwrap();
+                }
+                ws.send(Message::text(json!({"protocolVersion":1,"messageId":subscribe["messageId"],"payload":{"type":"RECEIPT_READY"}}).to_string())).unwrap();
+                let mut command: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(subscribe["payload"]["type"], "REQUEST_COMMAND_RECEIPT");
+                assert_eq!(command["messageId"], subscribe["messageId"]);
+                let Message::Ping(token) = ws.read().unwrap() else {
+                    panic!("expected barrier")
+                };
+                ws.send(Message::Pong(token)).unwrap();
+                if verb == "reset-audible" {
+                    thread::sleep(Duration::from_millis(3100));
+                }
+                ws.send(Message::text(json!({"protocolVersion":1,"messageId":command["messageId"],"payload":{"type":"COMMAND_RECEIPT","error":null,"events":[]}}).to_string())).unwrap();
+                command["messageId"] = json!("<uuid>");
+                crate::cli::golden::assert_matches(
+                    &format!("request-watch-{verb}.json"),
+                    &crate::cli::golden::pretty(&command),
+                );
+                assert!(matches!(ws.read(), Ok(Message::Close(_))));
+            });
+            let args = ["watch", if verb == "ack-all" { "ack" } else { verb }]
+                .into_iter()
+                .chain(tail)
+                .chain(["--no-start"])
+                .map(Into::into)
+                .collect();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit = crate::run_cli_with(args, &package, &mut out, &mut err);
+            for bytes in [&out, &err] {
+                assert!(!String::from_utf8_lossy(bytes).contains(NONCE));
+            }
+            join_fixture(fixture);
+            assert_eq!(exit, 0, "{}", String::from_utf8_lossy(&out));
+        }
+    }
+
+    #[test]
+    fn silent_websocket_is_closed_after_25_seconds_even_if_the_instance_is_healthy() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (_temp, package) = package_at(listener.local_addr().unwrap().port());
+        let identity = package.paths().unwrap().package_id();
+        let fixture = thread::spawn(move || {
+            let mut http = accept_test(&listener).unwrap();
+            read_request(&mut http);
+            http.write_all(&identified(instance_answer(), &identity))
+                .unwrap();
+            drop(http);
+            let mut ws = handshake(accept_test(&listener).unwrap());
+            assert!(matches!(ws.read(), Ok(tungstenite::Message::Close(_))));
+            let mut http = accept_test(&listener).unwrap();
+            read_request(&mut http);
+            http.write_all(&identified(instance_answer(), &identity))
+                .unwrap();
+        });
+        let args = [
+            "watch",
+            "events",
+            "--timeout",
+            "32s",
+            "--max-reconnects",
+            "0",
+            "--no-start",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let exit = crate::run_cli_with(args, &package, &mut out, &mut Vec::new());
+        join_fixture(fixture);
+        assert_eq!(exit, 8);
+        assert!(start.elapsed() >= Duration::from_secs(25));
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["data"]["reason"], "CONNECTION_LOST");
+    }
+
+    #[test]
+    fn missing_or_false_receipt_capability_refuses_before_any_upgrade() {
+        for advertised in [None, Some(false)] {
+            let report = instance_answer();
+            let raw = std::str::from_utf8(&report)
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1;
+            let mut envelope: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let fields = envelope["data"].as_object_mut().unwrap();
+            if let Some(value) = advertised {
+                fields.insert("watchReceipts".into(), serde_json::json!(value));
+            } else {
+                fields.remove("watchReceipts");
+            }
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (_temp, package) = package_at(listener.local_addr().unwrap().port());
+            let identity = package.paths().unwrap().package_id();
+            let discovery = listener.try_clone().unwrap();
+            let worker = thread::spawn(move || {
+                let mut http = accept_test(&discovery).unwrap();
+                assert!(read_request(&mut http).starts_with("GET /api/v1/local/instance "));
+                http.write_all(&identified(answer(200, &envelope.to_string()), &identity))
+                    .unwrap();
+            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = crate::run_cli_with(
+                ["watch", "ack", "--all", "--no-start", "--timeout", "1s"]
+                    .map(Into::into)
+                    .to_vec(),
+                &package,
+                &mut out,
+                &mut err,
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(code, 4, "{doc}");
+            assert_eq!(doc["error"]["code"], "RECEIPTS_UNSUPPORTED");
+            join_fixture(worker);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn events_distinguishes_failed_first_handshake_lost_listening_and_malformed_rediscovery() {
+        for (scenario, wanted, exit) in [
+            ("no-upgrade", "INSTANCE_UNREACHABLE", 3),
+            ("lost", "WAIT_INTERRUPTED", 8),
+            ("bad-report", "RESPONSE_MALFORMED", 1),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (_dir, package) = package_at(listener.local_addr().unwrap().port());
+            let id = package.paths().unwrap().package_id();
+            let worker = thread::spawn(move || {
+                let mut http = accept_test(&listener).unwrap();
+                read_request(&mut http);
+                http.write_all(&identified(instance_answer(), &id)).unwrap();
+                drop(http);
+                let stream = accept_test(&listener).unwrap();
+                if scenario == "no-upgrade" {
+                    thread::sleep(Duration::from_millis(1100));
+                    drop(stream);
+                    return;
+                }
+                let mut ws = handshake(stream);
+                ws.close(None).unwrap();
+                drop(ws);
+                let mut http = accept_test(&listener).unwrap();
+                read_request(&mut http);
+                http.write_all(&if scenario == "bad-report" {
+                    answer(200, "{")
+                } else {
+                    identified(instance_answer(), &id)
+                })
+                .unwrap();
+            });
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = crate::run_cli_with(
+                ["watch", "events", "--timeout", "1s", "--no-start"]
+                    .map(Into::into)
+                    .to_vec(),
+                &package,
+                &mut out,
+                &mut err,
+            );
+            join_fixture(worker);
+            let line = std::str::from_utf8(&out).unwrap().lines().last().unwrap();
+            let doc: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(code, exit, "{doc}");
+            assert_eq!(doc["error"]["code"], wanted);
+            assert!(!String::from_utf8_lossy(&out).contains(NONCE));
+            assert!(err.is_empty());
+        }
+    }
+
+    #[test]
+    fn read_only_events_uses_bootstrap_on_first_upgrade_and_after_rediscovery() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (_dir, package) = package_at(listener.local_addr().unwrap().port());
+        let worker = thread::spawn(move || {
+            for attempt in 0..2 {
+                for (path, response) in [
+                    (LOCAL_INSTANCE_PATH, answer(404, "missing")),
+                    ("/", answer(200, "<html>")),
+                    (
+                        LOCAL_BOOTSTRAP_PATH,
+                        answer(
+                            200,
+                            &serde_json::json!({"protocolVersion":1,"data":{"sessionNonce":NONCE}})
+                                .to_string(),
+                        ),
+                    ),
+                ] {
+                    let mut stream = accept_test(&listener).unwrap();
+                    assert!(read_request(&mut stream).starts_with(&format!("GET {path} ")));
+                    stream.write_all(&response).unwrap();
+                }
+                let mut ws = handshake(accept_test(&listener).unwrap());
+                if attempt == 0 {
+                    ws.close(None).unwrap();
+                } else {
+                    assert!(matches!(ws.read().unwrap(), tungstenite::Message::Close(_)));
+                }
+            }
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = crate::run_cli_with(
+            ["watch", "events", "--timeout", "3s", "--no-start"]
+                .map(Into::into)
+                .to_vec(),
+            &package,
+            &mut out,
+            &mut err,
+        );
+        join_fixture(worker);
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains(NONCE));
+        assert!(err.is_empty());
+        let doc: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(exit, 0, "{doc}");
+        assert_eq!(doc["data"]["reconnects"], 1);
+        assert_eq!(
+            doc["meta"]["warnings"][0]["code"],
+            "INSTANCE_RELEASE_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn bootstrap_transport_loss_during_reconnect_is_an_interruption() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (_dir, package) = package_at(listener.local_addr().unwrap().port());
+        let worker = thread::spawn(move || {
+            let respond = |path: &str, bytes: Option<Vec<u8>>| {
+                let mut stream = accept_test(&listener).unwrap();
+                assert!(read_request(&mut stream).starts_with(&format!("GET {path} ")));
+                if let Some(bytes) = bytes {
+                    stream.write_all(&bytes).unwrap();
+                }
+            };
+            let discover = || {
+                respond(LOCAL_INSTANCE_PATH, Some(answer(404, "missing")));
+                respond("/", Some(answer(200, "<html>")));
+            };
+            discover();
+            respond(
+                LOCAL_BOOTSTRAP_PATH,
+                Some(answer(
+                    200,
+                    &serde_json::json!({"protocolVersion":1,"data":{"sessionNonce":NONCE}})
+                        .to_string(),
+                )),
+            );
+            let mut ws = handshake(accept_test(&listener).unwrap());
+            ws.close(None).unwrap();
+            drop(ws);
+            discover();
+            respond(LOCAL_BOOTSTRAP_PATH, None);
+            discover();
+            respond(LOCAL_BOOTSTRAP_PATH, None);
+            discover();
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = crate::run_cli_with(
+            [
+                "watch",
+                "events",
+                "--timeout",
+                "8s",
+                "--max-reconnects",
+                "1",
+                "--no-start",
+            ]
+            .map(Into::into)
+            .to_vec(),
+            &package,
+            &mut out,
+            &mut err,
+        );
+        join_fixture(worker);
+        let raw = String::from_utf8(out).unwrap();
+        assert!(!raw.contains(NONCE));
+        assert!(err.is_empty());
+        let doc: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(exit, 8, "{doc}");
+        assert_eq!(doc["data"]["reason"], "CONNECTION_LOST");
+    }
+
+    #[test]
+    fn term_pull_rejects_other_versions_and_unknown_dispositions() {
+        for (version, outcome) in [(2, "ENQUEUED"), (1, "SCHEDULED")] {
+            let data = serde_json::json!({"protocolVersion":1,"data":{"contractVersion":version,"term":"72026","disposition":outcome,"targetCount":1}});
+            let fake = FakeInstance::serve(vec![
+                (LOCAL_INSTANCE_PATH, instance_answer()),
+                ("/api/v1/local/terms/pull", answer(200, &data.to_string())),
+            ]);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit = crate::run_cli_with(
+                ["terms", "pull", "72026", "--no-start"]
+                    .map(Into::into)
+                    .to_vec(),
+                &fake.package,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(exit, 1);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap()["error"]["code"],
+                "RESPONSE_MALFORMED"
+            );
+        }
+    }
+
+    #[test]
+    fn no_session_nonce_appears_in_any_golden() {
+        for entry in std::fs::read_dir(crate::cli::golden::path("")).unwrap() {
+            let path = entry.unwrap().path();
+            let data = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !data.contains(NONCE) && !data.contains(LEGACY_NONCE),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_watch_list_can_read_an_older_authority_without_guessing_its_audience() {
+        let state = serde_json::json!({"contractVersion":1,"authorityGeneration":7,"entries":[]});
+        let peer = FakeInstance::serve(vec![
+            (LOCAL_INSTANCE_PATH, answer(404, "missing")),
+            ("/", answer(200, "<html>")),
+            (
+                crate::LOCAL_DESIRED_WATCH_PATH,
+                answer(
+                    200,
+                    &serde_json::json!({"protocolVersion":1,"data":state}).to_string(),
+                ),
+            ),
+            (LOCAL_INSTANCE_PATH, answer(404, "missing")),
+            ("/", answer(200, "<html>")),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = crate::run_cli_with(
+            ["watch", "list", "--no-start"].map(Into::into).to_vec(),
+            &peer.package,
+            &mut out,
+            &mut err,
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(code, 0, "{doc}");
+        assert_eq!(doc["data"]["authorityGeneration"], 7);
+        assert!(doc["data"]["watchConnections"].is_null());
+        assert_eq!(
+            doc["meta"]["warnings"][0]["code"],
+            "INSTANCE_RELEASE_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn a_replaced_instance_discovered_during_a_watch_edit_receives_no_put() {
+        let foreign = identified(instance_answer(), &"f".repeat(64));
+        let state = serde_json::json!({"protocolVersion":1,"data":{"contractVersion":1,"authorityGeneration":1,"entries":[]}});
+        let peer = FakeInstance::serve(vec![
+            (LOCAL_INSTANCE_PATH, instance_answer()),
+            (
+                crate::LOCAL_DESIRED_WATCH_PATH,
+                answer(200, &state.to_string()),
+            ),
+            (LOCAL_INSTANCE_PATH, foreign),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = crate::run_cli_with(
+            ["watch", "add", "92026/NB/10002", "--no-start"]
+                .map(Into::into)
+                .to_vec(),
+            &peer.package,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, 3);
+        assert!(
+            peer.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.starts_with("GET "))
+        );
+    }
+
+    #[test]
+    fn an_unverified_legacy_instance_accepts_reads_but_no_durable_commands() {
+        let mut legacy = String::from_utf8(instance_answer()).unwrap();
+        let (_, body) = legacy.split_once("\r\n\r\n").unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(body).unwrap();
+        json["data"].as_object_mut().unwrap().remove("packageId");
+        legacy = json.to_string();
+        let commands = [
+            vec!["instance", "status"],
+            vec!["watch", "add", "92026/NB/12345", "--no-start"],
+            vec!["watch", "remove", "92026/NB/12345", "--no-start"],
+            vec!["instance", "stop", "--force"],
+            vec!["terms", "pull", "72026", "--no-start"],
+            vec!["watch", "ack", "--all", "--no-start"],
+            vec![
+                "watch",
+                "dismiss",
+                "current/NB/12345",
+                "--episode",
+                EPISODE_ID,
+                "--alert",
+                ALERT_ID,
+                "--no-start",
+            ],
+            vec![
+                "watch",
+                "resume",
+                "current/NB/12345",
+                "--episode",
+                EPISODE_ID,
+                "--no-start",
+            ],
+            vec!["watch", "reset-audible", "current/NB/12345", "--no-start"],
+            vec![
+                "watch",
+                "wait",
+                "current/NB/12345",
+                "--remove-added",
+                "--no-start",
+            ],
+        ];
+        let peer = FakeInstance::serve(
+            commands
+                .iter()
+                .map(|_| (LOCAL_INSTANCE_PATH, answer(200, &legacy)))
+                .collect(),
+        );
+        for (i, args) in commands.into_iter().enumerate() {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit = crate::run_cli_with(
+                args.into_iter().map(Into::into).collect(),
+                &peer.package,
+                &mut out,
+                &mut err,
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            if i == 0 {
+                assert_eq!(exit, 0);
+                assert_eq!(
+                    doc["meta"]["warnings"][0]["code"],
+                    "INSTANCE_RELEASE_MISMATCH"
+                );
+            } else {
+                assert_eq!(doc["error"]["code"], "INSTANCE_PACKAGE_UNVERIFIED");
+                assert_eq!(exit, 3);
+            }
+            assert!(!String::from_utf8_lossy(&out).contains(NONCE));
+        }
+        assert!(
+            peer.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.starts_with("GET /api/v1/local/instance "))
+        );
+    }
+
+    #[test]
+    fn cancellation_during_http_retry_wait_prevents_the_retry() {
+        let fake = FakeInstance::serve(vec![
+            (LOCAL_INSTANCE_PATH, instance_answer()),
+            (
+                TEST_PATH,
+                error_answer(503, "STORAGE_BUSY", "local.error.storage_busy"),
+            ),
+        ]);
+        let mut reach =
+            Reach::new(&fake.package, Instant::now() + Duration::from_secs(5), None).unwrap();
+        let found = found(&reach);
+        let mut client = InstanceClient::new(&mut reach, found);
+        let since = Instant::now();
+        let cancel = || since.elapsed() > Duration::from_millis(100);
+        let mut sink = Vec::new();
+        let mut p = progress(&mut sink);
+        p.cancel = Some(&cancel);
+        let error = client
+            .send(&Request::get(TEST_PATH), policy(Duration::ZERO), &mut p)
+            .unwrap_err();
+        assert_eq!(error.interruption_reason(), Some("INTERRUPTED"));
+        assert!(since.elapsed() < Duration::from_secs(1));
+        assert_eq!(fake.requests_to(TEST_PATH).len(), 1);
+    }
+
+    #[test]
+    fn service_status_declares_and_returns_the_discovery_barrier_error() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bcsp-contracts/tests/golden/service-status-v2.json");
+        let status: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(fixture).unwrap()).unwrap();
+        let peer = FakeInstance::serve(vec![
+            (LOCAL_INSTANCE_PATH, instance_answer()),
+            (
+                bcsp_application::PRODUCT_SERVICE_STATUS_PATH,
+                answer(
+                    200,
+                    &serde_json::json!({"protocolVersion":1,"data":status}).to_string(),
+                ),
+            ),
+            (
+                bcsp_application::PRODUCT_CATALOG_DISCOVERY_PATH,
+                error_answer(503, "UPSTREAM_UNAVAILABLE", "error.upstream_unavailable"),
+            ),
+        ]);
+        let run = |args: &[&str]| {
+            let mut bytes = Vec::new();
+            let code = crate::run_cli_with(
+                args.iter().map(std::ffi::OsString::from).collect(),
+                &peer.package,
+                &mut bytes,
+                &mut Vec::new(),
+            );
+            (
+                code,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+        let (code, error) = run(&[
+            "service",
+            "status",
+            "--term",
+            "92026",
+            "--timeout",
+            "1s",
+            "--no-start",
+        ]);
+        assert_eq!(code, 6, "{error}");
+        assert_eq!(error["error"]["code"], "UPSTREAM_UNAVAILABLE");
+        let (code, describe) = run(&["describe"]);
+        assert_eq!(code, 0);
+        let command = describe["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["path"] == "service status")
+            .unwrap();
+        assert!(
+            command["errorCodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["code"] == "UPSTREAM_UNAVAILABLE" && e["codeSet"] == "SHARED")
+        );
+        assert!(
+            describe["data"]["errorCodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["code"] == "UPSTREAM_UNAVAILABLE" && e["exitCode"] == 6)
+        );
     }
 
     #[test]
@@ -1278,7 +2299,7 @@ mod client_tests {
             ),
             (TEST_PATH, data_answer()),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1311,7 +2332,7 @@ mod client_tests {
                 error_answer(503, "UPSTREAM_UNAVAILABLE", "error.upstream_unavailable"),
             ),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach = Reach::new(
             &package,
             Instant::now() + Duration::from_millis(2_500),
@@ -1350,7 +2371,7 @@ mod client_tests {
                 error_answer(503, "CATALOG_NOT_READY", "error.catalog_not_ready"),
             ),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1398,7 +2419,7 @@ mod client_tests {
             ),
             (TEST_PATH, data_answer()),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1430,7 +2451,7 @@ mod client_tests {
                 error_answer(403, "MALFORMED_REQUEST", "error.malformed_request"),
             ),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1479,7 +2500,7 @@ mod client_tests {
     #[test]
     fn a_request_bound_to_its_instance_is_not_repeated_to_another() {
         let fake = taken_over(None);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1506,7 +2527,7 @@ mod client_tests {
     #[test]
     fn an_unbound_request_goes_to_whichever_instance_serves_the_package_now() {
         let fake = taken_over(Some(data_answer()));
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1544,9 +2565,9 @@ mod client_tests {
                     ),
                 ),
             ),
-            ("/api/v1/local/exit", answer(204, "")),
+            ("/api/v1/query/courses", answer(200, "")),
         ]);
-        let (_temp, package) = package_at(fake.port);
+        let package = fake.package.clone();
         let mut reach =
             Reach::new(&package, Instant::now() + Duration::from_secs(30), None).unwrap();
         let instance = found(&reach);
@@ -1559,16 +2580,16 @@ mod client_tests {
         let mut notes = Vec::new();
         let response = client
             .send(
-                &Request::post("/api/v1/local/exit", Vec::new()),
+                &Request::post("/api/v1/query/courses", Vec::new()),
                 policy(Duration::ZERO),
                 &mut progress(&mut notes),
             )
             .unwrap();
-        assert_eq!(response.status, 204);
+        assert_eq!(response.status, 200);
         let bootstrap = fake.requests_to(LOCAL_BOOTSTRAP_PATH);
         assert_eq!(bootstrap.len(), 1);
         assert!(!bootstrap[0].to_ascii_lowercase().contains("x-bcsp-session"));
-        let exit = fake.requests_to("/api/v1/local/exit");
+        let exit = fake.requests_to("/api/v1/query/courses");
         assert_eq!(exit.len(), 1);
         assert!(
             exit[0].contains(&format!("x-bcsp-session: {LEGACY_NONCE}")),

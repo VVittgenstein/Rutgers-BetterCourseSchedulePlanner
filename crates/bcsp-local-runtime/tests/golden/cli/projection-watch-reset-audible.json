@@ -1,0 +1,17 @@
+{
+  "accepted": true,
+  "events": [
+    {
+      "audibleCount": 0,
+      "episodeId": "<uuid>",
+      "section": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "<term>"
+      },
+      "state": "TIMED_OUT",
+      "type": "EPISODE_UPDATED",
+      "watchId": "<uuid>"
+    }
+  ]
+}

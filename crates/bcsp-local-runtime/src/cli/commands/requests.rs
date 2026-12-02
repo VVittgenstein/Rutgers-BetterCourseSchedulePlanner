@@ -539,3 +539,23 @@ fn current_and_next_are_read_from_the_term_window() {
         "02027/CM/00001"
     );
 }
+
+#[test]
+fn both_location_modes_reach_the_filter_contract() {
+    for (words, wire) in [
+        (vec!["--location-mode", "ANY_MEETING"], "ANY_MEETING"),
+        (
+            vec!["--location-mode", "all-required-meetings"],
+            "ALL_REQUIRED_MEETINGS",
+        ),
+        (vec![], "ANY_MEETING"),
+    ] {
+        let mut input = vec!["courses", "search", "--term", "92026", "--location", "CAC"];
+        input.extend(words);
+        let request = course_request(&input);
+        assert_eq!(
+            request["filters"]["values"]["meetingLocations"]["mode"], wire,
+            "{request}"
+        );
+    }
+}

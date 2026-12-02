@@ -39,7 +39,8 @@ function describeRelaxation(relaxation: Relaxation): string {
 
 describe('empty-result diagnosis relaxations', () => {
   it('returns no relaxation for neutral values', () => {
-    expect(activeRelaxations({ ...createNeutralFilterState(TERM), campuses: ['NB'] })).toEqual([]);
+    const neutral: FilterStateV1 = { ...createNeutralFilterState(TERM), campuses: ['NB'] };
+    expect(activeRelaxations(neutral)).toEqual([]);
   });
 
   it('orders the P1 candidates by priority and caps them at MAX_DIAGNOSIS_PROBES', () => {
@@ -92,7 +93,7 @@ describe('empty-result diagnosis relaxations', () => {
   });
 
   it('never relaxes term or campuses and places keywords and subjects last', () => {
-    const relaxations = activeRelaxations({
+    const filters: FilterStateV1 = {
       ...createNeutralFilterState(TERM),
       campuses: ['NB'],
       keywords: ['data'],
@@ -104,7 +105,8 @@ describe('empty-result diagnosis relaxations', () => {
       examCodes: ['A'],
       availability: [{ weekday: 'MONDAY', startMinute: 540, endMinute: 600 }],
       sectionIndexes: ['12345'],
-    });
+    };
+    const relaxations = activeRelaxations(filters);
     expect(relaxations.map(describeRelaxation)).toEqual([
       'CLEAR_FIELD:availability',
       'CLEAR_FIELD:meetingLocations',

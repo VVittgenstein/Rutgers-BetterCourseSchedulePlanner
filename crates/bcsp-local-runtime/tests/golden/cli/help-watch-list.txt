@@ -1,0 +1,98 @@
+RBCSP.exe watch list [options]
+
+List desired watches and their current physical state.
+
+A legacy instance can omit its audience count. watchConnections is then null,
+and the reason WATCH_CONNECTION_COUNT_UNKNOWN marks each unverified entry.
+
+Options:
+  --include-removed  Include records with a null policy.
+
+Global options:
+  --view summary|full       summary keeps the fields a caller needs, every
+                            open-status time included; full prints the
+                            instance's data unchanged. One of summary, full.
+                            Default summary.
+  --timeout DURATION        The longest the whole command may take, including
+                            starting an instance and waiting for it. Default
+                            100s. From 1s to 24h.
+  --no-start                Fail with INSTANCE_NOT_RUNNING instead of starting
+                            an instance when none is running.
+  --start-timeout DURATION  How long to wait for an instance this command
+                            starts to answer. --timeout still bounds the whole
+                            command. Default 60s. From 1s to 24h.
+  --wait-ready DURATION     How long to keep asking, every 2 seconds, while the
+                            instance is still listing the terms and campuses
+                            Rutgers offers or preparing the course data a
+                            command needs. A term the instance prepares only
+                            once it is pulled in the page is not waited for.
+                            --timeout still bounds the whole command. Default
+                            30s. From 0s to 24h.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
+  --pretty                  Indent the JSON document.
+  --utf8                    Write characters outside ASCII as UTF-8 instead of
+                            \uXXXX escapes.
+  --verbose                 Write progress notes to stderr. Their text is not
+                            part of the interface.
+
+Output:
+  Authority generation, read time, audience count and entries with state,
+  reason and failure. Full includes each materialization stamp.
+
+Maps to:
+  - GET /api/v1/local/desired-watch
+  - GET /api/v1/local/instance
+
+Examples:
+  RBCSP.exe watch list --include-removed
+
+Error codes:
+  USAGE_ERROR                 Exit 2. Correct the argument named in details and
+                              repeat the command; RBCSP.exe help <command>
+                              lists every option.
+  INSTANCE_NOT_RUNNING        Exit 3. No instance is running and --no-start was
+                              given; run RBCSP.exe instance start, or repeat
+                              the command without --no-start.
+  INSTANCE_START_FAILED       Exit 3. The headless instance could not be
+                              launched through powershell.exe; start RBCSP.exe
+                              yourself, or run RBCSP.exe serve --headless as a
+                              background job, then repeat the command.
+  INSTANCE_START_TIMEOUT      Exit 3. The instance did not answer before the
+                              start timeout and may still be starting; run
+                              RBCSP.exe instance status after
+                              retryAfterSeconds, or repeat the command with a
+                              longer --start-timeout.
+  INSTANCE_UNREACHABLE        Exit 3. The instance stopped answering; run
+                              RBCSP.exe instance status, then repeat the
+                              command.
+  INSTANCE_EXITED             Exit 3. The instance exited while the command
+                              ran; repeat the command, which starts a new
+                              instance unless --no-start is given.
+  MALFORMED_REQUEST (shared)  Exit 4. HTTP 400 is exit 4 and requires
+                              correcting the request. HTTP 403 or 421
+                              persisting after rediscovery is exit 3 and can be
+                              retried.
+  RESPONSE_MALFORMED          Exit 1. The instance answered in a form this
+                              RBCSP.exe cannot decode, which happens when
+                              RBCSP.exe was replaced while an older instance
+                              kept running; run RBCSP.exe instance stop, or end
+                              the RBCSP process if that fails too, then repeat
+                              the command.
+  OUTPUT_TOO_LARGE            Exit 4. The result is larger than --max-bytes;
+                              repeat the command with a larger --max-bytes, or
+                              ask for less: a smaller --page-size or --limit,
+                              or the summary view.
+  INTERNAL                    Exit 1. The command line failed unexpectedly;
+                              report message together with the output of
+                              RBCSP.exe version.
+  STORAGE_BUSY (local)        Exit 6. The data folder is busy with another
+                              write; wait retryAfterSeconds and repeat the
+                              command.
+  INTERNAL_ERROR (local)      Exit 1. The instance failed while answering;
+                              repeat the command once, and report the traceId
+                              if it fails again.

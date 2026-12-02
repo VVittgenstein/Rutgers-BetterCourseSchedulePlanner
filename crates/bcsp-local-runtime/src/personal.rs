@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bcsp_application::{
     PREPARED_REQUEST_ADMISSION_WAIT, PreparedQueryService, PreparedServingBinding,
     PreparedServingError, PreparedServingRegistry, PreparedServingSnapshot, ServiceStatusRegistry,
-    SessionNonce, SharedQueryService, SharedWatchSocket, TargetRefreshDemand, is_product_campus,
-    product_target_keys, product_term_publication,
+    SessionNonce, SharedWatchSocket, TargetRefreshDemand, is_product_campus, product_target_keys,
+    product_term_publication,
 };
 use bcsp_contracts::{
     ContractDecodeError, FilterFieldId, FilterRequestV1, HttpRequestEnvelope, HttpSuccessEnvelope,
@@ -20,7 +20,6 @@ use bcsp_local_user_state::{
     SavedViewReviewReason, SavedViewRevision, SettingsRevision, UnixMillis, UserStateRevision,
     WalCheckpointMode,
 };
-use bcsp_operational_storage::OperationalStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
@@ -40,13 +39,14 @@ struct PendingLocalUserDataReset {
 }
 
 pub struct PersonalSurface {
+    clock: fn() -> OffsetDateTime,
     database: Arc<Mutex<LocalPrimaryDatabase>>,
     mutation_store: Arc<Mutex<PersonalStateStore>>,
     watch: Arc<SharedWatchSocket>,
     pending_reset: Mutex<Option<PendingLocalUserDataReset>>,
     target_refresh_demand: TargetRefreshDemand,
     service_status: Option<Arc<ServiceStatusRegistry>>,
-    prepared_serving: Option<Arc<PreparedServingRegistry>>,
+    prepared_serving: Arc<PreparedServingRegistry>,
     prepared_admission_wait: Duration,
     desired_watch: Option<Arc<DesiredWatchCoordinator>>,
 }
@@ -56,18 +56,25 @@ impl PersonalSurface {
         database: Arc<Mutex<LocalPrimaryDatabase>>,
         mutation_store: PersonalStateStore,
         watch: Arc<SharedWatchSocket>,
+        prepared_serving: Arc<PreparedServingRegistry>,
     ) -> Self {
         Self {
+            clock: OffsetDateTime::now_utc,
             database,
             mutation_store: Arc::new(Mutex::new(mutation_store)),
             watch,
             pending_reset: Mutex::new(None),
             target_refresh_demand: TargetRefreshDemand::default(),
             service_status: None,
-            prepared_serving: None,
+            prepared_serving,
             prepared_admission_wait: PREPARED_REQUEST_ADMISSION_WAIT,
             desired_watch: None,
         }
+    }
+
+    pub(crate) fn with_clock(mut self, clock: fn() -> OffsetDateTime) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Replaces how long a personal read waits for a committed prepared
@@ -108,11 +115,6 @@ impl PersonalSurface {
         self
     }
 
-    pub fn with_prepared_serving(mut self, prepared: Arc<PreparedServingRegistry>) -> Self {
-        self.prepared_serving = Some(prepared);
-        self
-    }
-
     fn coordinator(&self) -> Result<&DesiredWatchCoordinator, LocalSurfaceFailure> {
         self.desired_watch
             .as_deref()
@@ -128,28 +130,15 @@ impl PersonalSurface {
     /// find the primary mutex held by the very request waiting on it. Keep
     /// the order when adding a caller; the runtime integration test probes
     /// the mutex while a bootstrap is parked here.
-    fn prepared_snapshot(&self) -> Result<Option<PreparedServingBinding>, LocalSurfaceFailure> {
-        match self.prepared_serving.as_ref() {
-            // Legacy projection remains available only to isolated fixtures
-            // that deliberately construct PersonalSurface without the
-            // production prepared-serving registry.
-            None => Ok(None),
-            Some(registry) => registry
-                .snapshot_within(self.prepared_admission_wait)
-                .map(Some)
-                .map_err(|error| match error {
-                    // The barrier outlasted the wait: the request is fine,
-                    // the surface is momentarily busy, and the page should
-                    // retry shortly rather than report a bug.
-                    PreparedServingError::SnapshotRebuilding => {
-                        LocalSurfaceFailure::service_unavailable(LocalApiErrorCode::StorageBusy)
-                    }
-                    // A configured-but-failing registry must never silently
-                    // fall back to a full Catalog projection while holding
-                    // the LocalPrimaryDatabase mutex.
-                    _ => LocalSurfaceFailure::internal(LocalApiErrorCode::InternalError),
-                }),
-        }
+    fn prepared_snapshot(&self) -> Result<PreparedServingBinding, LocalSurfaceFailure> {
+        self.prepared_serving
+            .snapshot_within(self.prepared_admission_wait)
+            .map_err(|error| match error {
+                PreparedServingError::SnapshotRebuilding => {
+                    LocalSurfaceFailure::service_unavailable(LocalApiErrorCode::StorageBusy)
+                }
+                _ => LocalSurfaceFailure::internal(LocalApiErrorCode::InternalError),
+            })
     }
 
     fn with_store<T>(
@@ -183,6 +172,53 @@ impl PersonalSurface {
     }
 }
 
+impl PersonalSurface {
+    /// One desired-watch compare-and-swap, followed immediately by a
+    /// reconcile, so the response describes what is actually running rather
+    /// than what was asked for.
+    fn write_desired(
+        &self,
+        body: &[u8],
+        original_revisions: bool,
+    ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
+        let mutation: DesiredWatchMutationV1 = decode_payload(body)?;
+        if mutation.contract_version != LOCAL_DESIRED_WATCH_CONTRACT_VERSION {
+            return Err(LocalSurfaceFailure::bad_request(
+                LocalApiErrorCode::UnsupportedProtocolVersion,
+            ));
+        }
+        let result = self
+            .coordinator()?
+            .submit_with_revisions(&mutation, original_revisions)
+            .map_err(map_coordinator_error)?;
+        Ok(LocalSurfaceOutcome {
+            status: result.outcome.http_status(),
+            body: encode_watch_result(&result, original_revisions)?,
+        })
+    }
+
+    fn write_desired_batch(
+        &self,
+        body: &[u8],
+        original_revisions: bool,
+    ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
+        let mutation: DesiredWatchBatchMutationV1 = decode_payload(body)?;
+        if mutation.contract_version != LOCAL_DESIRED_WATCH_CONTRACT_VERSION {
+            return Err(LocalSurfaceFailure::bad_request(
+                LocalApiErrorCode::UnsupportedProtocolVersion,
+            ));
+        }
+        let result = self
+            .coordinator()?
+            .submit_batch_with_revisions(&mutation, original_revisions)
+            .map_err(map_coordinator_error)?;
+        Ok(LocalSurfaceOutcome {
+            status: result.outcome.http_status(),
+            body: encode_watch_result(&result, original_revisions)?,
+        })
+    }
+}
+
 impl LocalSurfaceState for PersonalSurface {
     fn bootstrap(&self, nonce: &SessionNonce) -> Result<Vec<u8>, LocalSurfaceFailure> {
         #[derive(Serialize)]
@@ -194,7 +230,7 @@ impl LocalSurfaceState for PersonalSurface {
         }
 
         let prepared = self.prepared_snapshot()?;
-        let mut database = self.lock_database()?;
+        let database = self.lock_database()?;
         let mut state = database
             .personal()
             .snapshot(PageRequest::DEFAULT)
@@ -205,31 +241,20 @@ impl LocalSurfaceState for PersonalSurface {
             .map_err(map_personal_error)?;
         let raw_snapshots = load_saved_view_raw_snapshots(database.personal(), &state.saved_views)
             .map_err(map_personal_error)?;
-        if let Some(prepared) = prepared.as_deref() {
-            drop(database);
-            project_prepared_current_filter_compatibility(
-                prepared,
-                &mut state.current_filters,
-                current_raw.as_ref(),
-            );
-            project_prepared_saved_view_dynamic_compatibility(
-                prepared,
-                &mut state.saved_views,
-                &raw_snapshots,
-            );
-        } else {
-            project_legacy_current_filter_compatibility(
-                database.operational_mut(),
-                &mut state.current_filters,
-                current_raw.as_ref(),
-            );
-            project_legacy_saved_view_dynamic_compatibility(
-                database.operational_mut(),
-                &mut state.saved_views,
-                &raw_snapshots,
-            );
-            drop(database);
-        }
+        drop(database);
+        let now = (self.clock)();
+        project_prepared_current_filter_compatibility(
+            &prepared,
+            &mut state.current_filters,
+            current_raw.as_ref(),
+            now,
+        );
+        project_prepared_saved_view_dynamic_compatibility(
+            &prepared,
+            &mut state.saved_views,
+            &raw_snapshots,
+            now,
+        );
         state.active_watch_count = u8::try_from(self.watch.total_active_watch_count())
             .unwrap_or(crate::LOCAL_MAX_ACTIVE_WATCHES);
         encode(&Bootstrap {
@@ -252,44 +277,27 @@ impl LocalSurfaceState for PersonalSurface {
         encode(&state)
     }
 
-    /// One desired-watch compare-and-swap, followed immediately by a
-    /// reconcile, so the response describes what is actually running rather
-    /// than what was asked for.
     fn put_desired_watch(&self, body: &[u8]) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
-        let mutation: DesiredWatchMutationV1 = decode_payload(body)?;
-        if mutation.contract_version != LOCAL_DESIRED_WATCH_CONTRACT_VERSION {
-            return Err(LocalSurfaceFailure::bad_request(
-                LocalApiErrorCode::UnsupportedProtocolVersion,
-            ));
-        }
-        let result = self
-            .coordinator()?
-            .submit(&mutation)
-            .map_err(map_coordinator_error)?;
-        Ok(LocalSurfaceOutcome {
-            status: result.outcome.http_status(),
-            body: encode(&result)?,
-        })
+        self.write_desired(body, false)
     }
 
     fn put_desired_watch_batch(
         &self,
         body: &[u8],
     ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
-        let mutation: DesiredWatchBatchMutationV1 = decode_payload(body)?;
-        if mutation.contract_version != LOCAL_DESIRED_WATCH_CONTRACT_VERSION {
-            return Err(LocalSurfaceFailure::bad_request(
-                LocalApiErrorCode::UnsupportedProtocolVersion,
-            ));
+        self.write_desired_batch(body, false)
+    }
+
+    fn put_desired_watch_original(
+        &self,
+        body: &[u8],
+        batch: bool,
+    ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
+        if batch {
+            self.write_desired_batch(body, true)
+        } else {
+            self.write_desired(body, true)
         }
-        let result = self
-            .coordinator()?
-            .submit_batch(&mutation)
-            .map_err(map_coordinator_error)?;
-        Ok(LocalSurfaceOutcome {
-            status: result.outcome.http_status(),
-            body: encode(&result)?,
-        })
     }
 
     fn settings(&self) -> Result<Vec<u8>, LocalSurfaceFailure> {
@@ -348,7 +356,7 @@ impl LocalSurfaceState for PersonalSurface {
                 LocalApiErrorCode::UnsupportedProtocolVersion,
             ));
         }
-        let now = OffsetDateTime::now_utc();
+        let now = (self.clock)();
         let window = RutgersTermWindow::at(now, RutgersTermWindowScope::Local)
             .map_err(|_| LocalSurfaceFailure::unprocessable(LocalApiErrorCode::TermOutOfRange))?;
         let visible = window
@@ -453,11 +461,8 @@ impl LocalSurfaceState for PersonalSurface {
         let existing = existing
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
-        let window =
-            RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Public)
-                .map_err(|_| {
-                    LocalSurfaceFailure::unprocessable(LocalApiErrorCode::TermOutOfRange)
-                })?;
+        let window = RutgersTermWindow::at((self.clock)(), RutgersTermWindowScope::Public)
+            .map_err(|_| LocalSurfaceFailure::unprocessable(LocalApiErrorCode::TermOutOfRange))?;
         if update.sections.iter().any(|section| {
             !existing.contains(section) && !is_product_campus(section.campus().as_str())
         }) {
@@ -491,7 +496,7 @@ impl LocalSurfaceState for PersonalSurface {
 
     fn current_filters(&self) -> Result<Vec<u8>, LocalSurfaceFailure> {
         let prepared = self.prepared_snapshot()?;
-        let mut database = self.lock_database()?;
+        let database = self.lock_database()?;
         let (mut current, raw) = database
             .personal()
             .consistent_read(|store| {
@@ -501,16 +506,9 @@ impl LocalSurfaceState for PersonalSurface {
                 ))
             })
             .map_err(map_personal_error)?;
-        if let Some(prepared) = prepared.as_deref() {
-            drop(database);
-            project_prepared_current_filter_compatibility(prepared, &mut current, raw.as_ref());
-        } else {
-            project_legacy_current_filter_compatibility(
-                database.operational_mut(),
-                &mut current,
-                raw.as_ref(),
-            );
-        }
+        drop(database);
+        let now = (self.clock)();
+        project_prepared_current_filter_compatibility(&prepared, &mut current, raw.as_ref(), now);
         encode(&current)
     }
 
@@ -551,7 +549,7 @@ impl LocalSurfaceState for PersonalSurface {
         }
 
         let prepared = self.prepared_snapshot()?;
-        let mut database = self.lock_database()?;
+        let database = self.lock_database()?;
         let (mut current_filters, current_raw, mut definitions, raw_snapshots) = database
             .personal()
             .consistent_read(|store| {
@@ -562,31 +560,20 @@ impl LocalSurfaceState for PersonalSurface {
                 Ok((current_filters, current_raw, definitions, raw_snapshots))
             })
             .map_err(map_personal_error)?;
-        if let Some(prepared) = prepared.as_deref() {
-            drop(database);
-            project_prepared_current_filter_compatibility(
-                prepared,
-                &mut current_filters,
-                current_raw.as_ref(),
-            );
-            project_prepared_saved_view_dynamic_compatibility(
-                prepared,
-                &mut definitions,
-                &raw_snapshots,
-            );
-        } else {
-            project_legacy_current_filter_compatibility(
-                database.operational_mut(),
-                &mut current_filters,
-                current_raw.as_ref(),
-            );
-            project_legacy_saved_view_dynamic_compatibility(
-                database.operational_mut(),
-                &mut definitions,
-                &raw_snapshots,
-            );
-            drop(database);
-        }
+        drop(database);
+        let now = (self.clock)();
+        project_prepared_current_filter_compatibility(
+            &prepared,
+            &mut current_filters,
+            current_raw.as_ref(),
+            now,
+        );
+        project_prepared_saved_view_dynamic_compatibility(
+            &prepared,
+            &mut definitions,
+            &raw_snapshots,
+            now,
+        );
         let views = definitions
             .into_iter()
             .map(|definition| SavedViewListItem {
@@ -652,22 +639,12 @@ impl LocalSurfaceState for PersonalSurface {
         let dynamically_incompatible =
             definition_and_raw_revision.is_some_and(|(definition, raw_revision)| {
                 definition.revision == command.expected_view_revision
-                    && if let Some(prepared) = prepared.as_deref() {
-                        saved_view_apply_is_incompatible_prepared(
-                            prepared,
-                            &definition,
-                            raw_revision,
-                        )
-                    } else {
-                        match self.lock_database() {
-                            Ok(mut database) => saved_view_apply_is_incompatible(
-                                database.operational_mut(),
-                                &definition,
-                                raw_revision,
-                            ),
-                            Err(_) => true,
-                        }
-                    }
+                    && saved_view_apply_is_incompatible_prepared(
+                        &prepared,
+                        &definition,
+                        raw_revision,
+                        (self.clock)(),
+                    )
             });
         if dynamically_incompatible {
             return Err(LocalSurfaceFailure::unprocessable(
@@ -930,27 +907,21 @@ fn project_prepared_saved_view_dynamic_compatibility(
     snapshot: &PreparedServingSnapshot,
     definitions: &mut [SavedViewDefinition],
     raw_snapshots: &SavedViewRawSnapshots,
+    now: OffsetDateTime,
 ) {
-    project_legacy_saved_view_dynamic_compatibility_with(
-        definitions,
-        raw_snapshots,
-        |definition| {
-            prepared_review_reasons(
-                snapshot,
-                definition.content.filters(),
-                OffsetDateTime::now_utc(),
-            )
-        },
-    );
+    project_saved_view_compatibility_with(definitions, raw_snapshots, |definition| {
+        prepared_review_reasons(snapshot, definition.content.filters(), now)
+    });
 }
 
 fn project_prepared_current_filter_compatibility(
     snapshot: &PreparedServingSnapshot,
     current: &mut bcsp_local_user_state::StoredCurrentFilters,
     raw: Option<&(CurrentFiltersRevision, u64, JsonValue)>,
+    now: OffsetDateTime,
 ) {
-    project_legacy_current_filter_compatibility_with(current, raw, |filters| {
-        prepared_review_reasons(snapshot, Some(filters), OffsetDateTime::now_utc())
+    project_current_filter_compatibility_with(current, raw, |filters| {
+        prepared_review_reasons(snapshot, Some(filters), now)
     });
 }
 
@@ -958,9 +929,10 @@ fn saved_view_apply_is_incompatible_prepared(
     snapshot: &PreparedServingSnapshot,
     definition: &SavedViewDefinition,
     raw_revision: Option<SavedViewRevision>,
+    now: OffsetDateTime,
 ) -> bool {
     saved_view_apply_is_incompatible_with(definition, raw_revision, |filters| {
-        prepared_review_reasons(snapshot, Some(filters), OffsetDateTime::now_utc())
+        prepared_review_reasons(snapshot, Some(filters), now)
     })
 }
 
@@ -990,10 +962,21 @@ fn prepared_review_reasons(
     let Some(targets) = prepared_saved_view_search_targets(snapshot, filters) else {
         return vec![scope_unavailable_reason(FilterFieldId::CourseCampus)];
     };
-    PreparedQueryService::new(snapshot)
-        .dynamic_filter_validation(&targets, values)
-        .map(|response| dynamic_value_review_reasons(response.invalid_values))
-        .unwrap_or_else(|_| vec![scope_unavailable_reason(FilterFieldId::CourseCampus)])
+    dynamic_validation_review_reasons(
+        PreparedQueryService::new(snapshot).dynamic_filter_validation(&targets, values),
+    )
+}
+
+fn dynamic_validation_review_reasons(
+    result: Result<
+        bcsp_contracts::DynamicFilterValidationResponseV3,
+        bcsp_application::SharedQueryError,
+    >,
+) -> Vec<SavedViewReviewReason> {
+    match result {
+        Ok(response) => dynamic_value_review_reasons(response.invalid_values),
+        Err(_) => vec![scope_unavailable_reason(FilterFieldId::CourseCampus)],
+    }
 }
 
 fn prepared_scope_unavailable_reason(
@@ -1046,19 +1029,7 @@ fn prepared_saved_view_search_targets(
     (!targets.is_empty()).then_some(targets)
 }
 
-fn project_legacy_saved_view_dynamic_compatibility(
-    storage: &mut OperationalStorage,
-    definitions: &mut [SavedViewDefinition],
-    raw_snapshots: &SavedViewRawSnapshots,
-) {
-    project_legacy_saved_view_dynamic_compatibility_with(
-        definitions,
-        raw_snapshots,
-        |definition| legacy_review_reasons(storage, definition.content.filters()),
-    );
-}
-
-fn project_legacy_saved_view_dynamic_compatibility_with(
+fn project_saved_view_compatibility_with(
     definitions: &mut [SavedViewDefinition],
     raw_snapshots: &SavedViewRawSnapshots,
     mut review_reasons: impl FnMut(&SavedViewDefinition) -> Vec<SavedViewReviewReason>,
@@ -1094,17 +1065,7 @@ fn project_legacy_saved_view_dynamic_compatibility_with(
     }
 }
 
-fn project_legacy_current_filter_compatibility(
-    storage: &mut OperationalStorage,
-    current: &mut bcsp_local_user_state::StoredCurrentFilters,
-    raw: Option<&(CurrentFiltersRevision, u64, JsonValue)>,
-) {
-    project_legacy_current_filter_compatibility_with(current, raw, |filters| {
-        legacy_review_reasons(storage, Some(filters))
-    });
-}
-
-fn project_legacy_current_filter_compatibility_with(
+fn project_current_filter_compatibility_with(
     current: &mut bcsp_local_user_state::StoredCurrentFilters,
     raw: Option<&(CurrentFiltersRevision, u64, JsonValue)>,
     review_reasons: impl FnOnce(&FilterRequestV1) -> Vec<SavedViewReviewReason>,
@@ -1147,16 +1108,6 @@ fn project_legacy_current_filter_compatibility_with(
     };
 }
 
-fn saved_view_apply_is_incompatible(
-    storage: &mut OperationalStorage,
-    definition: &SavedViewDefinition,
-    raw_revision: Option<SavedViewRevision>,
-) -> bool {
-    saved_view_apply_is_incompatible_with(definition, raw_revision, |filters| {
-        legacy_review_reasons(storage, Some(filters))
-    })
-}
-
 fn saved_view_apply_is_incompatible_with(
     definition: &SavedViewDefinition,
     raw_revision: Option<SavedViewRevision>,
@@ -1167,69 +1118,6 @@ fn saved_view_apply_is_incompatible_with(
             .content
             .filters()
             .is_none_or(|filters| !review_reasons(filters).is_empty())
-}
-
-fn legacy_review_reasons(
-    storage: &mut OperationalStorage,
-    filters: Option<&FilterRequestV1>,
-) -> Vec<SavedViewReviewReason> {
-    legacy_review_reasons_at(storage, filters, OffsetDateTime::now_utc())
-}
-
-fn legacy_review_reasons_at(
-    storage: &mut OperationalStorage,
-    filters: Option<&FilterRequestV1>,
-    now: OffsetDateTime,
-) -> Vec<SavedViewReviewReason> {
-    let Some(filters) = filters else {
-        return Vec::new();
-    };
-    if let Some(reason) = saved_view_scope_unavailable_reason_at(storage, filters, now) {
-        return vec![reason];
-    }
-    saved_view_invalid_dynamic_reasons(storage, filters)
-}
-
-fn saved_view_invalid_dynamic_reasons(
-    storage: &mut OperationalStorage,
-    filters: &FilterRequestV1,
-) -> Vec<SavedViewReviewReason> {
-    saved_view_invalid_dynamic_reasons_with(storage, filters, |storage, targets, values| {
-        SharedQueryService::new(storage)
-            .dynamic_filter_validation(targets, values)
-            .map(|response| response.invalid_values)
-            .map_err(|_| ())
-    })
-}
-
-fn saved_view_invalid_dynamic_reasons_with<E>(
-    storage: &mut OperationalStorage,
-    filters: &FilterRequestV1,
-    validate: impl FnOnce(
-        &mut OperationalStorage,
-        &[TermCampusKey],
-        &bcsp_contracts::NormalizedFilterValuesV1,
-    ) -> Result<Vec<InvalidDynamicFilterValueV3>, E>,
-) -> Vec<SavedViewReviewReason> {
-    let values = filters.values();
-    if values.subjects().is_empty()
-        && values.keywords().is_none()
-        && values.course_number_bands().is_empty()
-        && values.levels().is_empty()
-        && values.core().codes.is_empty()
-        && values.instructors().is_empty()
-        && values.meeting_locations().locations.is_empty()
-        && values.exam_codes().is_empty()
-    {
-        return Vec::new();
-    }
-    let Some(targets) = saved_view_search_targets(storage, filters) else {
-        return vec![scope_unavailable_reason(FilterFieldId::CourseCampus)];
-    };
-    match validate(storage, &targets, values) {
-        Ok(invalid_values) => dynamic_value_review_reasons(invalid_values),
-        Err(_) => vec![scope_unavailable_reason(FilterFieldId::CourseCampus)],
-    }
 }
 
 fn dynamic_value_review_reasons(
@@ -1247,79 +1135,11 @@ fn dynamic_value_review_reasons(
         .collect()
 }
 
-fn saved_view_scope_unavailable_reason_at(
-    storage: &mut OperationalStorage,
-    filters: &FilterRequestV1,
-    now: OffsetDateTime,
-) -> Option<SavedViewReviewReason> {
-    let Ok(window) = RutgersTermWindow::at(now, RutgersTermWindowScope::Local) else {
-        return Some(scope_unavailable_reason(FilterFieldId::CourseTerm));
-    };
-    let values = filters.values();
-    if !window
-        .visible_terms()
-        .iter()
-        .any(|term| term.term() == values.term())
-    {
-        return Some(scope_unavailable_reason(FilterFieldId::CourseTerm));
-    }
-    let Ok(discovered) = storage.discovered_targets() else {
-        return Some(scope_unavailable_reason(FilterFieldId::CourseCampus));
-    };
-    let published = discovered
-        .into_iter()
-        .filter(|target| target.term() == values.term())
-        .filter(|target| is_product_campus(target.campus().as_str()))
-        .collect::<std::collections::BTreeSet<_>>();
-    let targets = if values.campuses().is_empty() {
-        published.iter().cloned().collect::<Vec<_>>()
-    } else {
-        values
-            .campuses()
-            .iter()
-            .cloned()
-            .map(|campus| TermCampusKey::new(values.term().clone(), campus))
-            .collect::<Vec<_>>()
-    };
-    let applicable = !targets.is_empty()
-        && targets.iter().all(|target| published.contains(target))
-        && targets.iter().all(|target| {
-            storage
-                .complete_target_snapshot_state(target)
-                .is_ok_and(|state| state.ready)
-        });
-    (!applicable).then(|| scope_unavailable_reason(FilterFieldId::CourseCampus))
-}
-
 fn scope_unavailable_reason(field: FilterFieldId) -> SavedViewReviewReason {
     SavedViewReviewReason {
         stable_id: field.wire_name().to_owned(),
         code: SavedViewReviewCode::ScopeUnavailable,
     }
-}
-
-fn saved_view_search_targets(
-    storage: &OperationalStorage,
-    filters: &FilterRequestV1,
-) -> Option<Vec<TermCampusKey>> {
-    let values = filters.values();
-    let targets: Vec<TermCampusKey> = if values.campuses().is_empty() {
-        storage
-            .discovered_targets()
-            .ok()?
-            .into_iter()
-            .filter(|target| target.term() == values.term())
-            .filter(|target| is_product_campus(target.campus().as_str()))
-            .collect()
-    } else {
-        values
-            .campuses()
-            .iter()
-            .cloned()
-            .map(|campus| TermCampusKey::new(values.term().clone(), campus))
-            .collect()
-    };
-    (!targets.is_empty()).then_some(targets)
 }
 
 #[derive(Deserialize)]
@@ -1387,6 +1207,27 @@ where
                 LocalSurfaceFailure::bad_request(LocalApiErrorCode::MalformedRequest)
             }
         })
+}
+
+fn encode_watch_result<T: Serialize>(
+    result: &T,
+    original: bool,
+) -> Result<Vec<u8>, LocalSurfaceFailure> {
+    if !original {
+        return encode(result);
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Receipt<T> {
+        #[serde(flatten)]
+        envelope: HttpSuccessEnvelope<T>,
+        original_commit_revisions: bool,
+    }
+    serde_json::to_vec(&Receipt {
+        envelope: HttpSuccessEnvelope::new(result),
+        original_commit_revisions: true,
+    })
+    .map_err(|_| LocalSurfaceFailure::internal(LocalApiErrorCode::InternalError))
 }
 
 fn encode<T>(value: &T) -> Result<Vec<u8>, LocalSurfaceFailure>
@@ -1564,7 +1405,7 @@ mod tests {
             "fields": {"FLT-S06": ["Removed Instructor"]},
         });
         let mut definitions = vec![definition.clone()];
-        project_legacy_saved_view_dynamic_compatibility_with(
+        project_saved_view_compatibility_with(
             &mut definitions,
             &vec![(id, revision, raw.clone())],
             |_| {
@@ -1598,7 +1439,7 @@ mod tests {
         );
 
         let mut raced = vec![definition.clone()];
-        project_legacy_saved_view_dynamic_compatibility_with(
+        project_saved_view_compatibility_with(
             &mut raced,
             &vec![(
                 id,
@@ -1622,9 +1463,7 @@ mod tests {
         );
 
         let mut missing = vec![definition];
-        project_legacy_saved_view_dynamic_compatibility_with(&mut missing, &Vec::new(), |_| {
-            Vec::new()
-        });
+        project_saved_view_compatibility_with(&mut missing, &Vec::new(), |_| Vec::new());
         assert_eq!(
             missing[0].content,
             SavedViewContent::ReviewRequired {
@@ -1675,11 +1514,27 @@ mod tests {
     }
 
     #[test]
-    fn legacy_scope_reasons_distinguish_term_from_campus_readiness() {
+    fn prepared_scope_reasons_distinguish_term_from_campus_readiness() {
         const RC4_FIXED_NOW_UNIX: i64 = 1_784_289_600;
         let now = OffsetDateTime::from_unix_timestamp(RC4_FIXED_NOW_UNIX)
             .expect("2026-07-17T12:00:00Z fixed clock");
-        let mut storage = OperationalStorage::open_in_memory().expect("storage");
+        let policy = bcsp_application::RefreshPolicy::try_new(
+            Duration::from_secs(600),
+            bcsp_open::GeneralOpenInterval::public(),
+        )
+        .unwrap();
+        let runtime = bcsp_application::SharedRuntimeContext::new(
+            bcsp_open::OpenCounterAudience::Local { run_id: trace(1) },
+            move || now,
+            bcsp_application::FixedRefreshPolicyProvider::new(policy),
+        );
+        let snapshot = bcsp_application::build_prepared_serving_snapshot(
+            &mut bcsp_operational_storage::OperationalStorage::open_in_memory().unwrap(),
+            &runtime,
+            &bcsp_application::OpenRuntimeSnapshotRegistry::default(),
+            bcsp_contracts::ServiceRuntimeV1::Local,
+        )
+        .unwrap();
         let out_of_window = FilterRequestV1::new(
             NormalizedFilterValuesV1::try_new(FilterValuesInputV1::for_term(
                 TermId::try_from("02025").expect("old term"),
@@ -1687,7 +1542,7 @@ mod tests {
             .expect("filters"),
         );
         assert_eq!(
-            legacy_review_reasons_at(&mut storage, Some(&out_of_window), now),
+            prepared_review_reasons(&snapshot, Some(&out_of_window), now),
             vec![scope_unavailable_reason(FilterFieldId::CourseTerm)],
         );
 
@@ -1699,7 +1554,7 @@ mod tests {
         let unavailable_target =
             FilterRequestV1::new(NormalizedFilterValuesV1::try_new(input).expect("filters"));
         assert_eq!(
-            legacy_review_reasons_at(&mut storage, Some(&unavailable_target), now),
+            prepared_review_reasons(&snapshot, Some(&unavailable_target), now),
             vec![scope_unavailable_reason(FilterFieldId::CourseCampus)],
             "a selected target that is unpublished or not READY belongs to FLT-C02",
         );
@@ -1714,10 +1569,13 @@ mod tests {
         input.instructors = vec![FilterTokenV1::try_from("Grace Hopper").expect("instructor")];
         let filters =
             FilterRequestV1::new(NormalizedFilterValuesV1::try_new(input).expect("filters"));
-        let mut storage = OperationalStorage::open_in_memory().expect("storage");
-        let reasons = saved_view_invalid_dynamic_reasons_with(&mut storage, &filters, |_, _, _| {
-            Err::<Vec<InvalidDynamicFilterValueV3>, _>("CONTENT_VERSION_RACE")
-        });
+        let reasons = dynamic_validation_review_reasons(Err(
+            bcsp_application::SharedQueryError::PublicationChanged {
+                target: TermCampusKey::try_new("92026", "NB").unwrap(),
+                expected: 1,
+                current: Some(2),
+            },
+        ));
         assert_eq!(
             reasons,
             vec![scope_unavailable_reason(FilterFieldId::CourseCampus)],
@@ -1736,7 +1594,7 @@ mod tests {
             updated_at: UnixMillis::try_from(2).unwrap(),
         };
         let mut saved = vec![definition.clone()];
-        project_legacy_saved_view_dynamic_compatibility_with(
+        project_saved_view_compatibility_with(
             &mut saved,
             &vec![(definition.id, revision, raw.clone())],
             |_| reasons.clone(),
@@ -1761,7 +1619,7 @@ mod tests {
             }),
         };
         let current_raw = (current_revision, 2, raw.clone());
-        project_legacy_current_filter_compatibility_with(&mut current, Some(&current_raw), |_| {
+        project_current_filter_compatibility_with(&mut current, Some(&current_raw), |_| {
             reasons.clone()
         });
         assert_eq!(
@@ -1823,7 +1681,7 @@ mod tests {
                 },
             }),
         };
-        project_legacy_current_filter_compatibility_with(&mut current, None, |_| Vec::new());
+        project_current_filter_compatibility_with(&mut current, None, |_| Vec::new());
         assert_eq!(
             current.value.expect("current value").content,
             SavedViewContent::ReviewRequired {

@@ -151,36 +151,65 @@ mod tests {
         let _ = and_all(values).into_explanation();
     }
 
-    fn value(index: u8, field: &'static str) -> PredicateEvaluation {
-        match index % 3 {
-            0 => PredicateEvaluation::matched(),
-            1 => PredicateEvaluation::uncertain(field, MatchReasonCode::UnknownValue),
-            _ => PredicateEvaluation::no_match(field),
+    fn predicate() -> impl Strategy<Value = PredicateEvaluation> {
+        let fields =
+            prop::sample::select(vec!["FLT-C03", "FLT-C05", "FLT-S03", "FLT-S06", "FLT-S09"]);
+        let codes = prop::sample::select(vec![
+            MatchReasonCode::Tba,
+            MatchReasonCode::UnknownValue,
+            MatchReasonCode::ConflictingEvidence,
+        ]);
+        prop_oneof![
+            Just(PredicateEvaluation::matched()),
+            fields.clone().prop_map(PredicateEvaluation::no_match),
+            (fields, codes).prop_map(|(field, code)| PredicateEvaluation::uncertain(field, code)),
+        ]
+    }
+
+    fn rank(value: &PredicateEvaluation) -> u8 {
+        match value.outcome() {
+            MatchOutcome::NoMatch => 0,
+            MatchOutcome::Uncertain => 1,
+            MatchOutcome::Match => 2,
         }
     }
 
     proptest! {
         #[test]
-        fn three_value_aggregates_are_commutative_and_associative(a in any::<u8>(), b in any::<u8>(), c in any::<u8>()) {
-            let a = value(a, "FLT-C03");
-            let b = value(b, "FLT-S03");
-            let c = value(c, "FLT-S06");
-            prop_assert_eq!(
-                and_all([a.clone(), b.clone()]),
-                and_all([b.clone(), a.clone()])
-            );
-            prop_assert_eq!(
-                or_active([a.clone(), b.clone()]),
-                or_active([b.clone(), a.clone()])
-            );
-            prop_assert_eq!(
-                and_all([and_all([a.clone(), b.clone()]), c.clone()]),
-                and_all([a.clone(), and_all([b.clone(), c.clone()])])
-            );
-            prop_assert_eq!(
-                or_active([or_active([a.clone(), b.clone()]), c.clone()]),
-                or_active([a, or_active([b, c])])
-            );
+        fn three_value_laws_hold_over_composed_clauses(
+            clauses in prop::collection::vec(prop::collection::vec(predicate(), 0..8), 3..15),
+        ) {
+            let expected = clauses
+                .iter()
+                .map(|clause| clause.iter().map(rank).max().unwrap_or(2))
+                .min()
+                .unwrap();
+            let values: Vec<_> = clauses.into_iter().map(or_active).collect();
+            let full = and_all(values.clone());
+            prop_assert_eq!(rank(&full), expected);
+            prop_assert_eq!(and_all(values.iter().cloned().rev()), full);
+            let [a, b, c] = [
+                values[0].clone(),
+                values[1].clone(),
+                and_all(values[2..].iter().cloned()),
+            ];
+            let and = |l: &PredicateEvaluation, r: &PredicateEvaluation| and_all([l.clone(), r.clone()]);
+            let or = |l: &PredicateEvaluation, r: &PredicateEvaluation| or_active([l.clone(), r.clone()]);
+            prop_assert_eq!(and(&a, &b), and(&b, &a));
+            prop_assert_eq!(or(&a, &b), or(&b, &a));
+            prop_assert_eq!(and(&and(&a, &b), &c), and(&a, &and(&b, &c)));
+            prop_assert_eq!(or(&or(&a, &b), &c), or(&a, &or(&b, &c)));
+            prop_assert_eq!(rank(&and(&a, &or(&a, &b))), rank(&a));
+            prop_assert_eq!(rank(&or(&a, &and(&a, &b))), rank(&a));
+            prop_assert_eq!(rank(&and(&a, &PredicateEvaluation::no_match("FLT-C03"))), 0);
+            prop_assert_eq!(rank(&or(&a, &PredicateEvaluation::matched())), 2);
+            let (lower, higher) = if rank(&a) <= rank(&b) {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            prop_assert!(rank(&and(lower, &c)) <= rank(&and(higher, &c)));
+            prop_assert!(rank(&or(lower, &c)) <= rank(&or(higher, &c)));
         }
     }
 }

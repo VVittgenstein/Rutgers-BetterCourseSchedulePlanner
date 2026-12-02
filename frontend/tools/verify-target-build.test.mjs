@@ -307,6 +307,17 @@ test('the real workflow wires every capability policy suite into CI', () => {
   assert.deepEqual(validatePolicyCiContract(workflowText), []);
 });
 
+test('the Linux soak runs preflight after installing the pinned Caddy and jq', () => {
+  const workflow = readFileSync(resolve(toolsDirectory, '../../.github/workflows/public-ops.yml'), 'utf8');
+  const job = workflow.split(/^  linux-public-soak:$/mu)[1]?.split(/^  [a-z][\w-]*:$/mu)[0] ?? '';
+  const steps = job.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n');
+  const jq = steps.indexOf('sudo apt-get install --yes ca-certificates curl jq');
+  const caddy = steps.indexOf('test "$(caddy version');
+  const probe = steps.indexOf('bash deploy/public/tests/preflight-check.sh');
+  const verdict = steps.indexOf("grep -F 'live_caddy=passed'");
+  assert.ok(jq >= 0 && caddy > jq && probe > caddy && verdict > probe);
+});
+
 test('removing a policy CI entry is detected, not parsed around', () => {
   const workflowText = readFileSync(
     resolve(toolsDirectory, '../../.github/workflows/public-ops.yml'),

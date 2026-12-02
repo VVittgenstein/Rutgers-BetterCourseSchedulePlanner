@@ -37,10 +37,10 @@ local instance. It does not create a second database.
 ## 3. Exit safely
 
 Closing one tab does not stop RBCSP while another RBCSP page remains open.
-Closing the last page removes the physical watches, retains your stored watch
-choices, and starts the console's visible 60-second exit countdown. Reopening a
-page during that countdown cancels the exit and restores every still-watchable
-choice; otherwise RBCSP shuts down in order. You can press Ctrl+C in the
+After a page has registered, closing every page and watch connection starts a
+60-second countdown. A returning page or watch connection cancels it. When
+the last watch connection closes, physical watches stop and the saved
+policies remain available for the next connection. You can press Ctrl+C in the
 console for an immediate manual exit. Wait for the process to stop before
 copying the database, upgrading the program, moving the folder, restoring a
 backup, or deleting the folder.
@@ -126,11 +126,19 @@ arguments runs one command instead. An argument that is not a command, such
 as a file dropped onto `RBCSP.exe` or a shortcut that adds arguments, ends
 with the error `UNKNOWN_COMMAND` and exit code 2, and nothing is started.
 
-The commands in this release report whether course data is ready; list
-subject codes, core codes and filter values; search courses and Sections;
-show one course or Section; report open-Section status; and start, inspect or
-stop the local instance. None of them changes settings, filters, selected
-Sections, Saved views or desired-watch choices.
+| Command | Operation |
+| --- | --- |
+| `help`, `describe`, `version` | Print text help, the machine-readable command contract, or the release and protocol versions. |
+| `instance start`, `instance status`, `instance stop`, `serve --headless` | Start, inspect or gracefully stop the local instance, or run it in the foreground. |
+| `service status` | Read readiness. Supply `--term TERM` and optionally repeat `--campus CAMPUS` to request refresh for that scope. |
+| `catalog subjects`, `catalog core-codes`, `filters options` | Read the subject, core-code and dynamic filter dictionaries. |
+| `courses search`, `courses show`, `sections search`, `sections show` | Search the prepared course data and retrieve individual records. |
+| `open status`, `open target` | Inspect section observations or a target's freshness, scheduler and circuit breaker. |
+| `watch list`, `watch add`, `watch remove` | Inspect or edit the saved watch list shared with the page. |
+| `watch wait`, `watch events` | Wait for a fresh open seat or stream watch events as JSON Lines. |
+| `watch ack`, `watch dismiss`, `watch resume`, `watch reset-audible` | Control the active watch using identifiers from its events. `watch ack --all` acknowledges all active continuous episodes. |
+| `terms pull`, `history`, `settings get` | Request a manual term, read the first history page, or read the local settings. |
+| `filters validate`, `filters schema` | Validate dynamic course filter values or inspect the definitions of the 18 fields. |
 
 ### Help
 
@@ -170,8 +178,7 @@ as `fall-2026`. A Section is written `TERM/CAMPUS/INDEX`, such as
 
 ### Output and exit codes
 
-Every command except `help` and `serve` writes one JSON document to standard
-output, also when it fails, on one line unless `--pretty` is given, and writes
+JSON commands write a final result envelope to standard output, also when they fail, on one line unless `--pretty` is given, and write
 nothing to standard error unless `--verbose` is given. `ok` is `true` exactly
 when the exit code is 0, and the result is in `data`; otherwise `error.code`
 names the error and `error.hint` names the next step. Times such as
@@ -191,7 +198,9 @@ names the error and `error.hint` names the next step. Times such as
 | 3 | `INSTANCE_UNAVAILABLE` | Check the local instance with `RBCSP.exe instance status` or start it with `RBCSP.exe instance start`, then repeat the command. |
 | 4 | `REJECTED` | Change the request: it was refused as given. |
 | 5 | `NOT_FOUND` | Change the key: the course or Section it names does not exist. |
-| 6 | `TEMPORARILY_UNAVAILABLE` | Wait `error.retryAfterSeconds`, then repeat the same command. |
+| 6 | `TEMPORARILY_UNAVAILABLE` | Retry after the indicated interval when one is supplied. |
+| 7 | `WAIT_TIMEOUT` | Inspect the last observations and choose whether to wait again. |
+| 8 | `WAIT_INTERRUPTED` | Check the interruption reason and reconnect if appropriate. |
 
 The commands in this release end with one of these exit codes.
 
@@ -242,22 +251,45 @@ The instance prepares the data of the current and the next term by itself; a
 command on one of them whose data is not usable yet waits in the same way and
 ends with `SEARCH_DATA_NOT_READY` and exit code 6. Other terms in the term
 window become usable only after you pull them with the Pull button in the
-RBCSP page. The command line in this release has no pull command, and a
+RBCSP page or run `RBCSP.exe terms pull <TERM>`. A
 command on such a term ends at once with `TERM_NOT_PULLED` and exit code 4.
 
 ### Open seats
 
-`RBCSP.exe open status` reads the instance's open-Section record. One request
-takes about one second with a full database and holds the database while it
-runs, so repeating it in a tight loop slows the page and every other command.
-Each answered request also asks the instance to keep refreshing that term and
-campus from Rutgers for the next two minutes.
+`RBCSP.exe open status` reads the instance's open-Section record. Each
+answered request also asks the instance to keep refreshing that term and
+campus from Rutgers for the next two minutes. Use `RBCSP.exe watch wait` to
+wait for a seat to open instead of polling `open status`.
 
 In `courses search` and `sections search`, `--open-status open` also keeps
 Sections whose open status is not fresh or not certain, with `match.outcome`
 `UNCERTAIN`. A Section has open seats by the instance's evidence only when its
 `match.outcome` is `MATCH`, its `open.state` is `OPEN` and
 `open.freshAtEvaluation` is `true`.
+
+### Watching a section
+
+```text
+RBCSP.exe watch add current/NB/09223 --mode one-shot --max-audible 3
+RBCSP.exe watch list --view full
+RBCSP.exe watch wait current/NB/09223 --timeout 2m --stream --no-add
+RBCSP.exe watch events --section current/NB/09223 --timeout 30s
+RBCSP.exe watch remove current/NB/09223
+```
+
+The instance polls for seats while a page or a command-line watch connection is active.
+A wait first checks the current section status. Fresh OPEN evidence up to `--max-age`
+old (default 60 seconds) can satisfy it immediately. Otherwise the wait connects and
+monitors the saved list. It adds missing keys unless `--no-add` is given.
+Use `--remove-added` to remove this wait's additions at the end if their revisions
+still match. The final read and cleanup share the overall timeout. A wait that adds keys reserves
+up to 10 percent of its remaining time for these operations, capped at 250 milliseconds.
+Cancellation (Ctrl+C) stops further persistent writes. If the result lists `desiredWatch.unverified`
+or a `cleanupError`, run `RBCSP.exe watch list` to check the saved entries.
+The result reports how long all requested keys had verified coverage and which additions remain.
+A timeout includes the last observation for each section. `watch events` and
+`watch wait --stream` write one compact JSON object per line and end with the
+result envelope. With a section filter, global events have no matching key.
 
 ## Troubleshooting
 

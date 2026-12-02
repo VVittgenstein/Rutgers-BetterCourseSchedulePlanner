@@ -150,19 +150,8 @@ export interface PageRequestV1 {
 
 export type SortDirectionV1 = 'ASCENDING' | 'DESCENDING';
 export type CourseSortFieldV1 = 'RELEVANCE' | 'COURSE_IDENTIFIER' | 'TITLE';
-export type SectionSortFieldV1 =
-  | 'SECTION_INDEX'
-  | 'SECTION_NUMBER'
-  | 'COURSE_IDENTIFIER'
-  | 'OPEN_STATUS';
-
 export interface CourseSortV1 {
   readonly field: CourseSortFieldV1;
-  readonly direction: SortDirectionV1;
-}
-
-export interface SectionSortV1 {
-  readonly field: SectionSortFieldV1;
   readonly direction: SortDirectionV1;
 }
 
@@ -170,12 +159,6 @@ export interface CourseQueryRequestV1 {
   readonly filters: FilterRequestV1;
   readonly page: PageRequestV1;
   readonly sort: CourseSortV1;
-}
-
-export interface SectionQueryRequestV1 {
-  readonly filters: FilterRequestV1;
-  readonly page: PageRequestV1;
-  readonly sort: SectionSortV1;
 }
 
 export interface CourseDetailRequestV1 {
@@ -213,13 +196,6 @@ export interface SectionQueryItemV1 {
   readonly filterMatches: readonly FilterMatchV1[];
 }
 
-export interface SectionSearchItemV1 {
-  readonly variant: NormalizedCourseVariantV1;
-  readonly section: SectionQueryItemV1;
-  readonly courseFilterMatches: readonly FilterMatchV1[];
-  readonly textMatch: TextMatchEvidenceV1 | null;
-}
-
 export interface CourseVariantQueryItemV1 {
   readonly variant: NormalizedCourseVariantV1;
   readonly explanation: MatchExplanation;
@@ -243,12 +219,6 @@ export interface CourseQueryResponseV1 {
   readonly contractVersion: QueryContractVersion;
   readonly page: PageInfoV1;
   readonly items: readonly CourseQueryItemV1[];
-}
-
-export interface SectionQueryResponseV1 {
-  readonly contractVersion: QueryContractVersion;
-  readonly page: PageInfoV1;
-  readonly items: readonly SectionSearchItemV1[];
 }
 
 export interface CourseDetailResponseV1 {

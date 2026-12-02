@@ -9,9 +9,9 @@ import {
 class FakeSocket implements LocalPresenceSocket {
   readonly sent: string[] = [];
   closedWith: number | null = null;
-  readonly listeners = new Map<string, Set<() => void>>();
+  readonly listeners = new Map<string, Set<(event: { readonly data: unknown }) => void>>();
 
-  addEventListener(type: string, listener: () => void): void {
+  addEventListener(type: string, listener: (event: { readonly data: unknown }) => void): void {
     const listeners = this.listeners.get(type) ?? new Set();
     listeners.add(listener);
     this.listeners.set(type, listeners);
@@ -31,7 +31,7 @@ class FakeSocket implements LocalPresenceSocket {
   }
 
   emit(type: string): void {
-    this.listeners.get(type)?.forEach((listener) => listener());
+    this.listeners.get(type)?.forEach((listener) => listener({ data: null }));
   }
 }
 

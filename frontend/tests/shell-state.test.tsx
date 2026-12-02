@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,6 +11,7 @@ import type {
   FilterSchemaV1,
   ProductApiPort,
   ProductRuntimePort,
+  ServiceStatusV2,
 } from '../src/ui/shared/product';
 import { useShellDataState } from '../src/ui/shared/shell';
 
@@ -136,18 +138,24 @@ function unused(): never {
 function runtimeWith(product: Pick<ProductApiPort, 'filterSchema' | 'catalogDiscovery'>) {
   const api: ProductApiPort = {
     ...product,
+    filterOptions: unused,
+    validateDynamicFilters: unused,
     courseDetail: unused,
     openSectionStatus: unused,
     openStatus: unused,
     serviceStatus: unused,
     searchCourses: unused,
-    searchSections: unused,
+
     sectionDetail: unused,
   };
   return {
     product: api,
     watch: {
       state: 'IDLE',
+      lastContactAt: null,
+      recovery: { phase: 'IDLE', attempt: 0, nextAttemptAt: null },
+      subscribeRecovery: () => () => undefined,
+      subscribeContact: () => () => undefined,
       connect: unused,
       disconnect: unused,
       send: unused,
@@ -183,7 +191,7 @@ describe('shell data state', () => {
 
     const { result } = renderHook(() => useShellDataState(runtime));
     expect(result.current.state).toEqual({ status: 'LOADING' });
-    expect(signals).toHaveLength(2);
+    await waitFor(() => expect(signals).toHaveLength(2));
     expect(signals[0]).toBe(signals[1]);
 
     const response = discovery('CURRENT');
@@ -381,6 +389,7 @@ describe('shell data state', () => {
     });
 
     const { result } = renderHook(() => useShellDataState(runtime));
+    await waitFor(() => expect(schemaCall).toBe(1));
     act(() => result.current.retry());
     await waitFor(() => expect(schemaCall).toBe(2));
     expect(signals[0]?.aborted).toBe(true);
@@ -432,4 +441,51 @@ describe('shell data state', () => {
     await waitFor(() => expect(result.current.state.status).toBe('READY'));
     expect(attempt).toBe(2);
   });
+});
+
+it('retains the last snapshot and retries a failed background discovery with bounded delays', async () => {
+  vi.useFakeTimers();
+  const first = discovery('CURRENT'); const recovered = catalogHydratedDiscovery(first);
+  const load = vi.fn<ProductApiPort['catalogDiscovery']>().mockResolvedValueOnce(first)
+    .mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('busy')).mockResolvedValue(recovered);
+  const schema = vi.fn(async () => FILTER_SCHEMA); const runtime = runtimeWith({ filterSchema: schema, catalogDiscovery: load });
+  const view = renderHook(({ revision }) => useShellDataState(runtime, revision), { initialProps: { revision: 'v1' } });
+  await act(async () => {});
+  view.rerender({ revision: 'v2' }); await act(async () => {});
+  expect(load).toHaveBeenCalledTimes(2); expect(view.result.current.state).toMatchObject({ status: 'READY', discovery: first });
+  await act(async () => { await vi.advanceTimersByTimeAsync(999); }); expect(load).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); }); expect(load).toHaveBeenCalledTimes(3);
+  await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+  expect(view.result.current.state).toMatchObject({ discovery: recovered });
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(load).toHaveBeenCalledTimes(4); expect(schema).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+it('stops automatic discovery retries and lets a later service poll resume after cooldown', async () => {
+  vi.useFakeTimers();
+  const first = discovery('CURRENT');
+  const recovered = catalogHydratedDiscovery(first);
+  const load = vi.fn<ProductApiPort['catalogDiscovery']>().mockResolvedValueOnce(first);
+  for (let attempt = 0; attempt < 4; attempt++) load.mockRejectedValueOnce(new Error('offline'));
+  load.mockResolvedValue(recovered);
+  const runtime = runtimeWith({ filterSchema: async () => FILTER_SCHEMA, catalogDiscovery: load });
+  const status = JSON.parse(readFileSync('../crates/bcsp-contracts/tests/golden/service-status-v2.json', 'utf8')) as ServiceStatusV2;
+  const initialProps: { revision: string; snapshot: ServiceStatusV2 | null } = { revision: 'v1', snapshot: null };
+  const view = renderHook(({ revision, snapshot }) => useShellDataState(runtime, revision, snapshot), { initialProps });
+  await act(async () => {});
+  view.rerender({ revision: 'v2', snapshot: status });
+  await act(async () => { await vi.advanceTimersByTimeAsync(21_000); });
+  expect(load).toHaveBeenCalledTimes(5);
+  expect(view.result.current.state).toMatchObject({ discovery: first });
+  view.rerender({ revision: 'v2', snapshot: { ...status } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_100); });
+  expect(load).toHaveBeenCalledTimes(5);
+  view.rerender({ revision: 'v2', snapshot: { ...status } });
+  await act(async () => {});
+  expect(load).toHaveBeenCalledTimes(6);
+  expect(view.result.current.state).toMatchObject({ discovery: recovered });
+  view.rerender({ revision: 'v2', snapshot: { ...status } });
+  await act(async () => {});
+  expect(load).toHaveBeenCalledTimes(6);
 });

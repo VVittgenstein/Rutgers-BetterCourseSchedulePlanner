@@ -1,0 +1,7 @@
+{
+  "messageId": "<uuid>",
+  "payload": {
+    "type": "ACKNOWLEDGE_ALL_EPISODES"
+  },
+  "protocolVersion": 1
+}

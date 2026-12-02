@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { mergeSettingsEdits } from '../personal/settingsEdits';
+import { useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 
 import { ActionButton } from '../../shared/design-system';
 import { useBcspI18n } from '../../shared/i18n/runtime';
@@ -11,6 +12,7 @@ import type {
 } from '../personal/contracts';
 import {
   LocalPageFrame,
+  LocalRevisionTag,
   completeAction,
   localFailureMessageKey,
   type LocalPageAsyncState,
@@ -26,9 +28,10 @@ export interface SettingsPageProps extends LocalPageAsyncState {
   readonly onDeleteAllSavedViews: () => MaybePromise<void>;
   readonly onPrepareUserDataReset: () => PreparedUserDataReset | Promise<PreparedUserDataReset>;
   readonly onResetCurrentFilters: () => MaybePromise<void>;
-  readonly onUpdateSettings: (value: LocalSettings) => MaybePromise<void>;
+  readonly onUpdateSettings: (value: LocalSettings) => MaybePromise<StoredSettings | void>;
   readonly savedViewCount: number;
   readonly settings: StoredSettings;
+  readonly stateRevision: number;
 }
 
 function validSettings(value: LocalSettings): boolean {
@@ -69,7 +72,11 @@ function sameSettings(left: LocalSettings, right: LocalSettings): boolean {
           === right.soundPolicy.continuousDuration.seconds));
 }
 
-export function SettingsPage({
+export function SettingsPage({ stateRevision, ...props }: SettingsPageProps) {
+  return <SettingsForm key={stateRevision} {...props} />;
+}
+
+function SettingsForm({
   error,
   notice,
   onClearError,
@@ -82,7 +89,7 @@ export function SettingsPage({
   pending = false,
   savedViewCount,
   settings,
-}: SettingsPageProps) {
+}: Omit<SettingsPageProps, 'stateRevision'>) {
   const local = useLocalI18n();
   const shared = useBcspI18n();
   const chinese = local.locale === 'zh-CN';
@@ -93,6 +100,7 @@ export function SettingsPage({
   const volumeId = useId();
   const modeId = useId();
   const maximumId = useId();
+  const maximumHintId = useId();
   const durationId = useId();
   const filtersResetTriggerId = useId();
   const filtersResetConfirmId = useId();
@@ -106,10 +114,12 @@ export function SettingsPage({
   const [confirmScope, setConfirmScope] = useState<ConfirmScope>(null);
   const [preparedReset, setPreparedReset] = useState<PreparedUserDataReset | null>(null);
   const [saveOutcome, setSaveOutcome] = useState<'IDLE' | 'SAVED' | 'FAILED'>('IDLE');
-  const lastSaved = useRef<LocalSettings | null>(null);
+  const baselineVersion = useRef(settings);
+  const lastSaved = useRef<StoredSettings | null>(null);
   const previousConfirmScope = useRef<ConfirmScope>(null);
   const previousPreparedReset = useRef(false);
   const valid = validSettings(draft);
+  const invalidMaximum = !Number.isInteger(draft.soundPolicy.maxAudible) || draft.soundPolicy.maxAudible < 1 || draft.soundPolicy.maxAudible > 255;
   const dirty = !sameSettings(draft, baseline);
   const locked = pending || working !== null;
   const saveState: SettingsSaveState = working === 'SETTINGS'
@@ -124,15 +134,16 @@ export function SettingsPage({
             ? 'DIRTY'
             : 'UNCHANGED';
 
-  useEffect(() => {
-    setDraft(settings.value);
+  useLayoutEffect(() => {
+    const previous = baselineVersion.current;
+    if (settings.revision <= previous.revision) return;
+    baselineVersion.current = settings;
+    setDraft((current) => mergeSettingsEdits(current, previous.value, settings.value));
     setBaseline(settings.value);
-    setSaveOutcome(lastSaved.current !== null && sameSettings(lastSaved.current, settings.value)
-      ? 'SAVED'
-      : 'IDLE');
-  }, [settings.revision, settings.value]);
+    setSaveOutcome(lastSaved.current?.revision === settings.revision && sameSettings(lastSaved.current.value, settings.value) ? 'SAVED' : 'IDLE');
+  }, [settings]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (confirmScope !== null) {
       const confirmId = confirmScope === 'FILTERS' ? filtersResetConfirmId : viewsResetConfirmId;
       document.getElementById(confirmId)?.focus();
@@ -157,7 +168,7 @@ export function SettingsPage({
     viewsResetTriggerId,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (preparedReset !== null) {
       document.getElementById(fullResetConfirmId)?.focus();
     } else if (previousPreparedReset.current) {
@@ -177,14 +188,21 @@ export function SettingsPage({
     const submitted = draft;
     setWorking('SETTINGS');
     setSaveOutcome('IDLE');
-    const completed = await completeAction(() => onUpdateSettings(submitted));
-    setWorking(null);
-    if (completed) {
-      lastSaved.current = submitted;
-      setBaseline(submitted);
+    const base = baselineVersion.current;
+    try {
+      const acknowledged = await onUpdateSettings(submitted);
+      const current = baselineVersion.current;
+      const receipt = acknowledged ?? (sameSettings(current.value, submitted) ? current : { revision: base.revision, value: submitted });
+      if (receipt.revision < baselineVersion.current.revision) return;
+      lastSaved.current = receipt;
+      baselineVersion.current = receipt;
+      setBaseline(receipt.value);
+      setDraft((current) => mergeSettingsEdits(current, submitted, receipt.value));
       setSaveOutcome('SAVED');
-    } else {
+    } catch {
       setSaveOutcome('FAILED');
+    } finally {
+      setWorking(null);
     }
   }
 
@@ -244,9 +262,7 @@ export function SettingsPage({
           <h3 className="local-personal__section-title" id="local-settings-preferences-title">
             {local.t('local.settings.preferences')}
           </h3>
-          <span className="local-personal__badge" data-state="REVISION">
-            {local.t('local.saved.revision', { revision: local.formatNumber(settings.revision) })}
-          </span>
+          <LocalRevisionTag revision={settings.revision} />
         </header>
         <form onSubmit={save}>
           <div className="local-personal__settings">
@@ -378,6 +394,8 @@ export function SettingsPage({
               <label htmlFor={maximumId}>{local.t('local.settings.max_audible')}</label>
               <input
                 disabled={locked}
+                aria-describedby={maximumHintId}
+                aria-invalid={invalidMaximum || undefined}
                 id={maximumId}
                 inputMode="numeric"
                 max={255}
@@ -394,6 +412,9 @@ export function SettingsPage({
                 type="number"
                 value={draft.soundPolicy.maxAudible}
               />
+              <p className="local-personal__meta" id={maximumHintId}>
+                {invalidMaximum ? shared.t('watch.invalid_max_range', { max: 255 }) : local.t('local.settings.watch_policy_hint')}
+              </p>
             </div>
             <div className="local-personal__field">
               <label htmlFor={durationId}>{local.t('local.settings.duration')}</label>

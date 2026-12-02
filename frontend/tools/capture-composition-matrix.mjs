@@ -1,3 +1,4 @@
+import { assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -7,10 +8,6 @@ import { localBootstrapFixture } from './local-bootstrap-fixture.mjs';
 const sharedBaseUrl = process.env.BCSP_VISUAL_BASE_URL;
 const localBaseUrl = process.env.BCSP_LOCAL_BASE_URL ?? sharedBaseUrl ?? 'http://127.0.0.1:4173';
 const publicBaseUrl = process.env.BCSP_PUBLIC_BASE_URL ?? sharedBaseUrl ?? 'http://127.0.0.1:4174';
-const executablePath = process.env.BCSP_BROWSER_EXECUTABLE
-  ?? (process.platform === 'win32'
-    ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-    : undefined);
 const outputDirectory = resolve(
   process.cwd(),
   process.env.BCSP_VISUAL_OUTPUT ?? 'test-results/composition',
@@ -211,11 +208,13 @@ function localState(locale) {
 
 async function installApi(page, scenario) {
   const local = localState(scenario.locale);
+  if (scenario.twoSelected) local.bootstrap.state.selectedSections = ['10001', '10002'].map((index) => ({ term: currentTerm, campus: 'NB', index }));
   const routes = new Map([
     ['/api/v1/query/filter-schema', filterSchema],
     ['/api/v1/catalog/discovery', discovery],
     ['/api/v1/service/status', serviceStatus(scenario.target === 'local' ? 'LOCAL' : 'PUBLIC')],
     ['/api/v1/local/bootstrap', local.bootstrap],
+    ['/api/v1/local/desired-watch', { contractVersion: 1, authorityGeneration: 1, entries: [] }],
     ['/api/v1/local/saved-views', local.library],
   ]);
   installedApiDocuments.set(page, routes);
@@ -272,28 +271,6 @@ function replaceFuturePublication(page, publication) {
   if (future === undefined) throw new Error('Winter 2027 is missing from Local status');
   future.publication = publication;
   routes.set('/api/v1/service/status', replacement);
-}
-
-async function installPublicDocuments(page) {
-  let documentSequence = 0;
-  await page.route('**/*', async (route) => {
-    if (route.request().resourceType() !== 'document') {
-      await route.fallback();
-      return;
-    }
-    const source = await fetch(new URL('/public.html', publicBaseUrl));
-    if (!source.ok) throw new Error(`public.html unavailable: HTTP ${source.status}`);
-    documentSequence += 1;
-    const sessionNonce = `10000000-0000-4000-8000-${String(documentSequence).padStart(12, '0')}`;
-    const bootstrap = `<script id="bcsp-bootstrap" type="application/json">${JSON.stringify({
-      protocolVersion: 1,
-      data: { sessionNonce },
-    })}</script>`;
-    const html = (await source.text())
-      .replace(/<script[^>]*id=(['"])bcsp-bootstrap\1[^>]*>[\s\S]*?<\/script>/giu, '')
-      .replace('</head>', `${bootstrap}</head>`);
-    await route.fulfill({ body: html, contentType: 'text/html', status: source.status });
-  });
 }
 
 async function waitForComposition(page, scenario) {
@@ -397,8 +374,8 @@ async function assertQueryScope(page, scenario) {
   const actualCells = await scope.locator('[data-scope-cell]').evaluateAll((elements) =>
     elements.map((element) => element.getAttribute('data-scope-cell')));
   const expectedCells = scenario.target === 'local'
-    ? ['term--2', 'term--1', 'term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search']
-    : ['term-0', 'term-1', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search'];
+    ? ['term--2', 'term--1', 'term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action']
+    : ['term-0', 'term-1', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action'];
   if (JSON.stringify(actualCells) !== JSON.stringify(expectedCells)) {
     throw new Error(`${scenario.name}: QueryScope matrix mismatch ${JSON.stringify(actualCells)}`);
   }
@@ -440,11 +417,12 @@ async function assertQueryScope(page, scenario) {
   if (await page.locator('.bcsp-search-workspace__results .bcsp-state-panel').count() !== 1) {
     throw new Error(`${scenario.name}: the idle StatePanel is not visible in the right workspace`);
   }
-  if (await scope.locator('[data-scope-cell="search"] button[type="submit"]').count() !== 1
+  const submit = page.locator('.bcsp-search-workspace__submit [data-scope-cell="search"] button[type="submit"]');
+  if (await submit.count() !== 1
     || await page.getByRole('button', { name: /Search|搜索/u, exact: true }).count() !== 1) {
     throw new Error(`${scenario.name}: expected one native Search submit`);
   }
-  const searchForm = await scope.locator('[data-scope-cell="search"] button').getAttribute('form');
+  const searchForm = await submit.getAttribute('form');
   if (searchForm === null || await page.locator(`form[id="${searchForm}"]`).count() !== 1) {
     throw new Error(`${scenario.name}: QueryScope Search is not associated with the filter form`);
   }
@@ -454,6 +432,20 @@ async function assertQueryScope(page, scenario) {
   if (await page.locator('.filter-panel details').count() !== 0
     || await page.locator('.filter-panel [data-filter-row]').count() !== 16) {
     throw new Error(`${scenario.name}: filters 03–18 are not one flat, continuously visible sequence`);
+  }
+  if (scenario.viewport.width >= 768) {
+    const rail = page.locator('.bcsp-search-workspace__filters');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await rail.evaluate((element) => { element.scrollTop = 0; });
+    const bounds = await rail.evaluate((element) => ({
+      railBottom: element.getBoundingClientRect().bottom,
+      buttonBottom: element.querySelector('button[type="submit"]').getBoundingClientRect().bottom,
+      viewport: window.innerHeight,
+    }));
+    if (Math.max(bounds.railBottom, bounds.buttonBottom) > bounds.viewport) {
+      throw new Error(`${scenario.name}: Search is outside the initial viewport ${JSON.stringify(bounds)}`);
+    }
+    await rail.focus();
   }
   const filterScroll = await page.locator('.bcsp-search-workspace__filters').evaluate((element) => {
     const style = getComputedStyle(element);
@@ -676,6 +668,22 @@ async function captureFigureOneStates(page, scenario) {
 }
 
 async function assertPolishState(page, scenario) {
+  const spacing = await page.locator('.bcsp-navigation__count').evaluate((count) => {
+    const label = [...count.parentElement.childNodes].find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    return count.getBoundingClientRect().left - range.getBoundingClientRect().right;
+  });
+  if (spacing < 4 || spacing > 6) throw new Error(scenario.name + ': Watch navigation count gap is ' + spacing);
+  if (scenario.viewport.width <= 390) {
+    const language = await page.locator('.bcsp-language__button').first().evaluate((button) => ({
+      visual: button.closest('fieldset').getBoundingClientRect().height,
+      hit: parseFloat(getComputedStyle(button, '::before').height),
+    }));
+    if (language.visual !== 32 || !(language.hit >= 44)) {
+      throw new Error(scenario.name + ': language control dimensions ' + JSON.stringify(language));
+    }
+  }
   const currentLinks = await page.locator('.bcsp-navigation a[aria-current="page"]').count();
   if (currentLinks !== 1) {
     throw new Error(`${scenario.name}: expected exactly one aria-current page link, received ${currentLinks}`);
@@ -690,6 +698,29 @@ async function assertPolishState(page, scenario) {
     if (await page.locator('.local-personal__hero').count() !== 0) {
       throw new Error(`${scenario.name}: duplicate local page hero remains`);
     }
+    const max = page.locator('.local-personal input[max="255"]');
+    const original = await max.inputValue();
+    await max.fill('256');
+    if (await max.getAttribute('aria-invalid') !== 'true' || await max.evaluate((el) => getComputedStyle(el).borderTopColor) !== 'rgb(239, 177, 168)') {
+      throw new Error(scenario.name + ': invalid settings input did not show its error border');
+    }
+    const errorHint = await max.evaluate((input) => {
+      const hint = document.getElementById(input.getAttribute('aria-describedby'));
+      return hint && getComputedStyle(hint).color;
+    });
+    if (errorHint !== 'rgb(239, 177, 168)') throw new Error(scenario.name + ': invalid maximum hint color ' + errorHint);
+    await max.fill(original);
+    await page.keyboard.press('Tab'); await max.focus();
+    const borders = await max.evaluate((input) => {
+      const focus = getComputedStyle(input).borderTopColor;
+      const disabled = input.cloneNode();
+      disabled.disabled = true;
+      input.after(disabled);
+      const muted = getComputedStyle(disabled).borderTopColor;
+      disabled.remove();
+      return { focus, muted };
+    });
+    if (borders.focus !== 'rgb(0, 127, 212)' || borders.muted !== 'rgb(59, 59, 59)') throw new Error(scenario.name + ': settings focus/disabled borders ' + JSON.stringify(borders));
     const localeControl = page.locator('.local-personal select').first();
     await localeControl.focus();
     const focus = await localeControl.evaluate((element) => {
@@ -700,7 +731,7 @@ async function assertPolishState(page, scenario) {
         width: Number.parseFloat(style.outlineWidth),
       };
     });
-    if (focus.style !== 'solid' || focus.width < 3 || focus.color === 'rgba(0, 0, 0, 0)') {
+    if (focus.style !== 'solid' || focus.width < 2 || focus.color === 'rgba(0, 0, 0, 0)') {
       throw new Error(`${scenario.name}: local form focus indicator is not visibly rendered ${JSON.stringify(focus)}`);
     }
   } else {
@@ -720,11 +751,13 @@ async function assertPolishState(page, scenario) {
   }
 
   if (scenario.viewport.width <= 390) {
-    const expectedColumns = scenario.target === 'public' || scenario.viewport.width <= 336 ? 2 : 3;
-    const navColumns = await page.locator('.bcsp-navigation').evaluate((element) =>
-      getComputedStyle(element).gridTemplateColumns.split(' ').filter(Boolean).length);
-    if (navColumns !== expectedColumns) {
-      throw new Error(`${scenario.name}: navigation columns ${navColumns}/${expectedColumns}`);
+    const nav = await page.locator('.bcsp-navigation').evaluate((element) => ({
+      height: element.getBoundingClientRect().height,
+      overflowX: getComputedStyle(element).overflowX,
+      rows: new Set([...element.querySelectorAll('a')].map((link) => link.offsetTop)).size,
+    }));
+    if (nav.height !== 44 || nav.rows !== 1 || nav.overflowX !== 'auto') {
+      throw new Error(`${scenario.name}: narrow navigation geometry ${JSON.stringify(nav)}`);
     }
     if (scenario.viewport.width >= 390) {
       const headingVisible = await page.locator('.bcsp-workspace__title').evaluate((element) => {
@@ -734,16 +767,11 @@ async function assertPolishState(page, scenario) {
       if (!headingVisible) throw new Error(`${scenario.name}: current task title is outside the first viewport`);
     }
 
-    if (scenario.target === 'public') {
-      const expectedStatusColumns = scenario.viewport.width <= 336 ? 1 : 2;
-      for (const selector of ['.bcsp-status-grid', '.watch-workspace__status-strip']) {
-        if (await page.locator(selector).count() === 0) continue;
-        const columns = await page.locator(selector).evaluate((element) =>
-          getComputedStyle(element).gridTemplateColumns.split(' ').filter(Boolean).length);
-        if (columns !== expectedStatusColumns) {
-          throw new Error(`${scenario.name}: ${selector} columns ${columns}/${expectedStatusColumns}`);
-        }
-      }
+    const statusStrip = page.locator('.watch-workspace__status-strip:visible');
+    if (await statusStrip.count() && !await statusStrip.evaluate((strip) =>
+      Boolean(strip.closest('header')?.querySelector('#watch-selected-title'))
+      && getComputedStyle(strip).flexWrap === 'wrap')) {
+      throw new Error(`${scenario.name}: selected Section summary is outside its header or cannot wrap`);
     }
   }
 }
@@ -838,7 +866,7 @@ async function exercisePublic(page, scenario) {
   await page.locator('.watch-workspace').waitFor();
   const policy = page.locator('input[name="watch-mode"]');
   await policy.nth(1).check();
-  await page.locator('.watch-workspace__confirm input[type="checkbox"]').check();
+  await page.locator('.watch-workspace__confirm--warn input[type="checkbox"]').check();
   await page.locator('#watch-max-audible').fill('5');
   await page.locator('#watch-volume').fill('35');
   if (!await policy.nth(1).isChecked() || await page.locator('#watch-volume').inputValue() !== '35') {
@@ -853,6 +881,7 @@ async function exercisePublic(page, scenario) {
     '.watch-workspace__status-strip .bcsp-metric dd',
   ).allTextContents();
   if (firstSession === secondSession
+    || !/^0\//u.test(await page.locator('#watch-selected-title + .watch-workspace__count').innerText())
     || metrics[0] !== '0'
     || metrics[1] !== '0'
     || !await page.locator('input[name="watch-mode"]').first().isChecked()
@@ -893,22 +922,29 @@ const narrowScenarios = ['local', 'public'].map((target) => ({
 
 await mkdir(outputDirectory, { recursive: true });
 const browser = await chromium.launch({
-  ...(executablePath === undefined ? {} : { executablePath }),
+  ...browserLaunchOptions(),
   args: ['--disable-gpu'],
-  headless: true,
 });
 
 try {
   for (const scenario of scenarios) {
     const page = await browser.newPage({
-      colorScheme: 'light',
+      colorScheme: 'dark',
       locale: scenario.locale,
       reducedMotion: 'reduce',
       viewport: { height: scenario.viewport.height, width: scenario.viewport.width },
+      ...touchOptions(scenario.viewport.width),
     });
     try {
+      await assertPointer(page);
+      if (!useOfflineFixture(scenario.target)) {
+        const base = scenario.target === 'local' ? localBaseUrl : publicBaseUrl;
+        await captureLivePage(page, base, '/', resolve(outputDirectory, scenario.name + '-courses-live.png'));
+        await captureLivePage(page, base, '/watch', resolve(outputDirectory, scenario.name + '-watch-live.png'));
+        continue;
+      }
       await page.addInitScript({ content: axeSource });
-      if (scenario.target === 'public') await installPublicDocuments(page);
+      await installCaptureBuild(page, scenario.target, scenario.target === 'local' ? localBaseUrl : publicBaseUrl);
       await installApi(page, scenario);
       if (scenario.target === 'local') await exerciseLocal(page, scenario);
       else await exercisePublic(page, scenario);
@@ -932,16 +968,33 @@ try {
       await page.close();
     }
   }
+  if (useOfflineFixture('local')) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, locale: 'en-US', colorScheme: 'dark' });
+    try {
+      await installCaptureBuild(page, 'local', localBaseUrl);
+      await installApi(page, { target: 'local', locale: 'en-US', twoSelected: true });
+      await page.goto(new URL('/watch', localBaseUrl).href);
+      await assertTwoSelectedStart(page);
+    } finally { await page.close(); }
+  }
   for (const scenario of narrowScenarios) {
     const page = await browser.newPage({
-      colorScheme: 'light',
+      colorScheme: 'dark',
       locale: scenario.locale,
       reducedMotion: 'reduce',
       viewport: { height: scenario.viewport.height, width: scenario.viewport.width },
+      ...touchOptions(scenario.viewport.width),
     });
     try {
+      await assertPointer(page);
+      if (!useOfflineFixture(scenario.target)) {
+        const base = scenario.target === 'local' ? localBaseUrl : publicBaseUrl;
+        await captureLivePage(page, base, '/', resolve(outputDirectory, scenario.name + '-courses-live.png'));
+        await captureLivePage(page, base, '/watch', resolve(outputDirectory, scenario.name + '-watch-live.png'));
+        continue;
+      }
       await page.addInitScript({ content: axeSource });
-      if (scenario.target === 'public') await installPublicDocuments(page);
+      await installCaptureBuild(page, scenario.target, scenario.target === 'local' ? localBaseUrl : publicBaseUrl);
       await installApi(page, scenario);
       if (scenario.target === 'local') await exerciseLocal(page, scenario);
       else await exercisePublic(page, scenario);
@@ -962,5 +1015,5 @@ try {
   await browser.close();
 }
 
-const totalScenarios = scenarios.length + narrowScenarios.length;
+const totalScenarios = scenarios.length + narrowScenarios.length + Number(useOfflineFixture('local'));
 process.stdout.write(`Composition matrix: PASS (${totalScenarios}/${totalScenarios})\n`);

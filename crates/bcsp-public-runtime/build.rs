@@ -377,6 +377,11 @@ fn copy_runtime_distribution(
 ) -> io::Result<()> {
     fs::create_dir_all(destination)?;
     fs::copy(source.join("public.html"), destination.join("public.html"))?;
+    // Internal metadata for cache policy. Only paths under assets/ are routable.
+    fs::copy(
+        source.join("asset-manifest.json"),
+        destination.join("asset-manifest.json"),
+    )?;
     for asset in runtime_assets {
         let source_path = source.join(asset);
         let destination_path = destination.join(asset);

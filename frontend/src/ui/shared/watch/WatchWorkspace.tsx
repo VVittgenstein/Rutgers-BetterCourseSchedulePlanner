@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import { ActionButton, Metric, StatusSignal } from '../design-system';
 import {
   circuitStateMessageKeys,
+  deterministicTermLabel,
+  watchReasonText,
+  startReasons,
   episodeStateMessageKeys,
   freshnessMessageKeys,
   openStateMessageKeys,
@@ -19,7 +22,8 @@ import type {
   SectionKey,
   WatchPolicyV1,
 } from '../product';
-import { findIntentEntry } from './intent';
+import { RouterLink, sectionHref } from '../routing';
+import { awaitingStop, canStartIntent, findIntentEntry, samePolicy } from './intent';
 import { intentStateMessageKeys } from './intentLabels';
 import {
   DEFAULT_WATCH_POLICY,
@@ -73,7 +77,7 @@ function formatTime(
   return Number.isFinite(timestamp) ? format(timestamp) : i18n.t('common.invalid_timestamp');
 }
 
-function Fact({ label, value }: { readonly label: string; readonly value: string }) {
+function Fact({ label, value }: { readonly label: string; readonly value: ReactNode }) {
   return (
     <div className="watch-telemetry__fact">
       <dt>{label}</dt>
@@ -155,7 +159,7 @@ function SectionTelemetry({ status }: { readonly status: OpenSectionStatusV1 }) 
           {i18n.t(openStateMessageKeys[status.state])}
         </span>
       </div>
-      <p className="watch-workspace__meta">{status.sectionKey.term} / {status.sectionKey.campus}</p>
+      <p className="watch-workspace__meta"><samp>{status.sectionKey.term} / {status.sectionKey.campus}</samp></p>
       <p className="watch-workspace__meta">{i18n.t('watch.telemetry.observed', { time: observedAt })}</p>
       <p className="watch-workspace__meta">{i18n.t('watch.telemetry.lag', {
         certainty: status.freshness.uncertainty === null
@@ -251,8 +255,8 @@ function TelemetryResourceState({ resource }: { readonly resource: WatchTelemetr
               <Fact label={i18n.t('watch.telemetry.http_status')} value={resource.error.httpStatus === null
                 ? i18n.t('common.not_exposed')
                 : i18n.formatNumber(resource.error.httpStatus)} />
-              <Fact label={i18n.t('watch.telemetry.api_code')} value={resource.error.apiCode ?? i18n.t('common.not_exposed')} />
-              <Fact label={i18n.t('watch.telemetry.trace_id')} value={resource.error.traceId ?? i18n.t('common.not_exposed')} />
+              <Fact label={i18n.t('watch.telemetry.api_code')} value={resource.error.apiCode === null ? i18n.t('common.not_exposed') : <samp>{resource.error.apiCode}</samp>} />
+              <Fact label={i18n.t('watch.telemetry.trace_id')} value={resource.error.traceId === null ? i18n.t('common.not_exposed') : <samp>{resource.error.traceId}</samp>} />
             </dl>
           </details>
         </div>
@@ -267,35 +271,44 @@ function OpenTelemetryPanel() {
   const hasTelemetryTargets = watch.selected.length > 0 || watch.active.length > 0;
   return (
     <section className="watch-telemetry" aria-labelledby="watch-telemetry-title">
-      <header className="watch-workspace__section-head">
-        <h3 className="watch-workspace__section-title" id="watch-telemetry-title">{i18n.t('watch.telemetry.title')}</h3>
-        <ActionButton busy={watch.telemetryLoading} onClick={() => void watch.refreshTelemetry()}>
-          {i18n.t('watch.telemetry.read')}
-        </ActionButton>
-      </header>
-      {watch.telemetryResources.length === 0 ? null : (
-        <div className="watch-telemetry__resources">
-          {watch.telemetryResources.map((resource) => (
-            <TelemetryResourceState key={resource.key} resource={resource} />
-          ))}
+      <details className="watch-workspace__diagnostics">
+        <summary>
+          <h3 className="watch-workspace__section-title" id="watch-telemetry-title">{i18n.t('watch.telemetry.title')}</h3>
+        </summary>
+        <div className="watch-telemetry__body">
+          <div className="watch-workspace__section-head">
+            <dl className="watch-workspace__diagnostic-facts">
+              <Fact label={i18n.t('watch.diagnostics.transport')} value={`WebSocket / ${watch.connection}`} />
+            </dl>
+            <ActionButton busy={watch.telemetryLoading} onClick={() => void watch.refreshTelemetry()}>
+              {i18n.t('watch.telemetry.read')}
+            </ActionButton>
+          </div>
+          {watch.telemetryResources.length === 0 ? null : (
+            <div className="watch-telemetry__resources">
+              {watch.telemetryResources.map((resource) => (
+                <TelemetryResourceState key={resource.key} resource={resource} />
+              ))}
+            </div>
+          )}
+          {watch.batchStatuses.length === 0 && !hasTelemetryTargets ? (
+            <p className="watch-workspace__empty">{i18n.t('watch.telemetry.empty')}</p>
+          ) : watch.batchStatuses.length > 0 ? (
+            <div className="watch-telemetry__grid">
+              {watch.batchStatuses.map((status) => (
+                <BatchTelemetry key={`${status.batch.term}-${status.batch.campus}`} status={status} />
+              ))}
+            </div>
+          ) : null}
+          {watch.sectionStatuses.length === 0 ? null : (
+            <div className="watch-telemetry__sections" role="group" aria-label={i18n.t('watch.telemetry.sections_label')}>
+              {watch.sectionStatuses.map((status) => (
+                <SectionTelemetry key={sectionLabel(status.sectionKey)} status={status} />
+              ))}
+            </div>
+          )}
         </div>
-      )}
-      {watch.batchStatuses.length === 0 && !hasTelemetryTargets ? (
-        <p className="watch-workspace__empty">{i18n.t('watch.telemetry.empty')}</p>
-      ) : watch.batchStatuses.length > 0 ? (
-        <div className="watch-telemetry__grid">
-          {watch.batchStatuses.map((status) => (
-            <BatchTelemetry key={`${status.batch.term}-${status.batch.campus}`} status={status} />
-          ))}
-        </div>
-      ) : null}
-      {watch.sectionStatuses.length === 0 ? null : (
-        <div className="watch-telemetry__sections" aria-label={i18n.t('watch.telemetry.sections_label')}>
-          {watch.sectionStatuses.map((status) => (
-            <SectionTelemetry key={sectionLabel(status.sectionKey)} status={status} />
-          ))}
-        </div>
-      )}
+      </details>
     </section>
   );
 }
@@ -320,10 +333,18 @@ function SelectedSectionManager({
 }) {
   const i18n = useBcspI18n();
   const watch = useLiveWatch();
+  const connectionSignal = watch.connection === 'OPEN'
+    ? 'ready'
+    : watch.connection === 'CONNECTING'
+      ? 'refreshing'
+      : watch.connection === 'ERROR'
+        ? 'offline'
+      : 'unknown';
   // With durable intent, "not started yet" is a fact about the SERVER's
   // stored rows, not about this page's connection. A section already wanted
   // is not offered again; a section whose intent could not be read is not
   // offered either, because offering it would mean guessing.
+  const intentText = watch.intentText ?? (() => i18n.t('common.unknown'));
   const intentEnabled = watch.intentStatus !== 'DISABLED';
   const intentReady = watch.intentStatus === 'READY' && watch.intent !== null;
   const intentUnavailable = watch.intentStatus === 'FAILED';
@@ -364,22 +385,32 @@ function SelectedSectionManager({
       !watch.isActive(sectionKey) && watch.isWatchable(sectionKey)).length
     : intentReady
       ? watch.selected.filter((sectionKey) =>
-        findIntentEntry(watch.intent, sectionKey)?.policy == null).length
+        canStartIntent(findIntentEntry(watch.intent, sectionKey))).length
       : 0;
   return (
-    <section aria-labelledby="watch-selected-title">
+    <section className="watch-workspace__panel" aria-labelledby="watch-selected-title">
       <header className="watch-workspace__section-head">
         <h3 className="watch-workspace__section-title" id="watch-selected-title">{i18n.t('watch.selected_title')}</h3>
-        <span className="watch-workspace__count" aria-label={i18n.t('watch.selected_count', {
+        <span className="watch-workspace__count" role="group" aria-label={i18n.t('watch.selected_count', {
           count: i18n.formatNumber(watch.selected.length),
           max: i18n.formatNumber(watch.maximumSelectedSections),
         })}>
           {i18n.formatNumber(watch.selected.length)}/{i18n.formatNumber(watch.maximumSelectedSections)}
         </span>
+        <div className="watch-workspace__status-strip" role="group" aria-label={i18n.t('watch.session_status')}>
+          <StatusSignal
+            label={connectionLabel(watch.connection, watch.active.length, watch.muted, i18n)}
+            state={connectionSignal}
+          />
+          <Metric label={i18n.t('watch.metric.active')} value={i18n.formatNumber(watch.active.length)} />
+          <Metric label={i18n.t('watch.metric.open_episodes')} value={i18n.formatNumber(
+            watch.episodes.filter((episode) => episode.state === 'UNACKNOWLEDGED').length,
+          )} />
+        </div>
       </header>
       {intentUnavailable ? (
         <p className="watch-workspace__empty" data-state="ATTENTION" role="alert">
-          {i18n.t('watch.intent.unavailable_detail')}
+          {intentText('unavailable_detail')}
         </p>
       ) : null}
       {managed.length === 0 ? (
@@ -403,11 +434,11 @@ function SelectedSectionManager({
                 ? 'READY'
                 : intentState;
             const badgeLabel = watch.intentStatus === 'FAILED'
-              ? i18n.t('watch.intent.unavailable')
+              ? intentText('unavailable')
               : watch.intentStatus === 'LOADING'
-                ? i18n.t('watch.intent.loading')
+                ? intentText('loading')
                 : intentState !== null
-                  ? i18n.t(intentStateMessageKeys[intentState])
+                  ? intentText(intentStateMessageKeys[intentState])
                   : pending
                     ? i18n.t('watch.state.starting')
                     : active === undefined
@@ -424,7 +455,7 @@ function SelectedSectionManager({
               <li className="watch-workspace__item" key={sectionLabel(sectionKey)}>
                 <div>
                   <div className="watch-workspace__identity">
-                    <strong className="watch-workspace__index">{sectionKey.index}</strong>
+                    <RouterLink className="watch-workspace__index" to={sectionHref(sectionKey)}>{sectionKey.index}</RouterLink>
                     <span
                       className="watch-workspace__badge"
                       data-state={watch.intentStatus === 'FAILED' ? 'ATTENTION' : badgeState}
@@ -433,7 +464,7 @@ function SelectedSectionManager({
                     </span>
                     {saved ? (
                       <span className="watch-workspace__badge" data-state="SAVED">
-                        {i18n.t('watch.intent.unmanaged')}
+                        {intentText('unmanaged')}
                       </span>
                     ) : null}
                     {observation === undefined ? null : (
@@ -442,23 +473,23 @@ function SelectedSectionManager({
                       </span>
                     )}
                   </div>
-                  <p className="watch-workspace__meta">{sectionKey.term} / {sectionKey.campus}</p>
+                  <p className="watch-workspace__meta">{deterministicTermLabel(sectionKey.term, i18n)} · <samp>{sectionKey.campus}</samp></p>
                   {saved ? (
-                    <p className="watch-workspace__meta">{i18n.t('watch.intent.unmanaged_detail')}</p>
+                    <p className="watch-workspace__meta">{intentText('unmanaged_detail')}</p>
                   ) : null}
                   {active === undefined && intentState === null && !watchable ? (
                     <p className="watch-workspace__meta">{i18n.t('watch.term_out_of_range_detail')}</p>
                   ) : null}
                   {entry?.problem == null ? null : (
                     <p className="watch-workspace__meta" data-state="ATTENTION">
-                      {i18n.t(entry.problem.permanent
-                        ? 'watch.intent.problem_permanent'
-                        : 'watch.intent.problem_transient', { reason: entry.problem.reason })}
+                      {intentText(entry.problem.permanent ? 'problem_permanent' : 'problem_transient', {
+                        reason: watchReasonText(i18n, startReasons, entry.problem.reason),
+                      })}
                     </p>
                   )}
                   {intentEnabled && !removable && !wanted ? (
                     <p className="watch-workspace__meta" data-state="ATTENTION">
-                      {i18n.t('watch.intent.remove_blocked')}
+                      {intentText('remove_blocked')}
                     </p>
                   ) : null}
                   {shownPolicy === undefined ? null : (
@@ -496,7 +527,17 @@ function SelectedSectionManager({
                         </ActionButton>
                       </div>
                     )
-                    : (
+                    : !removable ? (
+                      <div className="watch-workspace__actions">
+                        {awaitingStop(entry) && intentReady && (
+                          <ActionButton tone="danger-outline" onClick={() => void watch.setSectionIntent(sectionKey, null)}>
+                            {intentText('retry_stop')}
+                          </ActionButton>
+                        )}
+                        <ActionButton onClick={() => void watch.refreshIntent()}>{intentText('refresh')}</ActionButton>
+                        <ActionButton disabled tone="quiet">{i18n.t('watch.remove')}</ActionButton>
+                      </div>
+                    ) : (
                       <ActionButton
                         disabled={!removable}
                         onClick={() => watch.remove(sectionKey)}
@@ -565,18 +606,19 @@ function AlertCenter() {
     episode.notificationMode === 'CONTINUOUS'
     && (episode.state === 'UNACKNOWLEDGED' || episode.state === 'TIMED_OUT')
     && !visibleEpisodeIds.has(episode.episodeId));
+  const empty = watch.alerts.length === 0 && hiddenActionableEpisodes.length === 0;
   return (
-    <section aria-labelledby="watch-alerts-title">
-      <header className="watch-workspace__section-head">
+    <section aria-labelledby="watch-alerts-title" data-empty={empty || undefined}>
+      <header className={empty ? 'watch-workspace__section-head bcsp-visually-hidden' : 'watch-workspace__section-head'}>
         <h3 className="watch-workspace__section-title" id="watch-alerts-title">{i18n.t('watch.alert_center')}</h3>
         {unacknowledged.length === 0 ? null : (
-          <ActionButton onClick={watch.acknowledgeAll} tone="accent">
+          <ActionButton onClick={watch.acknowledgeAll}>
             {i18n.t('action.acknowledge_all')}
           </ActionButton>
         )}
       </header>
-      {watch.alerts.length === 0 && hiddenActionableEpisodes.length === 0 ? (
-        <p className="watch-workspace__empty">{i18n.t('watch.no_alerts')}</p>
+      {empty ? (
+        <p className="watch-workspace__empty watch-workspace__lede">{i18n.t('watch.no_alerts')}</p>
       ) : (
         <div className="watch-workspace__alerts">
           {watch.alerts.map((alert) => {
@@ -598,10 +640,10 @@ function AlertCenter() {
               </div>
               <div className="watch-workspace__actions">
                 {episode.notificationMode === 'CONTINUOUS' && episode.state === 'UNACKNOWLEDGED' ? (
-                  <ActionButton onClick={() => watch.acknowledge(episode)} tone="accent">{i18n.t('action.acknowledge')}</ActionButton>
+                  <ActionButton onClick={() => watch.acknowledge(episode)}>{i18n.t('action.acknowledge')}</ActionButton>
                 ) : null}
                 {episode.notificationMode === 'CONTINUOUS' && episode.state === 'TIMED_OUT' ? (
-                  <ActionButton onClick={() => watch.resume(episode)} tone="accent">{i18n.t('watch.resume_alarm')}</ActionButton>
+                  <ActionButton onClick={() => watch.resume(episode)}>{i18n.t('watch.resume_alarm')}</ActionButton>
                 ) : null}
                 <ActionButton onClick={() => watch.dismissAlert(alert)} tone="quiet">{i18n.t('watch.dismiss_alert')}</ActionButton>
               </div>
@@ -622,9 +664,9 @@ function AlertCenter() {
               </div>
               <div className="watch-workspace__actions">
                 {episode.state === 'UNACKNOWLEDGED' ? (
-                  <ActionButton onClick={() => watch.acknowledge(episode)} tone="accent">{i18n.t('action.acknowledge')}</ActionButton>
+                  <ActionButton onClick={() => watch.acknowledge(episode)}>{i18n.t('action.acknowledge')}</ActionButton>
                 ) : (
-                  <ActionButton onClick={() => watch.resume(episode)} tone="accent">{i18n.t('watch.resume_alarm')}</ActionButton>
+                  <ActionButton onClick={() => watch.resume(episode)}>{i18n.t('watch.resume_alarm')}</ActionButton>
                 )}
               </div>
             </article>
@@ -636,93 +678,53 @@ function AlertCenter() {
 }
 
 export interface WatchWorkspaceProps {
+  readonly maximumAudible?: number | undefined;
   readonly initialPolicy?: WatchPolicyV1 | undefined;
   readonly onPolicyChange?: ((policy: WatchPolicyV1) => void) | undefined;
 }
 
 export function WatchWorkspace({
   initialPolicy = DEFAULT_WATCH_POLICY,
+  maximumAudible = Number.MAX_SAFE_INTEGER,
   onPolicyChange,
 }: WatchWorkspaceProps = {}) {
   const i18n = useBcspI18n();
   const watch = useLiveWatch();
-  const [notificationMode, setNotificationMode] = useState<WatchPolicyV1['notificationMode']>(
-    initialPolicy.notificationMode,
-  );
-  const [maxAudible, setMaxAudible] = useState(initialPolicy.maxAudible);
-  const [durationKind, setDurationKind] = useState<'FINITE' | 'UNLIMITED'>(
-    initialPolicy.continuousDuration.kind,
-  );
+  const [draft, setDraft] = useState<WatchPolicyV1 | null>(null);
   const [continuousConfirmed, setContinuousConfirmed] = useState(false);
-  const initialPolicyRender = useRef(true);
-  const onPolicyChangeRef = useRef(onPolicyChange);
-  onPolicyChangeRef.current = onPolicyChange;
-  const validMaximum = Number.isSafeInteger(maxAudible) && maxAudible > 0;
-  const policy = useMemo<WatchPolicyV1>(() => ({
-    notificationMode,
-    maxAudible: validMaximum ? maxAudible : DEFAULT_WATCH_POLICY.maxAudible,
-    continuousDuration: durationKind === 'UNLIMITED'
-      ? { kind: 'UNLIMITED' }
-      : { kind: 'FINITE', seconds: 600 },
-  }), [durationKind, maxAudible, notificationMode, validMaximum]);
+  const policy = draft ?? initialPolicy;
+  const { notificationMode, maxAudible } = policy;
+  const durationKind = policy.continuousDuration.kind;
+  const validMaximum = Number.isSafeInteger(maxAudible) && maxAudible >= 1 && maxAudible <= maximumAudible;
   const policyReady = validMaximum && (notificationMode === 'ONE_SHOT' || continuousConfirmed);
   useEffect(() => {
-    if (initialPolicyRender.current) {
-      initialPolicyRender.current = false;
-      return;
-    }
-    if (policyReady) onPolicyChangeRef.current?.(policy);
-  }, [policy, policyReady]);
-  const connectionSignal = watch.connection === 'OPEN'
-    ? 'ready'
-    : watch.connection === 'CONNECTING'
-      ? 'refreshing'
-      : watch.connection === 'ERROR'
-        ? 'offline'
-      : 'unknown';
+    if (draft !== null && samePolicy(draft, initialPolicy)) setDraft(null);
+    if (draft === null && initialPolicy.notificationMode === 'ONE_SHOT') setContinuousConfirmed(false);
+  }, [draft, initialPolicy]);
+  function changePolicy(next: WatchPolicyV1, confirmed = continuousConfirmed) {
+    setDraft(next);
+    setContinuousConfirmed(confirmed);
+    if (Number.isSafeInteger(next.maxAudible) && next.maxAudible >= 1 && next.maxAudible <= maximumAudible
+      && (next.notificationMode === 'ONE_SHOT' || confirmed)) onPolicyChange?.(next);
+  }
   const watchAudioWarning = watch.active.length > 0
     && (watch.audioState === 'BLOCKED' || watch.audioState === 'FAILED');
 
   return (
     <div className="watch-workspace" data-watch-connection={watch.connection}>
-      <section className="watch-workspace__command-grid">
-        <div className="watch-workspace__panel">
-          <h3 className="watch-workspace__title">{i18n.t('watch.console_title')}</h3>
-          <p className="watch-workspace__lede">{i18n.t('watch.desk_lede', {
-            max: i18n.formatNumber(watch.maximumSelectedSections),
-          })}</p>
-          <div className="watch-workspace__status-strip" aria-label={i18n.t('watch.session_status')}>
-            <StatusSignal
-              detail={i18n.t('watch.connection.user_label')}
-              label={connectionLabel(watch.connection, watch.active.length, watch.muted, i18n)}
-              state={connectionSignal}
-            />
-            <Metric label={i18n.t('watch.metric.selected')} value={i18n.formatNumber(watch.selected.length)} />
-            <Metric label={i18n.t('watch.metric.active')} value={i18n.formatNumber(watch.active.length)} />
-            <Metric label={i18n.t('watch.metric.open_episodes')} value={i18n.formatNumber(
-              watch.episodes.filter((episode) => episode.state === 'UNACKNOWLEDGED').length,
-            )} />
-          </div>
-          <details className="watch-workspace__diagnostics">
-            <summary>{i18n.t('watch.diagnostics.summary')}</summary>
-            <dl className="watch-workspace__diagnostic-facts">
-              <Fact label={i18n.t('watch.diagnostics.transport')} value={`WebSocket / ${watch.connection}`} />
-            </dl>
-          </details>
-        </div>
-        <div className="watch-workspace__panel">
+      <AlertCenter />
+      <div className="watch-workspace__command-grid">
+        <SelectedSectionManager policy={policy} policyReady={policyReady} />
+        <section aria-labelledby="watch-mode-title" className="watch-workspace__panel">
           <div className="watch-workspace__form">
             <fieldset className="watch-workspace__mode">
-              <legend>{i18n.t('watch.notification_mode')}</legend>
+              <legend className="watch-workspace__title" id="watch-mode-title">{i18n.t('watch.notification_mode')}</legend>
               <label>
-                <input checked={notificationMode === 'ONE_SHOT'} name="watch-mode" onChange={() => {
-                  setNotificationMode('ONE_SHOT');
-                  setContinuousConfirmed(false);
-                }} type="radio" />
+                <input checked={notificationMode === 'ONE_SHOT'} name="watch-mode" onChange={() => changePolicy({ ...policy, notificationMode: 'ONE_SHOT' }, false)} type="radio" />
                 {i18n.t('watch.one_shot_detail')}
               </label>
               <label>
-                <input checked={notificationMode === 'CONTINUOUS'} name="watch-mode" onChange={() => setNotificationMode('CONTINUOUS')} type="radio" />
+                <input checked={notificationMode === 'CONTINUOUS'} name="watch-mode" onChange={() => changePolicy({ ...policy, notificationMode: 'CONTINUOUS' }, false)} type="radio" />
                 {i18n.t('watch.continuous_detail')}
               </label>
             </fieldset>
@@ -730,30 +732,31 @@ export function WatchWorkspace({
               <label htmlFor="watch-max-audible">{i18n.t('watch.max_audible')}</label>
               <input
                 aria-invalid={!validMaximum || undefined}
+                aria-describedby={validMaximum ? undefined : "watch-max-error"}
                 className="watch-workspace__input"
                 id="watch-max-audible"
-                max={Number.MAX_SAFE_INTEGER}
+                max={maximumAudible}
                 min="1"
-                onChange={(event) => setMaxAudible(Number(event.currentTarget.value))}
+                onChange={(event) => changePolicy({ ...policy, maxAudible: Number(event.currentTarget.value) })}
                 step="1"
                 type="number"
                 value={maxAudible}
               />
-              {validMaximum ? null : <span className="watch-workspace__inline-status" role="alert">{i18n.t('watch.invalid_max')}</span>}
+              {validMaximum ? null : <span className="watch-workspace__inline-status" id="watch-max-error" role="alert">{maximumAudible === Number.MAX_SAFE_INTEGER ? i18n.t('watch.invalid_max') : i18n.t('watch.invalid_max_range', { max: maximumAudible })}</span>}
             </div>
             {notificationMode === 'CONTINUOUS' ? (
               <>
                 <div className="watch-workspace__field">
                   <label htmlFor="watch-duration">{i18n.t('watch.continuous_duration')}</label>
                   <span className="watch-workspace__select-control">
-                    <select className="watch-workspace__select" id="watch-duration" onChange={(event) => setDurationKind(event.currentTarget.value as 'FINITE' | 'UNLIMITED')} value={durationKind}>
+                    <select className="watch-workspace__select" id="watch-duration" onChange={(event) => changePolicy({ ...policy, continuousDuration: event.currentTarget.value === 'FINITE' ? { kind: 'FINITE', seconds: 600 } : { kind: 'UNLIMITED' } })} value={durationKind}>
                       <option value="FINITE">{i18n.t('watch.ten_minutes')}</option>
                       <option value="UNLIMITED">{i18n.t('watch.unlimited_ack')}</option>
                     </select>
                   </span>
                 </div>
                 <label className="watch-workspace__confirm watch-workspace__confirm--warn">
-                  <input checked={continuousConfirmed} onChange={(event) => setContinuousConfirmed(event.currentTarget.checked)} type="checkbox" />
+                  <input checked={continuousConfirmed} onChange={(event) => changePolicy(policy, event.currentTarget.checked)} type="checkbox" />
                   {i18n.t('watch.continuous_confirm')}
                 </label>
               </>
@@ -769,7 +772,6 @@ export function WatchWorkspace({
                 busy={watch.audioState === 'UNLOCKING'}
                 busyLabel={i18n.t('audio.state.unlocking')}
                 onClick={() => void watch.testSound()}
-                tone="accent"
               >
                 {i18n.t('watch.enable_test_sound')}
               </ActionButton>
@@ -808,7 +810,7 @@ export function WatchWorkspace({
               {i18n.t('watch.notification.setting')}
             </label>
             <p className="watch-workspace__inline-status">{i18n.t('watch.notification.setting_hint')}</p>
-            <p className="watch-workspace__inline-status" role="status">{i18n.t('watch.audio_summary', {
+            <p className="watch-workspace__inline-status" role="status">{i18n.t(watch.audioState === 'MUTED' ? 'watch.audio_summary_muted' : 'watch.audio_summary', {
               audio: audioLabel(watch.audioState, i18n),
               audibility: i18n.t(watch.muted ? 'watch.audibility.muted' : 'watch.audibility.audible'),
               mixer: watch.continuousEpisodeIds.length === 0
@@ -824,14 +826,12 @@ export function WatchWorkspace({
                   : 'watch.audio_watch_warning.failed')}
               </p>
             ) : null}
-            {!policyReady ? (
+            {notificationMode === 'CONTINUOUS' && !continuousConfirmed ? (
               <p className="watch-workspace__notice" role="alert">{i18n.t('watch.continuous_required')}</p>
             ) : null}
           </div>
-        </div>
-      </section>
-      <SelectedSectionManager policy={policy} policyReady={policyReady} />
-      <AlertCenter />
+        </section>
+      </div>
       <OpenTelemetryPanel />
     </div>
   );

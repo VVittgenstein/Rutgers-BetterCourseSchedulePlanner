@@ -4,9 +4,10 @@ Report whether the instance of this package is running, without starting one.
 
 Reads data\rbcsp.instance.lock next to RBCSP.exe, the record of this package,
 and asks the instance at the address it names about itself. Nothing is started
-and no data folder is created. The instance is not checked further to belong to
-this package: a record left by an instance that was ended abnormally can name a
-port another RBCSP package's instance took later.
+and no data folder is created. The installation digest is checked against the
+canonical package directory. A record pointing to another package reports
+FOREIGN_PACKAGE. Older instances without this digest serve compatible reads
+with an INSTANCE_RELEASE_MISMATCH warning.
 
 A running instance is reported with its mode (BROWSER when a person started it,
 HEADLESS when it was started for a client), whether it is exiting, its process
@@ -18,16 +19,18 @@ that time is the idle period from now.
 When none is running, lockRecord says what the record holds: ABSENT, no record;
 EMPTY, an instance has taken the package and is still starting, or one ended
 before it wrote its address; INVALID, not an address an instance writes;
-UNHEALTHY, an address where no instance answers.
+UNHEALTHY, an address where no instance answers. FOREIGN_PACKAGE identifies an
+address served by a different installation.
 
 Global options:
   --timeout DURATION  The longest the whole command may take, including
                       starting an instance and waiting for it. Default 100s.
                       From 1s to 24h.
-  --max-bytes N       The largest JSON document the command writes. A longer
-                      list loses whole items from its end and says so in
-                      truncated; any other longer result fails with
-                      OUTPUT_TOO_LARGE. Default 65536. From 1024 to 67108864.
+  --max-bytes N       Maximum bytes including LF for each JSON Lines event and
+                      the final success or error envelope. Lists and timeout
+                      sections lose whole items and report truncated. An
+                      indivisible oversized result returns OUTPUT_TOO_LARGE.
+                      Default 65536. From 1024 to 67108864.
   --pretty            Indent the JSON document.
   --utf8              Write characters outside ASCII as UTF-8 instead of \uXXXX
                       escapes.
@@ -37,8 +40,8 @@ Global options:
 Output:
   Running: data {running: true, origin, mode, lifecycle, release, pid,
   startedAt, pages, watchConnections, idleExit, unknownFields}. Not running:
-  data {running: false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY}. Both exit
-  0.
+  data {running: false, lockRecord:
+  ABSENT|EMPTY|INVALID|UNHEALTHY|FOREIGN_PACKAGE}. Both exit 0.
 
 Maps to:
   - data\rbcsp.instance.lock, read without locking it

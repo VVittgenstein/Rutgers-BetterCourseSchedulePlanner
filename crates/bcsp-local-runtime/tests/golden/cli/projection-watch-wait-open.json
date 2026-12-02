@@ -1,0 +1,25 @@
+{
+  "coverage": {
+    "notRunningSeconds": "<seconds>",
+    "reconnects": 0,
+    "runningSeconds": "<seconds>"
+  },
+  "desiredWatch": {
+    "added": [],
+    "cleanupError": null,
+    "removed": [],
+    "retained": []
+  },
+  "observation": {
+    "freshAtEvaluation": true,
+    "freshUntil": "<time>",
+    "observationId": "<uuid>",
+    "observedAt": "<time>",
+    "source": "STATUS_AT_START",
+    "state": "OPEN",
+    "uncertainty": null
+  },
+  "result": "OPEN",
+  "section": "<term>/NB/10001",
+  "waitedSeconds": "<seconds>"
+}

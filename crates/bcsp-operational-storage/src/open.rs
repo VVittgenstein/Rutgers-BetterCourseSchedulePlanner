@@ -1293,23 +1293,23 @@ impl OperationalStorage {
         let target_id = open_target_id(target);
         let catalog_content_version = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-                [&target_id],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([&target_id], |row| row.get::<_, i64>(0))
             .optional()?
             .map(stored_u64)
             .transpose()?
             .unwrap_or(0);
         let open = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT current_catalog_content_version, lkg_attempt_id
                  FROM open_batch_state WHERE target_id = ?1",
-                [&target_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
+            )?
+            .query_row([&target_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .optional()?;
         let (open_catalog_content_version, open_lkg_attempt_id) = match open {
             Some((version, attempt_id)) => (
@@ -1442,15 +1442,16 @@ impl OperationalStorage {
         target: &TermCampusKey,
     ) -> StorageResult<Option<std::collections::BTreeSet<String>>> {
         let target_id = open_target_id(target);
-        let any_state: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM open_section_current WHERE target_id = ?1)",
-            [&target_id],
-            |row| row.get(0),
-        )?;
+        let any_state: bool = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM open_section_current WHERE target_id = ?1)",
+            )?
+            .query_row([&target_id], |row| row.get(0))?;
         if !any_state {
             return Ok(None);
         }
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT section_index FROM open_section_current
              WHERE target_id = ?1 AND state = 'OPEN'",
         )?;
@@ -1480,7 +1481,7 @@ impl OperationalStorage {
         target: &TermCampusKey,
         limit: u32,
     ) -> StorageResult<Vec<OpenGateAttemptSummary>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT classification, canonical_set_sha256, completed_at,
                     gate_catalog_set_identity
              FROM open_pull_attempts
@@ -1512,7 +1513,7 @@ impl OperationalStorage {
     }
 
     pub fn open_attempt(&self, attempt_id: &TraceId) -> StorageResult<Option<OpenAttemptRecord>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT a.attempt_id, a.run_id, t.term_id, t.campus_code,
                     a.attempt_sequence, a.rutgers_day, a.captured_catalog_content_version,
                     a.started_at, a.completed_at, a.classification, a.lane,
@@ -1620,7 +1621,7 @@ impl OperationalStorage {
     ) -> StorageResult<Option<OpenBatchState>> {
         let row = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT t.term_id, t.campus_code, s.last_attempt_sequence,
                         s.last_observation_sequence, s.current_catalog_content_version,
                         s.lkg_attempt_id, s.lkg_observation_sequence, s.lkg_observed_at,
@@ -1634,34 +1635,33 @@ impl OperationalStorage {
                  FROM open_batch_state s
                  JOIN catalog_targets t ON t.target_id = s.target_id
                  WHERE s.target_id = ?1",
-                [open_target_id(target)],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<i64>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                        row.get::<_, Option<String>>(11)?,
-                        row.get::<_, Option<String>>(12)?,
-                        row.get::<_, Option<i64>>(13)?,
-                        row.get::<_, Option<String>>(14)?,
-                        row.get::<_, Option<String>>(15)?,
-                        row.get::<_, Option<i64>>(16)?,
-                        row.get::<_, Option<String>>(17)?,
-                        row.get::<_, Option<String>>(18)?,
-                        row.get::<_, Option<i64>>(19)?,
-                        row.get::<_, Option<i64>>(20)?,
-                        row.get::<_, Option<i64>>(21)?,
-                    ))
-                },
-            )
+            )?
+            .query_row([open_target_id(target)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<String>>(18)?,
+                    row.get::<_, Option<i64>>(19)?,
+                    row.get::<_, Option<i64>>(20)?,
+                    row.get::<_, Option<i64>>(21)?,
+                ))
+            })
             .optional()?;
         row.map(|row| {
             let last_failure_attempt_sequence = row.13.map(stored_u64).transpose()?;
@@ -1721,12 +1721,13 @@ impl OperationalStorage {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let published = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT current_content_version, section_count
                  FROM catalog_targets WHERE target_id = ?1",
-                [&target_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
+            )?
+            .query_row([&target_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
             .optional()?
             .map(|row| -> StorageResult<_> { Ok((stored_u64(row.0)?, stored_u64(row.1)?)) })
             .transpose()?;
@@ -1737,7 +1738,7 @@ impl OperationalStorage {
             return Ok(None);
         };
         let sections = {
-            let mut statement = transaction.prepare(
+            let mut statement = transaction.prepare_cached(
                 "SELECT section_index FROM catalog_sections
                  WHERE target_id = ?1 AND content_version = ?2 ORDER BY section_index",
             )?;
@@ -1770,7 +1771,7 @@ impl OperationalStorage {
     ) -> StorageResult<Option<OpenBatchObservation>> {
         let row = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT b.attempt_id, b.observation_id, t.term_id, t.campus_code,
                         b.observation_sequence, b.catalog_content_version, b.observed_at,
                         b.classification, b.http_status, b.cache_status, b.decoded_bytes,
@@ -1783,42 +1784,41 @@ impl OperationalStorage {
                  FROM open_batch_observations b
                  JOIN catalog_targets t ON t.target_id = b.target_id
                  WHERE b.attempt_id = ?1",
-                [attempt_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, String>(11)?,
-                        row.get::<_, String>(12)?,
-                        row.get::<_, Option<String>>(13)?,
-                        row.get::<_, Option<String>>(14)?,
-                        row.get::<_, Option<String>>(15)?,
-                        row.get::<_, Option<i64>>(16)?,
-                        row.get::<_, Option<String>>(17)?,
-                        row.get::<_, Option<String>>(18)?,
-                        row.get::<_, Option<i64>>(19)?,
-                        row.get::<_, String>(20)?,
-                        row.get::<_, String>(21)?,
-                        row.get::<_, i64>(22)?,
-                        row.get::<_, i64>(23)?,
-                        row.get::<_, i64>(24)?,
-                        row.get::<_, i64>(25)?,
-                        row.get::<_, i64>(26)?,
-                        row.get::<_, i64>(27)?,
-                        row.get::<_, i64>(28)?,
-                        row.get::<_, i64>(29)?,
-                    ))
-                },
-            )
+            )?
+            .query_row([attempt_id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<String>>(18)?,
+                    row.get::<_, Option<i64>>(19)?,
+                    row.get::<_, String>(20)?,
+                    row.get::<_, String>(21)?,
+                    row.get::<_, i64>(22)?,
+                    row.get::<_, i64>(23)?,
+                    row.get::<_, i64>(24)?,
+                    row.get::<_, i64>(25)?,
+                    row.get::<_, i64>(26)?,
+                    row.get::<_, i64>(27)?,
+                    row.get::<_, i64>(28)?,
+                    row.get::<_, i64>(29)?,
+                ))
+            })
             .optional()?;
         row.map(|row| {
             let classification = OpenAttemptClassification::parse(&row.7)?;
@@ -1870,7 +1870,7 @@ impl OperationalStorage {
         &self,
         target: &TermCampusKey,
     ) -> StorageResult<Vec<OpenSectionCurrent>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT section_index, state, catalog_content_version, attempt_id,
                     observation_sequence, observed_at
              FROM open_section_current WHERE target_id = ?1 ORDER BY section_index",
@@ -1915,7 +1915,7 @@ impl OperationalStorage {
                 reason: "must be between 1 and 1000",
             });
         }
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT e.event_id, e.observation_id, e.refresh_observation_id, e.attempt_id,
                     t.term_id, t.campus_code, e.section_index, e.state,
                     e.catalog_content_version, e.observation_sequence, e.observed_at
@@ -2077,23 +2077,22 @@ impl OperationalStorage {
     pub fn open_origin_state(&self, origin_id: &str) -> StorageResult<Option<OpenOriginState>> {
         validate_safe_identifier("origin_id", origin_id)?;
         self.connection
-            .query_row(
+            .prepare_cached(
                 "SELECT origin_id, circuit_state, reason_code, opened_at, retry_at,
                         diagnostic_recheck_required, updated_at
                  FROM open_origin_state WHERE origin_id = ?1",
-                [origin_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
-            )
+            )?
+            .query_row([origin_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
             .optional()?
             .map(|row| {
                 Ok(OpenOriginState {
@@ -2165,25 +2164,24 @@ impl OperationalStorage {
         target: &TermCampusKey,
     ) -> StorageResult<Option<OpenScheduleState>> {
         self.connection
-            .query_row(
+            .prepare_cached(
                 "SELECT requested_interval_seconds, effective_interval_seconds,
                         next_due_at, last_scheduled_at, last_actual_start_at,
                         schedule_lag_ms, failure_streak, updated_at
                  FROM open_schedule_state WHERE target_id = ?1",
-                [open_target_id(target)],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, String>(7)?,
-                    ))
-                },
-            )
+            )?
+            .query_row([open_target_id(target)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
             .optional()?
             .map(|row| {
                 Ok(OpenScheduleState {
@@ -2655,7 +2653,8 @@ fn load_open_counters(
     second: &str,
 ) -> StorageResult<OpenAttemptCounters> {
     connection
-        .query_row(sql, params![first, second], |row| {
+        .prepare_cached(sql)?
+        .query_row(params![first, second], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -2680,20 +2679,20 @@ fn load_open_service_day_counters(
     connection: &Connection,
     rutgers_day: &str,
 ) -> StorageResult<OpenAttemptCounters> {
-    let row = connection.query_row(
-        "SELECT COALESCE(sum(attempted), 0), COALESCE(sum(succeeded), 0),
+    let row = connection
+        .prepare_cached(
+            "SELECT COALESCE(sum(attempted), 0), COALESCE(sum(succeeded), 0),
                 COALESCE(sum(failed), 0), COALESCE(sum(empty), 0)
          FROM open_daily_counters WHERE rutgers_day = ?1",
-        [rutgers_day],
-        |row| {
+        )?
+        .query_row([rutgers_day], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
             ))
-        },
-    )?;
+        })?;
     Ok(OpenAttemptCounters {
         attempted: stored_u64(row.0)?,
         succeeded: stored_u64(row.1)?,

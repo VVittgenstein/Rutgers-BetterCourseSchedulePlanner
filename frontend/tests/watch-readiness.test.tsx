@@ -372,7 +372,7 @@ function harness(options: {
       counterSnapshot: null,
     })),
     searchCourses: unexpected,
-    searchSections: unexpected,
+
     sectionDetail: unexpected,
   } as unknown as ProductApiPort;
   const runtime: ProductRuntimePort = { product, watch, dispose: vi.fn() };
@@ -420,7 +420,6 @@ async function startWatching(context: Harness): Promise<void> {
           status: 'ACTIVE',
           activeWatchId: ACTIVE_A,
           startedAt: AT,
-          reason: null,
         }],
         activeWatchCount: 1,
       },
@@ -441,12 +440,14 @@ function openAlert(): WatchServerEventV1 {
         episodeId: EPISODE_A,
         activeWatchId: ACTIVE_A,
         sectionKey: SECTION_A,
-        state: 'OPEN',
-        openedAt: AT,
-        acknowledgedAt: null,
+        state: 'UNACKNOWLEDGED',
+        notificationMode: 'ONE_SHOT',
+        continuousDuration: { kind: 'FINITE', seconds: 600 },
+        firstObservedAt: AT, lastObservedAt: AT, stateChangedAt: AT, observationCount: 1,
+        latestObservationId: '00000000-0000-4000-8000-0000000000b1',
         audibleCount: 1,
         maxAudible: 3,
-        timedOutAt: null,
+        closedAt: null,
       },
     },
   } as WatchServerEventV1;
@@ -795,7 +796,6 @@ describe('what an independent review found, pinned', () => {
             status: 'ACTIVE',
             activeWatchId: ACTIVE_A,
             startedAt: AT,
-            reason: null,
           }],
           activeWatchCount: 1,
         },
@@ -831,7 +831,7 @@ describe('what an independent review found, pinned', () => {
         problem: null,
       }],
     };
-    let releaseSubmit: (() => void) | null = null;
+    let releaseSubmit!: () => void;
     const context = harness({
       intent: {
         read: async () => snapshot,
@@ -857,7 +857,7 @@ describe('what an independent review found, pinned', () => {
     // be read off the projection -- and that is exactly why the page must not
     // keep saying it will ring. The server may have armed it, or may not.
     expect(context.value().readiness.level).toBe('DEGRADED');
-    releaseSubmit?.();
+    releaseSubmit();
   });
 
   it('says it cannot read the authority instead of saying nothing is watched', async () => {

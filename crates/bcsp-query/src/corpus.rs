@@ -526,26 +526,22 @@ impl PreparedCatalogCorpus {
         .map(|entity| &catalog.sections[entity])
     }
 
-    pub(crate) fn sections_for(
-        &self,
+    pub(crate) fn sections_for<'corpus>(
+        &'corpus self,
         variant: &NormalizedCourseVariantV1,
-    ) -> Vec<&NormalizedSectionV1> {
+    ) -> impl Iterator<Item = &'corpus NormalizedSectionV1> {
         let group = variant.key.group();
         let index = self
             .target_index(group.term().as_str(), group.campus().as_str())
             .expect("validated variant target belongs to the prepared corpus");
         let catalog = &self.catalogs[index.catalog];
-        variant
-            .section_keys
-            .iter()
-            .map(|key| {
-                let entity = lookup_index(&index.sections, &catalog.sections, key, |section| {
-                    &section.key
-                })
-                .expect("validated variant references a prepared section");
-                &catalog.sections[entity]
+        variant.section_keys.iter().map(|key| {
+            let entity = lookup_index(&index.sections, &catalog.sections, key, |section| {
+                &section.key
             })
-            .collect()
+            .expect("validated variant references a prepared section");
+            &catalog.sections[entity]
+        })
     }
 
     pub(crate) fn known_occurrences_for(

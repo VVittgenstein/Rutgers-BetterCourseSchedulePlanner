@@ -10,7 +10,6 @@
 
 mod canonical;
 mod delivery;
-mod empty;
 mod mapping;
 mod model;
 mod normalize;
@@ -18,9 +17,6 @@ mod projection;
 mod rederive;
 
 pub use delivery::{normalize_time, parse_weekdays};
-pub use empty::{
-    CatalogBaseline, CatalogCandidateDecision, CatalogEmptyPolicyError, decide_catalog_candidate,
-};
 pub use mapping::{
     SnapshotMappingError, to_catalog_refresh_command, to_discovery_refresh_command,
     to_operational_discovery_snapshot, to_operational_snapshot,

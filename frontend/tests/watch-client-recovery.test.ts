@@ -286,7 +286,7 @@ describe('WatchClient recovery', () => {
   it('drops a gate answer that arrives after the user disconnected', async () => {
     const sockets = [new FakeSocket()];
     const timers = new ManualTimers();
-    let release: ((decision: WatchSessionDecision) => void) | null = null;
+    let release!: (decision: WatchSessionDecision) => void;
     const { client, builtCount } = harness({
       sockets,
       timers,
@@ -296,7 +296,7 @@ describe('WatchClient recovery', () => {
     client.connect();
     await Promise.resolve();
     client.disconnect();
-    release?.({ kind: 'SESSION', session: 'nonce' });
+    release({ kind: 'SESSION', session: 'nonce' });
     await settle();
 
     // Nothing was built. The answer belongs to a question the user has since

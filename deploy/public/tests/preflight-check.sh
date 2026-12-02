@@ -6,7 +6,7 @@
 # config, bound to the public host), the service -- comes from a recording
 # stub, so the script's judgment can be proven on any platform: healthy hosts
 # must PASS, and each hardened fact, broken alone, must FAIL. Root-free
-# (BCSP_ROOT redirect), symlink-free, network-free. No stub address is a real
+# (BCSP_ROOT redirect), symlink-free. The optional Caddy probe uses loopback. No stub address is a real
 # host's: the declared administrative connections use RFC 1918 space, which is
 # also what the preflight demands (documentation ranges are refused outright).
 # The Caddy structural cases evaluate the ADAPTED JSON and therefore need a
@@ -536,6 +536,40 @@ PF_JQ="$STUB_DIR/definitely-not-jq" expect_fail 'missing jq' 'jq is unavailable'
 
 jq_expect_pass 'healthy host with caddyfile' --caddyfile "$GOOD_CADDYFILE"
 
+make_stub caddy-adapt-live 'case "$1" in
+  adapt) exec "$PREFLIGHT_TEST_CADDY" "$@" ;;
+  validate) exit 0 ;;
+  *) exit 1 ;;
+esac'
+PREFLIGHT_TEST_CADDY=false "$STUB_DIR/caddy-adapt-live" validate --config "$GOOD_CADDYFILE" --adapter caddyfile
+PREFLIGHT_TEST_CADDY="$STUB_DIR/caddy-adapt-ok" "$STUB_DIR/caddy-adapt-live" \
+  adapt --config "$GOOD_CADDYFILE" --adapter caddyfile | cmp - "$ADAPT_OK_JSON"
+python3 "$SCRIPT_DIR/caddy-error-cache.py" --self-check \
+  "$DEPLOY_DIR/caddy/Caddyfile.example" "$GOOD_CADDYFILE" "$TEST_TMP"
+
+# Exercise the shipped site block through the same preflight gate when the
+# adapter is installed. Only adaptation is delegated to the installed Caddy.
+if (( JQ_AVAILABLE )) && command -v caddy >/dev/null 2>&1; then
+  PREFLIGHT_TEST_CADDY="$(command -v caddy)" PF_CADDY="$STUB_DIR/caddy-adapt-live" \
+    expect_pass 'adapted example site' --caddyfile "$GOOD_CADDYFILE"
+  caddy adapt --adapter caddyfile --config "$GOOD_CADDYFILE" | jq -e '
+    [.. | objects | select(.handler? == "encode") | .prefer] == [["zstd", "gzip"]]
+    and ([.apps.http.servers[].routes | .. | objects | select(.handle?) | . as $route | .handle[]
+          | select(.handler == "headers" and .response.set["Cache-Control"] != null)
+          | [$route.match, .response.deferred, .response.set["Cache-Control"]]]
+         == [[[{"not":[{"path":["/assets/*"]}]}], true, ["no-store"]]])
+    and ([.apps.http.servers[].errors.routes | .. | objects | select(.handler? == "headers")
+          | .response.set["Cache-Control"]] == [["no-store"]])
+  ' >/dev/null
+fi
+
+live_caddy=skipped
+if command -v caddy >/dev/null 2>&1; then
+  python3 "$SCRIPT_DIR/caddy-error-cache.py" "$GOOD_CADDYFILE" "$TEST_TMP"
+  live_caddy=passed
+  PASS_COUNT=$((PASS_COUNT + 1))
+fi
+
 # Each refusal below names the obligation it broke, so no case can pass for
 # a reason other than its own.
 #
@@ -642,5 +676,5 @@ SKIP_NOTE=""
 if [[ "$SKIP_COUNT" -gt 0 ]]; then
   SKIP_NOTE=", $SKIP_COUNT skipped without jq"
 fi
-printf 'preflight-check: PASS (%s healthy passes, %s hardened refusals%s)\n' \
-  "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_NOTE"
+printf 'preflight-check: PASS (%s healthy passes, %s hardened refusals%s, live_caddy=%s)\n' \
+  "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_NOTE" "$live_caddy"

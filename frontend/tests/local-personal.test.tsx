@@ -4,6 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useEffect, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { readFileSync } from 'node:fs';
+import { lookupMessage } from '../src/ui/shared/i18n/contract';
+import { localMessage } from '../src/ui/local/i18n/catalog';
+import { LocalApplication } from '../src/ui/local/LocalApplication';
+import { HistoryPage } from '../src/ui/local/pages/HistoryPage';
+import type { EpisodeHistorySummary } from '../src/ui/local/personal/contracts';
+import { AppRouterProvider } from '../src/ui/shared/routing';
+import { createProductRuntimePort, ProductRuntimeProvider } from '../src/ui/shared/product';
 import { LocalPageFrame } from '../src/ui/local/pages/PageFrame';
 import { SettingsPage } from '../src/ui/local/pages/SettingsPage';
 import {
@@ -23,7 +31,6 @@ import {
   type LocalSettings,
   type LocalSyncStatus,
   type SavedViewLibrary,
-  type SavedViewMutation,
   type StoredSettings,
 } from '../src/ui/local/personal';
 import { LocalProductBootstrap } from '../src/ui/local/product/LocalProductBootstrap';
@@ -277,6 +284,7 @@ function ConnectedSettingsPage() {
         onUpdateSettings={personal.updateSettings}
         savedViewCount={personal.savedViews.views.length}
         settings={personal.state.settings}
+        stateRevision={personal.state.stateRevision}
       />
     </BcspI18nProvider>
   );
@@ -549,7 +557,7 @@ describe('P7.2-004 local personal state', () => {
     if (unknownReason.state.currentFilters.value?.content.status !== 'REVIEW_REQUIRED') {
       throw new Error('Expected REVIEW_REQUIRED fixture.');
     }
-    unknownReason.state.currentFilters.value.content.reasons[3]!.code = 'UNKNOWN_REASON';
+    Object.assign(unknownReason.state.currentFilters.value.content.reasons[3]!, { code: 'UNKNOWN_REASON' });
     expect(() => parseLocalBootstrapData(unknownReason)).toThrow(ProductBootstrapError);
   });
 
@@ -685,7 +693,7 @@ describe('P7.2-004 local personal state', () => {
         throw new Error('Simulated write failure');
       }
       server = localBootstrap(
-        server.state.stateRevision + 1,
+        server.state.stateRevision,
         server.state.settings.revision + 1,
         request.value,
       );
@@ -717,7 +725,7 @@ describe('P7.2-004 local personal state', () => {
     });
     await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(2));
     expect(updateSettings.mock.calls[1]?.[0]).toMatchObject({
-      expectedUserStateRevision: 11,
+      expectedUserStateRevision: 10,
       expectedRevision: 4,
       value: { localeOverride: 'zh-CN' },
     });
@@ -726,7 +734,7 @@ describe('P7.2-004 local personal state', () => {
       secondSave.resolve();
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByLabelText('Personal revision').textContent).toBe('12'));
+    await waitFor(() => expect(screen.getByLabelText('Saved locale').textContent).toBe('zh-CN'));
     expect(screen.getByLabelText('Saved locale').textContent).toBe('zh-CN');
 
     fireEvent.click(screen.getByRole('button', { name: 'Trigger failed save' }));
@@ -737,15 +745,15 @@ describe('P7.2-004 local personal state', () => {
     expect(screen.getByLabelText('Sync phase').textContent).toBe('FAILED:REJECTED');
     expect(updateSettings).toHaveBeenCalledTimes(3);
     expect(updateSettings.mock.calls[2]?.[0]).toMatchObject({
-      expectedUserStateRevision: 12,
+      expectedUserStateRevision: 10,
       expectedRevision: 5,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Recover save' }));
-    await waitFor(() => expect(screen.getByLabelText('Personal revision').textContent).toBe('13'));
+    await waitFor(() => expect(screen.getByLabelText('Save status').textContent).toBe('READY'));
     expect(updateSettings).toHaveBeenCalledTimes(4);
     expect(updateSettings.mock.calls[3]?.[0]).toMatchObject({
-      expectedUserStateRevision: 12,
+      expectedUserStateRevision: 10,
       expectedRevision: 5,
       value: { catalogRefreshMinutes: 14 },
     });
@@ -973,8 +981,10 @@ describe('local personal-state sync resilience', () => {
 
   it('does not report a saved mutation as failed when the follow-up bootstrap fails', async () => {
     let server = localBootstrap(7, 2);
+    const recovery = deferred();
     const bootstrap = vi.fn(async () => {
       if (bootstrap.mock.calls.length <= 3) throw apiError(500, 'INTERNAL_ERROR');
+      await recovery.promise;
       return server;
     });
     const updateSettings = vi.fn<LocalPersonalApiPort['updateSettings']>(async (request) => {
@@ -995,8 +1005,9 @@ describe('local personal-state sync resilience', () => {
     // The mutation result is merged immediately, before any refresh succeeds.
     expect(personal().state.settings.revision).toBe(3);
     expect(personal().state.settings.value.localeOverride).toBe('en-US');
-    await waitFor(() => expect(screen.getByLabelText('Sync phase').textContent).toBe('RECOVERED:REFRESH'));
-    expect(phases).toContain('STALE');
+    await waitFor(() => expect(phases).toContain('STALE'));
+    await act(async () => recovery.resolve());
+    await waitFor(() => expect(phases).toContain('RECOVERED:REFRESH'));
     expect(phases.indexOf('STALE')).toBeLessThan(phases.indexOf('RECOVERED:REFRESH'));
     expect(bootstrap).toHaveBeenCalledTimes(4);
     await waitFor(() => expect(screen.getByLabelText('Sync phase').textContent).toBe('IDLE'));
@@ -1178,7 +1189,7 @@ describe('local personal-state sync resilience', () => {
     expect(personal().state.settings.value).toBe(settingsBefore.value);
     expect(input.value).toBe('45');
 
-    // A moved revision replaces the object and resets the form to the new baseline.
+    // A moved revision replaces the object and updates untouched fields while preserving local edits.
     server = localBootstrap(7, 3, { ...DEFAULT_SETTINGS, catalogRefreshMinutes: 90 });
     await act(async () => {
       port.emit({ kind: 'MUTATED', tabId: 'other', at: 2 });
@@ -1187,7 +1198,7 @@ describe('local personal-state sync resilience', () => {
     await waitFor(() => expect(bootstrap).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByLabelText('Settings revision').textContent).toBe('3'));
     expect(personal().state.settings).not.toBe(settingsBefore);
-    await waitFor(() => expect(input.value).toBe('90'));
+    await waitFor(() => expect(input.value).toBe('45'));
 
     // A snapshot older than the one held is ignored entirely.
     server = localBootstrap(6, 9);
@@ -1199,6 +1210,52 @@ describe('local personal-state sync resilience', () => {
     await pause();
     expect(personal().state.stateRevision).toBe(7);
     expect(screen.getByLabelText('Settings revision').textContent).toBe('3');
+  });
+
+  it('drops a settings write queued behind a refresh into a new generation', async () => {
+    const initial = localBootstrap(7, 2);
+    const gate = deferred();
+    const updateSettings = vi.fn<LocalPersonalApiPort['updateSettings']>();
+    const reset = localBootstrap(8, 0);
+    const bootstrap = vi.fn(async () => { await gate.promise; return reset; });
+    const api = fakePersonalApi({ bootstrap, savedViews: async () => savedViewLibrary(reset), updateSettings });
+    const { personal } = renderProvider(api, initial);
+    let save!: Promise<unknown>;
+    await act(async () => {
+      void personal().reload();
+      save = personal().commitSettings({ ...DEFAULT_SETTINGS, catalogRefreshMinutes: 91 }).catch((error: unknown) => error);
+    });
+    await act(async () => { gate.resolve(); await save; });
+    expect(await save).toMatchObject({ name: 'AbortError' });
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(personal().state.stateRevision).toBe(8);
+  });
+
+  it('discards the old settings baseline and draft when a peer resets the personal state', async () => {
+    const initial = localBootstrap(7, 2, { ...DEFAULT_SETTINGS, catalogRefreshMinutes: 90 });
+    let server = initial;
+    const updateSettings = vi.fn<LocalPersonalApiPort['updateSettings']>(async (request) => {
+      server = localBootstrap(8, 1, request.value);
+      return server.state.settings;
+    });
+    const api = fakePersonalApi({ bootstrap: async () => server, savedViews: async () => savedViewLibrary(server), updateSettings });
+    const port = fakeSyncPort();
+    renderProvider(api, initial, { sync: port }, <ConnectedSettingsPage />);
+    const catalog = () => screen.getByRole<HTMLInputElement>('spinbutton', { name: 'Catalog refresh interval (minutes)' });
+    const open = () => screen.getByRole<HTMLInputElement>('spinbutton', { name: 'Open status interval (seconds)' });
+    const save = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Save settings' });
+    expect(catalog().value).toBe('90');
+    fireEvent.change(catalog(), { target: { value: '91' } });
+    server = localBootstrap(8, 0, DEFAULT_SETTINGS);
+    await act(async () => port.emit({ kind: 'MUTATED', tabId: 'peer', at: 2 }));
+    await waitFor(() => expect(catalog().value).toBe('60'));
+    expect(save().disabled).toBe(true);
+    fireEvent.change(open(), { target: { value: '40' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1));
+    expect(updateSettings.mock.calls[0]?.[0]).toEqual({
+      expectedUserStateRevision: 8, expectedRevision: 0, value: { ...DEFAULT_SETTINGS, openRefreshSeconds: 40 },
+    });
   });
 
   it('treats a name conflict after a transient retry as success when the view now exists', async () => {
@@ -1215,7 +1272,7 @@ describe('local personal-state sync resilience', () => {
       updatedAt: 1,
     } as const;
     let server = initial;
-    const createSavedView = vi.fn<LocalPersonalApiPort['createSavedView']>(async (request) => {
+    const createSavedView = vi.fn<LocalPersonalApiPort['createSavedView']>(async () => {
       if (createSavedView.mock.calls.length === 1) {
         // The write committed but the response was lost.
         server = { ...server, state: { ...server.state, savedViews: [...server.state.savedViews, created] } };
@@ -1306,6 +1363,31 @@ describe('local personal-state sync resilience', () => {
     expect(personal().error).toBeNull();
   });
 
+  it.each(['en-US', 'zh-CN'] as const)('renders human-readable error details in %s and omits redundant keys', (locale) => {
+    const frame = (message: string | Error) => (
+      <BcspI18nProvider initialLocale={locale}>
+        <LocalPageFrame error={message} intro="" kicker="" title=""><p>body</p></LocalPageFrame>
+      </BcspI18nProvider>
+    );
+    const view = render(frame(new Error('error.internal')));
+    const alert = screen.getByRole('alert');
+    for (const message of ['error.internal', 'local.status.error', 'error.unknown_future_key']) {
+      view.rerender(frame(message));
+      expect(alert.textContent).not.toContain(message);
+      expect(alert.querySelector('.local-page__technical')).toBeNull();
+    }
+    for (const [message, expected] of [
+      ['error.rate_limited', lookupMessage(locale, 'error.rate_limited')],
+      ['local.sync.failed_unavailable', localMessage(locale, 'local.sync.failed_unavailable')],
+    ] as const) {
+      view.rerender(frame(new Error(message)));
+      const detail = alert.querySelector('.local-page__technical')?.textContent;
+      expect(detail).toBe(expected);
+    }
+    view.rerender(frame('The database is read-only.'));
+    expect(alert.querySelector('.local-page__technical')?.textContent).toBe('The database is read-only.');
+  });
+
   it('offers a page reload for a reset from another window and specific failure headlines', async () => {
     const error = new Error('local.error.user_state_revision_conflict');
     const reset: LocalSyncStatus = { phase: 'FAILED', reason: 'STATE_RESET', error };
@@ -1357,6 +1439,7 @@ describe('local personal-state sync resilience', () => {
             throw error;
           }}
           savedViewCount={0}
+          stateRevision={7}
           settings={{ revision: 2, value: DEFAULT_SETTINGS }}
         />
       </BcspI18nProvider>,
@@ -1368,5 +1451,97 @@ describe('local personal-state sync resilience', () => {
       'The local service did not respond, so this change was not saved. Try again or reload the local state.',
     ));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('local pages in their routing and settings context', () => {
+  it.each(['en-US', 'zh-CN'] as const)('renders empty history and the newest fifty linked Sections in %s', (locale) => {
+    const kinds = ['CLOSED', 'ACKNOWLEDGED', 'TIMED_OUT'] as const;
+    const items = Array.from({ length: 52 }, (_, i): EpisodeHistorySummary => ({
+      identity: { runId: SESSION, episodeId: String(i), sectionKey: { term: '92026', campus: 'NB', index: String(i).padStart(5, '0') } },
+      state: kinds[i % 3]!, mode: 'ONE_SHOT', disposition: null, firstObservedAt: i, lastObservedAt: i,
+      acknowledgedAt: null, timedOutAt: null, closedAt: null, lastObservationId: SESSION, audibleCount: 1, observationCount: 2, actionCount: 0,
+    }));
+    const tree = (rows: typeof items) => <AppRouterProvider initialPath="/history"><BcspI18nProvider initialLocale={locale}>
+      <HistoryPage history={{ items: rows, total: rows.length, limit: 50, offset: 0 }} />
+    </BcspI18nProvider></AppRouterProvider>;
+    const view = render(tree([]));
+    expect(view.container.querySelector('.local-personal__notice')?.textContent).toBeTruthy();
+    view.rerender(tree(items));
+    const links = screen.getAllByRole('link');
+    expect(links).toHaveLength(50);
+    expect(links[0]?.getAttribute('href')).toBe('/sections/92026/NB/00051');
+    expect(links.at(-1)?.textContent).toBe('00002');
+    expect(screen.getAllByRole('heading', { name: locale === 'zh-CN' ? '2026年秋季 · NB' : 'Fall 2026 · NB' })).toHaveLength(50);
+    for (const state of ['CLOSED','READY','DANGER']) expect(view.container.querySelector('[data-state="' + state + '"]')).toBeTruthy();
+    expect(screen.getAllByText(locale === 'zh-CN' ? '活动计数' : 'Activity counts')).toHaveLength(50);
+  });
+
+  it('switches all local workspaces, synchronizes stored policy and exposes synchronization failures', async () => {
+    window.history.replaceState(null, '', '/');
+    let server = localBootstrap();
+    server = { ...server, state: { ...server.state, selectedSections: [{ term: '92026', campus: 'NB', index: '12345' }] } };
+    const update = vi.fn<LocalPersonalApiPort['updateSettings']>(async (request) => {
+      server = localBootstrap(8, request.expectedRevision + 1, request.value);
+      return server.state.settings;
+    });
+    const api = fakePersonalApi({ bootstrap: async () => server, savedViews: async () => savedViewLibrary(server), updateSettings: update });
+    const endpoints: Record<string, string> = { 'filter-schema': 'filter-schema-v1', discovery: 'catalog-discovery-v1', status: 'service-status-v2' };
+    const runtime = createProductRuntimePort({ session: () => SESSION, baseUrl: 'http://localhost',
+      fetch: async (input) => {
+        const file = endpoints[String(input).split('?')[0]!.split('/').at(-1)!];
+        if (!file) return new Response(null, { status: 404 });
+        const data: unknown = JSON.parse(readFileSync(process.cwd() + '/../crates/bcsp-contracts/tests/golden/' + file + '.json', 'utf8'));
+        return Response.json({ protocolVersion: 1, data });
+      },
+    });
+    const { personal, view } = renderProvider(api, server, {}, <BcspI18nProvider initialLocale="en-US">
+      <ProductRuntimeProvider state={{ status: 'READY', runtime }}><LocalApplication /></ProductRuntimeProvider>
+    </BcspI18nProvider>);
+    async function visit(path: string) {
+      await act(async () => { window.history.pushState(null, '', path); window.dispatchEvent(new PopStateEvent('popstate')); });
+    }
+    try {
+      await screen.findByRole('region', { name: 'Filters' });
+      expect(await screen.findByRole('link', { name: 'Watch desk, 1 selected' })).toBeTruthy();
+      await visit('/watch');
+      expect(screen.getAllByText(/Watch choices are stored on this computer/u)).toHaveLength(1);
+      expect(screen.getByRole('radio', { name: 'Continuous episode alarm' })).toBeTruthy();
+      await visit('/saved-views'); await screen.findByRole('heading', { name: 'View library' });
+      await visit('/history'); await waitFor(() => expect(view.container.querySelector('.local-personal__notice')).toBeTruthy());
+      await visit('/settings'); const mode = await screen.findByRole('combobox', { name: /alert mode|notification mode|sound mode/iu });
+      fireEvent.change(mode, { target: { value: 'CONTINUOUS' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() => expect(personal().state.settings.value.soundPolicy.notificationMode).toBe('CONTINUOUS'));
+      await visit('/watch');
+      expect((screen.getByRole('radio', { name: 'Continuous episode alarm' }) as HTMLInputElement).checked).toBe(true);
+      const maximum = screen.getByRole('spinbutton');
+      fireEvent.change(maximum, { target: { value: '256' } });
+      expect(maximum.getAttribute('aria-invalid')).toBe('true');
+      await act(async () => { await pause(330); });
+      expect(update).toHaveBeenCalledTimes(1);
+      // Arm the desk debounce and begin a settings edit before the receipt arrives.
+      fireEvent.change(maximum, { target: { value: '7' } });
+      const modeGroup = screen.getByRole('radio', { name: 'Continuous episode alarm' }).closest('fieldset')!;
+      fireEvent.click(modeGroup.querySelector('input')!);
+      await visit('/settings');
+      const catalogInterval = await screen.findByLabelText('Catalog refresh interval (minutes)') as HTMLInputElement;
+      fireEvent.change(catalogInterval, { target: { value: '79' } });
+      await waitFor(() => expect(personal().state.settings.value.soundPolicy.maxAudible).toBe(7));
+      expect(catalogInterval.value).toBe('79');
+      expect((screen.getByRole('spinbutton', { name: 'Maximum audible cues per Section' }) as HTMLInputElement).value).toBe('7');
+      fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() => expect(personal().state.settings.value.catalogRefreshMinutes).toBe(79));
+      expect(personal().state.settings.value.soundPolicy.maxAudible).toBe(7);
+      await visit('/sections/92026/NB/12345');
+      expect(document.getElementById('bcsp-workspace-title')?.textContent).toBe('Section detail');
+      await visit('/unknown'); expect(screen.getByRole('region', { name: 'Filters' })).toBeTruthy();
+      expect(view.container.querySelector('.local-personal-sync')?.hasAttribute('data-attention')).toBe(false);
+      update.mockRejectedValue(apiError(400, 'INVALID_SETTINGS'));
+      await act(async () => { await personal().updateSettings(DEFAULT_SETTINGS).catch(() => undefined); });
+      const notice = view.container.querySelector('.local-personal-sync');
+      expect(notice?.getAttribute('data-error')).toBe('true');
+      expect(notice?.getAttribute('role')).toBe('alert');
+    } finally { view.unmount(); runtime.dispose(); window.history.replaceState(null, '', '/'); }
   });
 });

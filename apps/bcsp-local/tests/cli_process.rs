@@ -15,7 +15,7 @@
 //! that is the failure these tests exist to catch.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -119,6 +119,11 @@ impl Drop for Package {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        assert!(
+            std::thread::panicking(),
+            "could not remove {}",
+            self.directory.display()
+        );
     }
 }
 
@@ -161,6 +166,41 @@ impl Ran {
 ///
 /// When a pipe is still open [`PIPE_CLOSE_LIMIT`] after the exit: some other
 /// process holds its writing end.
+fn wait_child(child: &mut Child, limit: Duration) -> std::io::Result<std::process::ExitStatus> {
+    let until = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pid = child.id();
+    let _ = child.kill();
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if child.try_wait()?.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("PID {pid} exceeded {limit:?} and was terminated"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(std::io::Error::other(format!(
+        "PID {pid} was still running after termination"
+    )))
+}
+
+fn bounded_status(
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    wait_child(&mut command.spawn()?, limit)
+}
+
 fn finish(mut child: Child, arguments: &[&str]) -> Ran {
     let (sender, receiver) = mpsc::channel();
     for (name, mut pipe) in [
@@ -180,7 +220,8 @@ fn finish(mut child: Child, arguments: &[&str]) -> Ran {
             let _ = sender.send((name, bytes, Instant::now()));
         });
     }
-    let status = child.wait().expect("RBCSP.exe exits");
+    let status = wait_child(&mut child, Duration::from_secs(110))
+        .unwrap_or_else(|e| panic!("{arguments:?}: {e}"));
     let exited = Instant::now();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -212,100 +253,254 @@ fn finish(mut child: Child, arguments: &[&str]) -> Ran {
 /// Stops the instance of a package when dropped, however the test ended.
 struct InstanceGuard<'a> {
     package: &'a Package,
-    /// The instance's process, when the test knows it.
+    /// A directly launched runtime stays attached to its OS child handle.
+    direct: Option<Child>,
+    /// A detached PID is only a candidate until its executable path is verified.
     pid: Option<u64>,
 }
 
 impl<'a> InstanceGuard<'a> {
     const fn new(package: &'a Package) -> Self {
-        Self { package, pid: None }
+        Self {
+            package,
+            direct: None,
+            pid: None,
+        }
+    }
+}
+
+impl InstanceGuard<'_> {
+    fn after_stop(&mut self, stopped: bool) -> Result<(), String> {
+        let lock = self.package.lock();
+        if let Some(child) = self.direct.as_mut() {
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                if !stopped {
+                    child
+                        .kill()
+                        .map_err(|e| format!("terminating owned child {}: {e}", child.id()))?;
+                }
+                wait_child(child, Duration::from_secs(8)).map_err(|e| e.to_string())?;
+            }
+        } else {
+            let pid = self.pid.or_else(|| {
+                if !stopped || lock.exists() {
+                    reported_pid(self.package)
+                } else {
+                    None
+                }
+            });
+            if let Some(pid) = pid
+                && process_running(pid).map_err(|e| format!("querying PID {pid}: {e}"))?
+            {
+                let owned =
+                    reap_background(self.package, pid, stopped).map_err(|e| e.to_string())?;
+                if !owned && (!stopped || lock.exists()) {
+                    return Err(format!(
+                        "PID {pid} belongs to another executable; package cleanup is unconfirmed"
+                    ));
+                }
+            }
+        }
+        if lock.exists() {
+            return Err(format!("instance lock remains at {}", lock.display()));
+        }
+        if !stopped {
+            return Err("instance stop did not exit successfully".into());
+        }
+        Ok(())
     }
 }
 
 impl Drop for InstanceGuard<'_> {
     fn drop(&mut self) {
-        let stopped = self
-            .package
-            .command(&[
-                "instance",
-                "stop",
-                "--force",
-                "--wait",
-                "20s",
-                "--timeout",
-                "30s",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if stopped && !self.package.lock().exists() {
-            return;
-        }
-        // A record is still there: a process holds it, or held it until it
-        // was ended. The test's own ID first, since an instance that never
-        // answered reports none.
-        if let Some(pid) = self.pid.or_else(|| reported_pid(self.package)) {
-            kill(pid);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while process_running(pid) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(100));
+        let stop = bounded_status(
+            self.package
+                .command(&[
+                    "instance",
+                    "stop",
+                    "--force",
+                    "--wait",
+                    "20s",
+                    "--timeout",
+                    "30s",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            Duration::from_secs(35),
+        );
+        if let Err(reason) = self.after_stop(stop.as_ref().is_ok_and(|s| s.success())) {
+            let message = format!("process cleanup failed ({stop:?}): {reason}");
+            if thread::panicking() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            } else {
+                panic!("{message}");
             }
         }
     }
 }
 
-/// The process ID `instance status` reports for the package's instance.
 fn reported_pid(package: &Package) -> Option<u64> {
-    let output = package
-        .command(&["instance", "status", "--timeout", "10s"])
-        .output()
+    let mut child = package
+        .command(&[
+            "instance",
+            "status",
+            "--timeout",
+            "5s",
+            "--max-bytes",
+            "1024",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    let document: Value = serde_json::from_slice(&output.stdout).ok()?;
-    document["data"]["pid"].as_u64()
+    let mut pipe = child.stdout.take()?;
+    let (send, recv) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        if pipe.read_to_end(&mut output).is_ok() {
+            let _ = send.send(output);
+        }
+    });
+    if !wait_child(&mut child, Duration::from_secs(8))
+        .ok()?
+        .success()
+    {
+        return None;
+    }
+    let bytes = recv.recv_timeout(Duration::from_secs(2)).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if doc["ok"] == true && doc["data"]["running"] == true {
+        doc["data"]["pid"].as_u64()
+    } else {
+        None
+    }
 }
 
-#[cfg(windows)]
-fn kill(pid: u64) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(windows))]
-fn kill(pid: u64) {
-    let _ = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Pin the OS process identity before examining its executable. The same
+/// handle is used for the wait and any forced termination, across PID reuse.
+/// An unavailable ownership check fails closed.
+fn reap_background(package: &Package, pid: u64, graceful: bool) -> io::Result<bool> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile","-NonInteractive","-Command",r#"
+$ErrorActionPreference='Stop'
+try {$p=[Diagnostics.Process]::GetProcessById([int]$env:RBCSP_TEST_PID)}
+catch [ArgumentException] {exit 0}
+catch {exit 4}
+try {
+    $null=$p.Handle
+    if($p.HasExited){exit 0}
+    $actual=[IO.Path]::GetFullPath($p.MainModule.FileName)
+    if(-not [String]::Equals($actual,$env:RBCSP_TEST_EXECUTABLE,[StringComparison]::Ordinal)){exit 3}
+    if(-not $p.WaitForExit([int]$env:RBCSP_TEST_GRACE_MS)){
+        $p.Kill()
+        if(-not $p.WaitForExit(5000)){exit 4}
+    }
+} catch {
+    if($p.HasExited){exit 0}
+    exit 4
+} finally {$p.Dispose()}
+exit 0"#]);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("python3");
+        c.args([
+            "-c",
+            r#"import os, select, signal, sys
+pid = int(os.environ["RBCSP_TEST_PID"])
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+try:
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if poll.poll(0):
+        sys.exit(0)
+    try:
+        actual = os.readlink(f"/proc/{pid}/exe")
+    except FileNotFoundError:
+        sys.exit(0 if poll.poll(0) else 4)
+    if actual != os.path.realpath(os.environ["RBCSP_TEST_EXECUTABLE"]):
+        sys.exit(3)
+    if not poll.poll(int(os.environ["RBCSP_TEST_GRACE_MS"])):
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if not poll.poll(5000):
+            sys.exit(4)
+finally:
+    os.close(fd)"#,
+        ]);
+        c
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let status = bounded_status(
+            cmd.env("RBCSP_TEST_PID", pid.to_string())
+                .env("RBCSP_TEST_EXECUTABLE", &package.executable)
+                .env("RBCSP_TEST_GRACE_MS", if graceful { "2500" } else { "0" })
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            Duration::from_secs(12),
+        )?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(3) => Ok(false),
+            _ => Err(io::Error::other(format!(
+                "could not verify or reap PID {pid}: {status}"
+            ))),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (package, graceful);
+        Err(io::Error::other(format!(
+            "no verified process handle for detached PID {pid}"
+        )))
+    }
 }
 
 /// Whether process `pid` is running. The CSV row of a running process holds
 /// its ID in quotes; the message for none is localized, so it is not read.
 #[cfg(windows)]
-fn process_running(pid: u64) -> bool {
-    Command::new("tasklist")
+fn process_running(pid: u64) -> io::Result<bool> {
+    let mut child = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let status = wait_child(&mut child, Duration::from_secs(5))?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "tasklist for PID {pid} exited with {status}"
+        )));
+    }
+    let mut output = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing tasklist stdout"))?
+        .read_to_end(&mut output)?;
+    Ok(String::from_utf8_lossy(&output).contains(&format!("\"{pid}\"")))
 }
 
 #[cfg(not(windows))]
-fn process_running(pid: u64) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn process_running(pid: u64) -> io::Result<bool> {
+    bounded_status(
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        Duration::from_secs(5),
+    )
+    .map(|status| status.success())
 }
 
 /// A host-only GET to the instance at `origin`, read to the end.
@@ -432,7 +627,7 @@ fn a_started_instance_outlives_the_command_and_stops_on_request() {
     assert_eq!(start["meta"]["instance"]["launchedByThisCall"], true);
     let pid = guard.pid.expect("a process ID");
     assert_ne!(pid, u64::from(std::process::id()));
-    assert!(process_running(pid));
+    assert!(process_running(pid).unwrap());
 
     // Still there after the command has gone, as the same process.
     let asked = package.run(&["instance", "status"]);
@@ -470,11 +665,42 @@ fn a_started_instance_outlives_the_command_and_stops_on_request() {
         thread::sleep(Duration::from_secs(1));
     }
 
+    for (words, path) in [
+        (
+            &["filters", "schema", "--no-start"][..],
+            &["filters", "schema"][..],
+        ),
+        (&["history", "--no-start"], &["history"]),
+        (
+            &["settings", "get", "--view", "full", "--no-start"],
+            &["settings", "get"],
+        ),
+        (
+            &["watch", "add", "current/NB/12345", "--no-start"],
+            &["watch", "add"],
+        ),
+        (&["watch", "list", "--no-start"], &["watch", "list"]),
+        (
+            &["watch", "remove", "current/NB/12345", "--no-start"],
+            &["watch", "remove"],
+        ),
+        (&["watch", "ack", "--all", "--no-start"], &["watch", "ack"]),
+    ] {
+        package.run(words).ok(path);
+    }
+    let events = package.run(&["watch", "events", "--timeout", "1s", "--no-start"]);
+    assert_eq!(events.code, Some(0), "{}", events.stdout);
+    let last: Value = serde_json::from_str(events.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["data"]["result"], "COMPLETED");
+    let refused = package.run(&["watch", "wait", "fall-2020/NB/12345", "--no-start"]);
+    assert_eq!(refused.code, Some(4));
+    assert_eq!(refused.document()["error"]["code"], "NOT_WATCHABLE");
+
     let stop = package.run(&["instance", "stop"]).ok(&["instance", "stop"]);
     assert_eq!(stop["data"]["stopped"], true);
     assert!(!package.lock().exists(), "the instance removed its record");
     assert!(
-        wait_until(Duration::from_secs(10), || !process_running(pid)),
+        wait_until(Duration::from_secs(10), || !process_running(pid).unwrap()),
         "the instance process ended"
     );
     let status = package
@@ -567,7 +793,7 @@ fn a_headless_instance_exits_by_itself_after_its_idle_period() {
         began.elapsed()
     );
     assert!(
-        wait_until(Duration::from_secs(10), || !process_running(pid)),
+        wait_until(Duration::from_secs(10), || !process_running(pid).unwrap()),
         "the instance process ended"
     );
     let status = package
@@ -582,7 +808,7 @@ fn a_headless_instance_exits_by_itself_after_its_idle_period() {
 fn no_arguments_still_starts_the_browser_runtime() {
     let package = Package::new("browser");
     let mut guard = InstanceGuard::new(&package);
-    let mut program = package
+    let program = package
         .command(&[])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -590,7 +816,7 @@ fn no_arguments_still_starts_the_browser_runtime() {
         .expect("RBCSP.exe starts");
     // Known at once: a browser runtime never exits by itself, so the guard
     // must be able to end it even if it never answers.
-    guard.pid = Some(u64::from(program.id()));
+    let program = guard.direct.insert(program);
     let mut report = Value::Null;
     assert!(
         wait_until(Duration::from_secs(60), || {
@@ -604,11 +830,313 @@ fn no_arguments_still_starts_the_browser_runtime() {
     assert_eq!(report["mode"], "BROWSER");
     assert!(report["idleExit"].is_null());
 
+    let second = package.run(&[]);
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    let entry_url = format!("{}/", report["origin"].as_str().unwrap());
+    assert!(
+        second.stdout.lines().any(|line| line.ends_with(&entry_url)),
+        "{}",
+        second.stdout
+    );
+    let reused = package.run(&["instance", "status"]).document();
+    assert_eq!(reused["data"]["pid"], program.id());
+    assert_eq!(reused["data"]["mode"], "BROWSER");
+
     let stop = package.run(&["instance", "stop"]).ok(&["instance", "stop"]);
     assert_eq!(stop["data"]["stopped"], true);
     let exited = wait_until(Duration::from_secs(15), || {
         program.try_wait().is_ok_and(|status| status.is_some())
     });
     assert!(exited, "the runtime exited after the stop");
-    assert_eq!(program.wait().unwrap().code(), Some(0));
+    assert_eq!(
+        wait_child(program, Duration::from_secs(15)).unwrap().code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_foreign_port_in_a_stale_record_cannot_mutate_or_stop_its_owner() {
+    let a = Package::new("install-a");
+    let b = Package::new("install-b");
+    let mut b_guard = InstanceGuard::new(&b);
+    let owner = b.run(&["instance", "start"]).ok(&["instance", "start"]);
+    b_guard.pid = owner["data"]["pid"].as_u64();
+    let key = "92026/NB/12345";
+    b.run(&["watch", "add", key]).ok(&["watch", "add"]);
+    let state = || {
+        b.run(&[
+            "watch",
+            "list",
+            "--include-removed",
+            "--view",
+            "full",
+            "--no-start",
+        ])
+        .document()["data"]["entries"]
+            .clone()
+    };
+    let before = state();
+    fs::create_dir(a.data()).unwrap();
+    fs::write(a.lock(), fs::read(b.lock()).unwrap()).unwrap();
+    let foreign = a.run(&["instance", "status"]).document();
+    assert_eq!(foreign["data"]["running"], false);
+    assert_eq!(foreign["data"]["lockRecord"], "FOREIGN_PACKAGE");
+    for verb in ["add", "remove"] {
+        assert_eq!(a.run(&["watch", verb, key, "--no-start"]).code, Some(3));
+        assert_eq!(state(), before);
+    }
+    assert_eq!(
+        a.run(&["instance", "stop", "--force"]).document()["data"]["stopped"],
+        false
+    );
+    let mut a_guard = InstanceGuard::new(&a);
+    a.run(&["watch", "add", "92026/NB/54321"])
+        .ok(&["watch", "add"]);
+    a_guard.pid = a.run(&["instance", "status"]).document()["data"]["pid"].as_u64();
+    assert!(a_guard.pid.is_some() && a_guard.pid != b_guard.pid);
+    a.run(&["watch", "remove", key]).ok(&["watch", "remove"]);
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn process_deadline_terminates_and_reaps_the_test_helper() {
+    const FLAG: &str = "RBCSP_TEST_CHILD_WAIT";
+    if std::env::var_os(FLAG).is_some() {
+        thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_deadline_terminates_and_reaps_the_test_helper",
+        ])
+        .env(FLAG, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert_eq!(
+        wait_child(&mut child, Duration::from_millis(100))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(!process_running(u64::from(pid)).unwrap());
+}
+
+fn full_pipe() -> (io::PipeReader, io::PipeWriter, u64) {
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let written = std::sync::Arc::new(AtomicU64::new(0));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = written.clone();
+    let done = stop.clone();
+    let fill = thread::spawn(move || {
+        while !done.load(Ordering::Acquire) && filler.write_all(b"x").is_ok() {
+            progress.fetch_add(1, Ordering::Release);
+        }
+    });
+    let mut previous = 0;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let current = written.load(Ordering::Acquire);
+            let full = current >= 4096 && previous == current;
+            previous = current;
+            full
+        }),
+        "the filler did not reach the pipe capacity"
+    );
+    // End calibration and refill the freed space before launching the CLI.
+    // Its stdout then has a full buffer and no competing writer.
+    stop.store(true, Ordering::Release);
+    let mut space = [0; 4096];
+    reader.read_exact(&mut space).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || fill.is_finished()));
+    fill.join().unwrap();
+    let accepted = usize::try_from(written.load(Ordering::Acquire) - previous).unwrap();
+    assert!(accepted <= space.len());
+    writer.write_all(&space[accepted..]).unwrap();
+    (reader, writer, previous)
+}
+
+#[test]
+fn a_full_unread_stdout_pipe_does_not_outlive_the_command_deadline() {
+    let package = Package::new("full-stdout");
+    let mut guard = InstanceGuard::new(&package);
+    guard.pid = package
+        .run(&["instance", "start"])
+        .ok(&["instance", "start"])["data"]["pid"]
+        .as_u64();
+
+    let (reader, writer, previous) = full_pipe();
+    let started = Instant::now();
+    let exit = bounded_status(
+        package
+            .command(&["watch", "events", "--no-start", "--timeout", "1s"])
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::null()),
+        Duration::from_millis(2200),
+    )
+    .expect("the CLI must exit before the full-pipe deadline");
+    let elapsed = started.elapsed();
+    // Keep the read end open and entirely unread until the exit check is over.
+    drop(reader);
+    eprintln!("full stdout pipe: {previous} bytes, exit {exit:?}, elapsed {elapsed:?}");
+    assert_eq!(exit.code(), Some(1), "blocked for {elapsed:?}");
+}
+
+#[test]
+fn verbose_status_finishes_with_stderr_and_stdout_on_a_full_pipe() {
+    let package = Package::new("full-verbose");
+    let args = ["instance", "status", "--verbose", "--timeout", "1s"];
+    let ordinary = package.run(&args);
+    assert_eq!(ordinary.code, Some(0));
+    assert!(ordinary.stderr.contains("reading the instance record"));
+
+    let (reader, writer, capacity) = full_pipe();
+    let limit = Duration::from_millis(2200);
+    let started = Instant::now();
+    let merged = bounded_status(
+        package
+            .command(&args)
+            .stdout(Stdio::from(writer.try_clone().unwrap()))
+            .stderr(Stdio::from(writer.try_clone().unwrap())),
+        limit,
+    )
+    .expect("merged verbose output exceeded its deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(merged.code(), Some(1));
+    let diagnostics_only = bounded_status(
+        package
+            .command(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(writer)),
+        limit,
+    )
+    .expect("a stalled progress note delayed the result");
+    assert!(diagnostics_only.success());
+    drop(reader);
+    eprintln!("merged full pipe: {capacity} bytes, exit {merged:?} in {elapsed:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_tasklist_error_during_unwind_preserves_the_original_panic() {
+    const CHILD: &str = "RBCSP_TEST_UNWIND_TASKLIST";
+    if std::env::var_os(CHILD).is_some() {
+        // An out-of-range PID makes the installed tasklist reject its filter.
+        assert!(process_running(u64::MAX).is_err());
+        let package = Package::new("unwind-tasklist");
+        let original = std::panic::catch_unwind(|| {
+            let mut guard = InstanceGuard::new(&package);
+            guard.pid = Some(u64::MAX);
+            panic!("original test panic");
+        })
+        .unwrap_err();
+        assert_eq!(
+            original.downcast_ref::<&str>(),
+            Some(&"original test panic")
+        );
+        return;
+    }
+    // Isolate the guard so a second panic is observed as a failed child.
+    let exit = bounded_status(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_tasklist_error_during_unwind_preserves_the_original_panic",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert!(exit.success(), "unwind child exited with {exit}");
+}
+
+#[test]
+fn a_failed_stop_with_a_leftover_lock_and_no_pid_is_reported() {
+    let package = Package::new("unknown-owner");
+    fs::create_dir(package.data()).unwrap();
+    fs::write(package.lock(), b"invalid record").unwrap();
+    let mut guard = InstanceGuard::new(&package);
+    assert!(
+        guard
+            .after_stop(false)
+            .unwrap_err()
+            .contains("lock remains")
+    );
+    fs::remove_file(package.lock()).unwrap();
+}
+
+#[test]
+fn a_detached_pid_from_another_test_package_is_never_terminated() {
+    let a = Package::new("guard-a");
+    let b = Package::new("guard-b");
+    let mut owner = InstanceGuard::new(&b);
+    let start = b.run(&["instance", "start"]).ok(&["instance", "start"]);
+    owner.pid = start["data"]["pid"].as_u64();
+    // The fallback reads a plausible PID from an unverified legacy instance
+    // report. Only the OS executable path can authorize any forced termination.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::create_dir(a.data()).unwrap();
+    fs::write(
+        a.lock(),
+        format!("http://{}/\n", listener.local_addr().unwrap()),
+    )
+    .unwrap();
+    let pid = owner.pid.unwrap();
+    let mock = thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(7);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("status fixture: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut header = Vec::new();
+        let mut byte = [0];
+        while !header.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+            assert!(header.len() < 8192);
+        }
+        assert!(header.starts_with(b"GET /api/v1/local/instance "));
+        let payload=serde_json::json!({"protocolVersion":1,"data":{"contractVersion":1,"mode":"HEADLESS","lifecycle":"RUNNING",
+            "release":env!("CARGO_PKG_VERSION"),"pid":pid,"startedAt":"2026-11-20T00:00:00Z",
+            "sessionNonce":"00000000-0000-4000-8000-000000000581","pages":0,"watchConnections":0,"idleExit":null}}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        )
+        .unwrap();
+    });
+    let mut candidate = InstanceGuard::new(&a);
+    let refusal = candidate.after_stop(false);
+    fs::remove_file(a.lock()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || mock.is_finished()));
+    mock.join().unwrap();
+    assert!(refusal.unwrap_err().contains("another executable"));
+    assert_eq!(
+        b.run(&["instance", "status"]).document()["data"]["pid"],
+        pid
+    );
 }

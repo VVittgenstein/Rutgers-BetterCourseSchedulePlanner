@@ -1,8 +1,11 @@
+import { mergeSettingsEdits } from './personal/settingsEdits';
+import { watchIntentText } from './i18n/catalog';
 import {
   lazy,
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,6 +42,7 @@ const PERSIST_DELAY_MS = 300;
 /** How long the "back in sync" confirmation stays on screen before the pill
  * goes quiet again. */
 const RECOVERED_VISIBLE_MS = 4000;
+const SAVE_NOTICE_DELAY_MS = 800;
 
 const HistoryPage = lazy(async () => ({
   default: (await import('./pages/HistoryPage')).HistoryPage,
@@ -89,12 +93,25 @@ export function LocalApplication() {
   const heldInitialFilters = useRef<FilterStateV1 | undefined>(undefined);
   const settingsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsDraft = useRef(personal.state.settings.value);
+  const settingsBase = useRef(personal.state.settings);
+  const settingsGeneration = useRef(personal.state.stateRevision);
   const settingsVersion = useRef(0);
   const settingsDirty = useRef(false);
 
-  useEffect(() => {
-    if (!settingsDirty.current) settingsDraft.current = personal.state.settings.value;
-  }, [personal.state.settings.value]);
+  useLayoutEffect(() => {
+    const latest = personal.state.settings;
+    if (settingsGeneration.current !== personal.state.stateRevision) {
+      settingsGeneration.current = personal.state.stateRevision;
+      settingsVersion.current += 1;
+      settingsDirty.current = false;
+      if (settingsTimer.current !== null) clearTimeout(settingsTimer.current);
+      settingsTimer.current = null;
+    }
+    settingsDraft.current = settingsDirty.current
+      ? mergeSettingsEdits(settingsDraft.current, settingsBase.current.value, latest.value)
+      : latest.value;
+    settingsBase.current = latest;
+  }, [personal.state.settings, personal.state.stateRevision]);
 
   useEffect(() => () => {
     if (filterTimer.current !== null) clearTimeout(filterTimer.current);
@@ -116,31 +133,32 @@ export function LocalApplication() {
     settingsDirty.current = true;
     settingsVersion.current += 1;
     const version = settingsVersion.current;
+    const generation = settingsGeneration.current;
     if (settingsTimer.current !== null) clearTimeout(settingsTimer.current);
     settingsTimer.current = setTimeout(() => {
       settingsTimer.current = null;
       const next = settingsDraft.current;
-      void personalRef.current.updateSettings(next).then(() => {
+      void personalRef.current.commitSettings(next, settingsBase.current.value, generation).then(() => {
         if (settingsVersion.current === version) settingsDirty.current = false;
       }).catch(() => undefined);
     }, delay);
   }, []);
 
-  const persistSettingsNow = useCallback(async (value: LocalSettings) => {
-    settingsDraft.current = value;
+  const persistSettingsNow = useCallback(async (value: LocalSettings, base: LocalSettings) => {
+    const latest = personalRef.current.state.settings.value;
+    const next = mergeSettingsEdits(value, base, settingsDirty.current ? settingsDraft.current : latest);
+    settingsDraft.current = next;
     settingsDirty.current = true;
     settingsVersion.current += 1;
     const version = settingsVersion.current;
+    const generation = settingsGeneration.current;
     if (settingsTimer.current !== null) {
       clearTimeout(settingsTimer.current);
       settingsTimer.current = null;
     }
-    try {
-      await personalRef.current.updateSettings(value);
-      if (settingsVersion.current === version) settingsDirty.current = false;
-    } catch (error) {
-      throw error;
-    }
+    const receipt = await personalRef.current.commitSettings(next, latest, generation);
+    if (settingsVersion.current === version) settingsDirty.current = false;
+    return receipt;
   }, []);
 
   const persistFilters = useCallback((filters: FilterStateV1) => {
@@ -225,9 +243,10 @@ export function LocalApplication() {
         onDeleteAllSavedViews={personal.deleteAllSavedViews}
         onPrepareUserDataReset={personal.prepareUserDataReset}
         onResetCurrentFilters={personal.resetCurrentFilters}
-        onUpdateSettings={persistSettingsNow}
+        onUpdateSettings={(value) => persistSettingsNow(value, personal.state.settings.value)}
         savedViewCount={personal.savedViews.views.length}
         settings={personal.state.settings}
+        stateRevision={personal.state.stateRevision}
       />
     </Suspense>
   );
@@ -279,6 +298,9 @@ export function LocalApplication() {
     initialFilters,
     initialSelectedSections: selectedSections,
     maximumSelectedSections: LOCAL_MAX_SELECTED_SECTIONS,
+    maximumAudible: 255,
+    watchIntentText: watchIntentText(local.locale),
+    watchIntro: local.t('local.watch.intro', { max: LOCAL_MAX_SELECTED_SECTIONS }),
     initialVolume: volumePercent,
     initialWatchPolicy: soundPolicy,
     onFiltersChange: persistFilters,
@@ -295,6 +317,7 @@ export function LocalApplication() {
     ),
   }), [
     initialFilters,
+    local,
     persistFilters,
     persistSelection,
     persistVolume,
@@ -310,10 +333,18 @@ export function LocalApplication() {
   const syncOffersReload = personal.sync.phase === 'STALE'
     || (personal.sync.phase === 'FAILED' && personal.sync.reason === 'UNAVAILABLE');
   const syncOffersPageReload = personal.sync.phase === 'FAILED' && personal.sync.reason === 'STATE_RESET';
-  // A routine save is not news: only the phases a student can act on are ever
-  // drawn, and the "recovered" confirmation retires itself.
+  // Short saves finish silently. A pending write that outlasts the delay gets visible feedback.
   const syncPhase = personal.sync.phase;
   const syncReason = 'reason' in personal.sync ? personal.sync.reason : null;
+  const [savingVisible, setSavingVisible] = useState(false);
+  useEffect(() => {
+    if (syncPhase !== 'SAVING') {
+      setSavingVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => setSavingVisible(true), SAVE_NOTICE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [syncPhase]);
   const [recoveredVisible, setRecoveredVisible] = useState(false);
   useEffect(() => {
     if (syncPhase !== 'RECOVERED') {
@@ -324,7 +355,8 @@ export function LocalApplication() {
     const timer = setTimeout(() => setRecoveredVisible(false), RECOVERED_VISIBLE_MS);
     return () => clearTimeout(timer);
   }, [syncPhase, syncReason]);
-  const syncNeedsAttention = syncPhase === 'FAILED'
+  const syncNeedsAttention = (syncPhase === 'SAVING' && savingVisible)
+    || syncPhase === 'FAILED'
     || syncPhase === 'STALE'
     || syncPhase === 'RETRYING'
     || (syncPhase === 'RECOVERED' && recoveredVisible);
@@ -337,28 +369,30 @@ export function LocalApplication() {
         onLocaleChange={persistLocale}
         workspaceExtensions={workspaceExtensions}
       />
-      <div
-        aria-live="polite"
-        className="local-personal-sync"
-        data-attention={syncNeedsAttention ? true : undefined}
-        data-error={syncFailed ? true : undefined}
-        data-phase={personal.sync.phase}
-        role={syncFailed ? 'alert' : 'status'}
-      >
-        {syncMessageKey === null || !syncNeedsAttention ? null : local.t(syncMessageKey)}
-        {syncOffersReload ? (
-          <ActionButton
-            onClick={() => void personal.reload().catch(() => undefined)}
-            tone="quiet"
-          >
-            {local.t('local.action.reload')}
-          </ActionButton>
-        ) : null}
-        {syncOffersPageReload ? (
-          <ActionButton onClick={() => globalThis.location?.reload()} tone="quiet">
-            {local.t('local.action.reload_page')}
-          </ActionButton>
-        ) : null}
+      <div className="local-personal-sync-position">
+        <div
+          aria-live="polite"
+          className="local-personal-sync"
+          data-attention={syncNeedsAttention ? true : undefined}
+          data-error={syncFailed ? true : undefined}
+          data-phase={personal.sync.phase}
+          role={syncFailed ? 'alert' : 'status'}
+        >
+          {syncMessageKey === null || !syncNeedsAttention ? null : local.t(syncMessageKey)}
+          {syncOffersReload ? (
+            <ActionButton
+              onClick={() => void personal.reload().catch(() => undefined)}
+              tone="quiet"
+            >
+              {local.t('local.action.reload')}
+            </ActionButton>
+          ) : null}
+          {syncOffersPageReload ? (
+            <ActionButton onClick={() => globalThis.location?.reload()} tone="quiet">
+              {local.t('local.action.reload_page')}
+            </ActionButton>
+          ) : null}
+        </div>
       </div>
     </>
   );

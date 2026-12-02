@@ -20,7 +20,7 @@ pub use config::{
 pub use host::{
     NoPublicProductRoutes, PUBLIC_LIVENESS_PATH, PUBLIC_METRICS_PATH, PUBLIC_READINESS_PATH,
     PUBLIC_RUNTIME_ROUTE_INVENTORY, PUBLIC_WATCH_PATH, PUBLIC_WS_SUBPROTOCOL, PublicRuntime,
-    PublicRuntimeError, build_production_runtime, run_production,
+    PublicRuntimeError, build_production_runtime, build_runtime_for, run_production,
 };
 pub use product::{
     PublicProductRoutes, PublicProductStorageAccess, PublicProductStorageGuard,

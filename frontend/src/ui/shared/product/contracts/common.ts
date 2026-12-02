@@ -1,4 +1,6 @@
-export type ProtocolVersionV1 = 1;
+export const PRODUCT_PROTOCOL_VERSION = 1 as const;
+export const ACTIVE_QUERY_CONTRACT_VERSION = 3 as const;
+export type ProtocolVersionV1 = typeof PRODUCT_PROTOCOL_VERSION;
 export type ContractVersionV1 = 1;
 export type QueryContractVersion = 1 | 2 | 3;
 export type TraceId = string;

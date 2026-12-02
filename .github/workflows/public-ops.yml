@@ -68,6 +68,10 @@ jobs:
           node-version: 24.18.0
           package-manager-cache: false
 
+      - name: Verify the Windows CLI command set
+        shell: pwsh
+        run: ./packaging/tests/windows-cli-command-paths.ps1
+
       - name: Validate shell and metadata scripts
         shell: bash
         run: |
@@ -235,7 +239,7 @@ jobs:
             --source-commit "$REQUESTED_SOURCE_COMMIT" \
             --output-root "$output_root" \
             --build-root "$build_root"
-          archive="$output_root/rbcsp-linux-x86_64-0.1.5.tar.gz"
+          archive="$output_root/rbcsp-linux-x86_64-0.2.0.tar.gz"
           archive_hash="$(sha256sum "$archive" | awk '{print $1}')"
           archive_bytes="$(stat -c '%s' "$archive")"
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
@@ -252,7 +256,7 @@ jobs:
       - name: Upload the verified Linux package
         uses: actions/upload-artifact@v4
         with:
-          name: rbcsp-linux-x86_64-0.1.5-${{ steps.source.outputs.short_commit }}
+          name: rbcsp-linux-x86_64-0.2.0-${{ steps.source.outputs.short_commit }}
           path: ${{ steps.candidate.outputs.archive }}
           if-no-files-found: error
           compression-level: 0
@@ -347,6 +351,11 @@ jobs:
           npm ci --prefix frontend --no-audit --no-fund
           frontend/node_modules/.bin/playwright install --with-deps chromium
 
+      - name: Verify preflight checks with the pinned Caddy
+        run: |
+          bash deploy/public/tests/preflight-check.sh | tee "$RUNNER_TEMP/preflight-check.log"
+          grep -F 'live_caddy=passed' "$RUNNER_TEMP/preflight-check.log"
+
       - name: Build and verify the exact Linux package once
         id: candidate
         run: |
@@ -359,7 +368,7 @@ jobs:
             --source-commit "$REQUESTED_SOURCE_COMMIT" \
             --output-root "$output_root" \
             --build-root "$build_root"
-          printf 'archive=%s\n' "$output_root/rbcsp-linux-x86_64-0.1.5.tar.gz" >> "$GITHUB_OUTPUT"
+          printf 'archive=%s\n' "$output_root/rbcsp-linux-x86_64-0.2.0.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Run the 600-second CORE soak against the real stack
         run: |

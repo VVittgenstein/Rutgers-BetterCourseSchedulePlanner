@@ -1,9 +1,9 @@
 /**
- * Shell chrome (spec 5.1 / 5.2): one 56px sticky app bar, the workspace heading and the
+ * Shell chrome (spec 5.1 / 5.2): one 48px sticky app bar, the workspace heading and the
  * service-status card. Consumes only --bcsp-* tokens; the only runtime token it reads is
  * --bcsp-navigation-height, which SharedApplication publishes from the measured nav.
  *
- * Layout note: masthead and navigation share the same 56px band. The shell is a flex column
+ * Layout note: masthead and navigation share the same 48px band. The shell is a flex column
  * (sticky children of a flex container may travel the whole column; sticky grid items are
  * clamped to their own grid area, so the spec's fixed-row grid cannot stick). The nav sits on
  * top of the masthead through a negative top margin and lets pointer events fall through
@@ -11,8 +11,8 @@
  */
 export const BCSP_SHELL_CSS = String.raw`
 .bcsp-shell {
-  --bcsp-brand-w: 10rem;
-  --bcsp-lang-w: 11rem;
+  --bcsp-brand-w: 5rem;
+  --bcsp-lang-w: 6.5rem;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -35,9 +35,7 @@ export const BCSP_SHELL_CSS = String.raw`
   font-size: var(--bcsp-text-body);
   font-weight: 600;
   line-height: 1.25rem;
-  letter-spacing: 0;
   text-decoration: none;
-  text-transform: none;
   transform: translateY(-200%);
 }
 
@@ -57,9 +55,7 @@ export const BCSP_SHELL_CSS = String.raw`
   height: var(--bcsp-nav-h);
   padding: 0 var(--bcsp-gutter);
   border-bottom: 1px solid var(--bcsp-line);
-  background: color-mix(in srgb, var(--bcsp-paper-raised) 94%, transparent);
-  -webkit-backdrop-filter: saturate(1.2) blur(8px);
-  backdrop-filter: saturate(1.2) blur(8px);
+  background: var(--bcsp-paper);
 }
 
 .bcsp-masthead__identity {
@@ -87,11 +83,9 @@ export const BCSP_SHELL_CSS = String.raw`
 .bcsp-masthead__mark {
   flex: none;
   color: var(--bcsp-ink);
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: 0;
+  font-size: var(--bcsp-text-title);
+  font-weight: 600;
   line-height: 1.25rem;
-  text-transform: none;
 }
 
 .bcsp-masthead__name {
@@ -99,12 +93,10 @@ export const BCSP_SHELL_CSS = String.raw`
   min-width: 0;
   overflow: hidden;
   color: var(--bcsp-ink-muted);
-  font-size: 0.8125rem;
+  font-size: var(--bcsp-text-meta);
   font-weight: 400;
   line-height: 1.125rem;
-  letter-spacing: 0;
   text-overflow: ellipsis;
-  text-transform: none;
 }
 
 .bcsp-masthead__utility {
@@ -122,47 +114,39 @@ export const BCSP_SHELL_CSS = String.raw`
   min-width: 0;
   min-inline-size: 0;
   margin: 0;
-  padding: 2px;
-  border: 0;
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-surface-2);
+  padding: 0;
+  border: 1px solid var(--bcsp-line);
+  border-radius: var(--bcsp-radius-2);
+  background: transparent;
 }
 
 .bcsp-language__button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.5rem;
-  min-height: var(--bcsp-control-h);
+  min-width: 2.75rem;
+  min-height: var(--bcsp-control-h-sm);
   padding: 0 0.625rem;
   border: 0;
-  border-radius: var(--bcsp-radius-pill);
+  border-radius: var(--bcsp-radius-1);
   color: var(--bcsp-ink-muted);
   background: transparent;
-  box-shadow: none;
   font-family: var(--bcsp-font-sans);
-  font-size: 0.8125rem;
+  font-size: var(--bcsp-text-meta);
   font-weight: 600;
   line-height: 1.125rem;
-  letter-spacing: 0;
-  text-transform: none;
   white-space: nowrap;
   cursor: pointer;
   transition:
     background-color var(--bcsp-dur-1) var(--bcsp-ease-out),
-    color var(--bcsp-dur-1) var(--bcsp-ease-out),
-    box-shadow var(--bcsp-dur-1) var(--bcsp-ease-out);
+    color var(--bcsp-dur-1) var(--bcsp-ease-out);
 }
 
 .bcsp-language__button[aria-pressed='true'] {
   color: var(--bcsp-ink);
-  background: var(--bcsp-paper-raised);
-  box-shadow: var(--bcsp-elev-1);
+  background: var(--bcsp-surface-2);
 }
 
-.bcsp-language__button:active:not(:focus-visible) {
-  transform: translateY(1px);
-}
 
 /* ---- App bar: navigation overlaid on the free middle of the masthead ---- */
 .bcsp-navigation {
@@ -171,7 +155,7 @@ export const BCSP_SHELL_CSS = String.raw`
   z-index: calc(var(--bcsp-z-nav) + 1);
   /* The router scrolls this element into view after a route change. On phones the
      nav is a second row that starts one masthead down, so without this margin the
-     browser lands the document 56px in and buries the page title under the bar. */
+     browser lands the document 48px in and buries the page title under the bar. */
   scroll-margin-top: var(--bcsp-nav-h);
   display: flex;
   align-items: center;
@@ -191,19 +175,19 @@ export const BCSP_SHELL_CSS = String.raw`
   margin-right: var(--bcsp-space-4);
   padding: 0 0.25rem;
   border-bottom: 2px solid transparent;
-  color: var(--bcsp-ink-muted);
+  color: var(--bcsp-ink-2);
   font-size: var(--bcsp-text-body);
-  font-weight: 600;
+  font-weight: 400;
   line-height: 1.25rem;
-  letter-spacing: 0;
   text-decoration: none;
-  text-transform: none;
   white-space: nowrap;
   pointer-events: auto;
   transition:
     color var(--bcsp-dur-1) var(--bcsp-ease-out),
     border-color var(--bcsp-dur-2) var(--bcsp-ease-out);
 }
+
+.bcsp-navigation__count { text-align: start; margin-inline-start: 0.3125rem; font-variant-numeric: tabular-nums; }
 
 .bcsp-navigation__link:last-child {
   margin-right: 0;
@@ -216,11 +200,9 @@ export const BCSP_SHELL_CSS = String.raw`
 .bcsp-navigation__link[data-active='true'] {
   color: var(--bcsp-ink);
   border-bottom-color: var(--bcsp-accent-text);
+  font-weight: 600;
 }
 
-.bcsp-navigation__link:active:not(:focus-visible) {
-  transform: translateY(1px);
-}
 
 /* ---- Workspace ---- */
 /* #bcsp-workspace is the element the skip link and the router's post-navigation
@@ -231,7 +213,7 @@ export const BCSP_SHELL_CSS = String.raw`
   display: block;
   flex: 1 0 auto;
   min-height: 32rem;
-  scroll-margin-top: var(--bcsp-navigation-height, 3.5rem);
+  scroll-margin-top: var(--bcsp-navigation-height, 3rem);
 }
 
 .bcsp-workspace {
@@ -239,12 +221,12 @@ export const BCSP_SHELL_CSS = String.raw`
   min-width: 0;
   margin: 0 auto;
   padding: var(--bcsp-space-4) var(--bcsp-gutter) var(--bcsp-space-6);
-  scroll-margin-top: var(--bcsp-navigation-height, 3.5rem);
+  scroll-margin-top: var(--bcsp-navigation-height, 3rem);
 }
 
 .bcsp-workspace__heading {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem);
+  grid-template-columns: minmax(0, 1fr) minmax(23rem, 1.1fr);
   align-items: start;
   gap: var(--bcsp-space-4);
   padding-bottom: var(--bcsp-space-2);
@@ -259,18 +241,15 @@ export const BCSP_SHELL_CSS = String.raw`
   color: var(--bcsp-ink);
   font-size: var(--bcsp-text-display);
   font-weight: 600;
-  letter-spacing: -0.01em;
   line-height: var(--bcsp-lh-display);
-  text-transform: none;
   text-wrap: balance;
 }
 
 .bcsp-workspace__intro {
-  max-width: 64ch;
   margin: var(--bcsp-space-1) 0 0;
   color: var(--bcsp-ink-muted);
-  font-size: var(--bcsp-text-body-lg);
-  line-height: var(--bcsp-lh-body-lg);
+  font-size: var(--bcsp-text-meta);
+  line-height: var(--bcsp-lh-meta);
 }
 
 .bcsp-workspace__status-slot {
@@ -286,73 +265,61 @@ export const BCSP_SHELL_CSS = String.raw`
 /* ---- Service status card (spec 5.2; DOM unchanged) ---- */
 .bcsp-service-status {
   display: grid;
-  gap: var(--bcsp-space-0);
+  gap: 0;
   min-width: 0;
   margin: 0;
-  padding: 0.625rem 0.875rem;
+  padding: 0.5rem 0.75rem;
   border: 1px solid var(--bcsp-line);
   border-radius: var(--bcsp-radius-3);
   background: var(--bcsp-paper-raised);
-  box-shadow: var(--bcsp-elev-1);
+  --bcsp-mark: var(--bcsp-warn);
+  --bcsp-progress: var(--bcsp-info);
 }
 
-/*
- * Healthy and complete is the state this card is in almost always, and a five-row
- * card beside a two-line page title leaves a band of nothing above the content.
- * So the settled card folds into two content rows under the headline: activity
- * beside the progress bar, counts beside the diagnostics disclosure. Nothing is
- * hidden -- the card only stacks back out (data-expanded) while something is
- * loading, retrying, degraded or interrupted, which is when the height is earned.
- */
 .bcsp-service-status:not([data-expanded]) {
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.6fr) minmax(0, 0.65fr) minmax(3rem, 0.6fr);
+  grid-template-areas: "headline operation operation progress" "counts counts diagnostics diagnostics";
+  column-gap: 0.5rem;
   align-items: center;
-  column-gap: var(--bcsp-space-2);
 }
 
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__lead {
-  grid-area: 1 / 1 / 2 / 3;
-}
-
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__operation {
-  grid-area: 2 / 1 / 3 / 2;
-}
-
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__progress {
-  grid-area: 2 / 2 / 3 / 3;
-  width: 7rem;
-  padding-left: 0;
-}
-
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__counts {
-  grid-area: 3 / 1 / 4 / 2;
-}
-
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__lead { grid-area: headline; }
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__operation { grid-area: operation; }
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__progress { grid-area: progress; }
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__counts { grid-area: counts; }
 .bcsp-service-status:not([data-expanded]) .bcsp-service-status__detail {
-  grid-area: 3 / 2 / 4 / 3;
-  margin: 0 -0.375rem;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: grid;
+  grid-template-columns: subgrid;
+  pointer-events: none;
 }
-
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__detail summary {
-  padding-left: 0.375rem;
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__detail > summary {
+  grid-column: 3 / -1;
+  justify-content: flex-end;
+  gap: 0.375rem;
+  text-decoration: none;
+  pointer-events: auto;
 }
-
-/* Opened, the diagnostics need the whole card width, so they drop to their own row. */
-.bcsp-service-status:not([data-expanded]) .bcsp-service-status__detail[open] {
-  grid-area: 4 / 1 / 5 / 3;
+.bcsp-service-status__detail::details-content { grid-column: 1 / -1; pointer-events: auto; }
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__counts {
+  align-self: start;
+  align-items: center;
+  min-height: var(--bcsp-control-h-sm);
 }
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__kicker,
+.bcsp-service-status:not([data-expanded]) .bcsp-service-status__label { display: none; }
 
-.bcsp-service-status[data-level='degraded'],
-.bcsp-service-status[data-level='error'],
-.bcsp-service-status[data-connection='interrupted'] {
+.bcsp-service-status[data-expanded] {
+  --bcsp-ink-muted: var(--bcsp-ink-2);
   border-color: var(--bcsp-danger-line);
   background: var(--bcsp-danger-tint);
 }
 
 .bcsp-service-status__lead {
   display: flex;
-  align-items: flex-start;
-  gap: 0.625rem;
+  align-items: center;
+  gap: 0.375rem;
   min-width: 0;
 }
 
@@ -364,45 +331,18 @@ export const BCSP_SHELL_CSS = String.raw`
   min-width: 0;
 }
 
-.bcsp-service-status__signal {
+.bcsp-service-status__signal[data-loading='true']::before {
   width: 0.625rem;
   height: 0.625rem;
-  flex: 0 0 auto;
-  margin-top: 0.375rem;
-  border: 1px solid var(--bcsp-ok);
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-ok);
-}
-
-[data-level='initializing'] .bcsp-service-status__signal,
-[data-level='partially_ready'] .bcsp-service-status__signal {
-  border-color: var(--bcsp-warn);
-  background: var(--bcsp-warn);
-  animation: bcsp-pulse 2s ease-in-out infinite;
-}
-
-[data-level='degraded'] .bcsp-service-status__signal,
-[data-level='error'] .bcsp-service-status__signal,
-[data-connection='interrupted'] .bcsp-service-status__signal {
-  border-color: var(--bcsp-danger);
-  background: var(--bcsp-danger);
-  animation: none;
-}
-
-.bcsp-service-status__signal[data-loading='true'] {
-  border: 2px solid var(--bcsp-ink-muted);
+  border: 2px solid var(--bcsp-info);
   border-top-color: transparent;
+  border-radius: var(--bcsp-radius-pill);
   background: transparent;
   animation: bcsp-status-turn 900ms steps(8, end) infinite;
 }
 
 @keyframes bcsp-status-turn {
   to { transform: rotate(1turn); }
-}
-
-@keyframes bcsp-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
 }
 
 .bcsp-service-status__kicker,
@@ -418,8 +358,6 @@ export const BCSP_SHELL_CSS = String.raw`
   font-size: var(--bcsp-text-meta);
   font-weight: 400;
   line-height: var(--bcsp-lh-meta);
-  letter-spacing: 0;
-  text-transform: none;
 }
 
 .bcsp-service-status__headline {
@@ -428,8 +366,6 @@ export const BCSP_SHELL_CSS = String.raw`
   font-size: var(--bcsp-text-body);
   font-weight: 600;
   line-height: 1.25rem;
-  letter-spacing: 0;
-  text-transform: none;
   overflow-wrap: anywhere;
 }
 
@@ -439,7 +375,6 @@ export const BCSP_SHELL_CSS = String.raw`
   align-items: baseline;
   gap: 0 var(--bcsp-space-1);
   min-width: 0;
-  padding-left: 1.25rem;
 }
 
 .bcsp-service-status__operation strong,
@@ -464,8 +399,7 @@ export const BCSP_SHELL_CSS = String.raw`
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--bcsp-space-2);
-  min-width: 0;
-  padding-left: 1.25rem;
+  min-width: 3.5rem;
 }
 
 .bcsp-service-status__progress progress {
@@ -473,46 +407,26 @@ export const BCSP_SHELL_CSS = String.raw`
   width: 100%;
   height: 0.25rem;
   border: 0;
-  border-radius: var(--bcsp-radius-pill);
-  color: var(--bcsp-ink-2);
-  background: var(--bcsp-line-soft);
-  accent-color: var(--bcsp-accent);
+  border-radius: var(--bcsp-radius-1);
+  color: var(--bcsp-progress);
+  background: var(--bcsp-line);
+  accent-color: var(--bcsp-accent-text);
   appearance: none;
   overflow: hidden;
 }
 
-.bcsp-service-status__progress progress::-webkit-progress-bar {
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-line-soft);
-}
-
-.bcsp-service-status__progress progress::-webkit-progress-value {
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-ink-2);
-}
-
-.bcsp-service-status__progress progress::-moz-progress-bar {
-  border-radius: var(--bcsp-radius-pill);
-  background: var(--bcsp-ink-2);
-}
-
-[data-level='ready'] .bcsp-service-status__progress progress { color: var(--bcsp-ok); }
-[data-level='ready'] .bcsp-service-status__progress progress::-webkit-progress-value { background: var(--bcsp-ok); }
-[data-level='ready'] .bcsp-service-status__progress progress::-moz-progress-bar { background: var(--bcsp-ok); }
-
-[data-level='degraded'] .bcsp-service-status__progress progress,
-[data-level='error'] .bcsp-service-status__progress progress,
-[data-connection='interrupted'] .bcsp-service-status__progress progress { color: var(--bcsp-danger); }
-[data-level='degraded'] .bcsp-service-status__progress progress::-webkit-progress-value,
-[data-level='error'] .bcsp-service-status__progress progress::-webkit-progress-value,
-[data-connection='interrupted'] .bcsp-service-status__progress progress::-webkit-progress-value { background: var(--bcsp-danger); }
-[data-level='degraded'] .bcsp-service-status__progress progress::-moz-progress-bar,
-[data-level='error'] .bcsp-service-status__progress progress::-moz-progress-bar,
-[data-connection='interrupted'] .bcsp-service-status__progress progress::-moz-progress-bar { background: var(--bcsp-danger); }
+.bcsp-service-status__progress progress::-webkit-progress-bar { background: var(--bcsp-line); }
+.bcsp-service-status__progress progress::-webkit-progress-value { background: var(--bcsp-progress); }
+.bcsp-service-status__progress progress::-moz-progress-bar { background: var(--bcsp-progress); }
+.bcsp-service-status[data-level='ready'] { --bcsp-progress: var(--bcsp-ok-mark); --bcsp-mark: var(--bcsp-ok-mark); }
+.bcsp-service-status[data-expanded] { --bcsp-progress: var(--bcsp-danger-mark); --bcsp-mark: var(--bcsp-danger-mark); }
 
 .bcsp-service-status__progress span {
+  min-inline-size: 4ch;
+  text-align: end;
   color: var(--bcsp-ink-muted);
   font-family: var(--bcsp-font-mono);
+  font-variant-ligatures: none;
   font-size: var(--bcsp-text-micro);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
@@ -531,7 +445,6 @@ export const BCSP_SHELL_CSS = String.raw`
   gap: 0 var(--bcsp-space-2);
   min-width: 0;
   margin: 0;
-  padding-left: 1.25rem;
 }
 
 .bcsp-service-status__counts div {
@@ -550,9 +463,7 @@ export const BCSP_SHELL_CSS = String.raw`
   font-size: var(--bcsp-text-meta);
   font-weight: 400;
   line-height: var(--bcsp-lh-meta);
-  letter-spacing: 0;
   text-overflow: ellipsis;
-  text-transform: none;
   white-space: nowrap;
 }
 
@@ -565,6 +476,7 @@ export const BCSP_SHELL_CSS = String.raw`
   margin: 0;
   color: var(--bcsp-ink);
   font-family: var(--bcsp-font-mono);
+  font-variant-ligatures: none;
   font-feature-settings: "tnum" 1;
   font-size: var(--bcsp-text-data);
   font-weight: 600;
@@ -575,7 +487,7 @@ export const BCSP_SHELL_CSS = String.raw`
 
 .bcsp-service-status__detail {
   min-width: 0;
-  margin: 0 -0.375rem -0.25rem;
+  margin: 0;
   color: var(--bcsp-ink-muted);
   font-size: var(--bcsp-text-meta);
   line-height: var(--bcsp-lh-meta);
@@ -587,28 +499,19 @@ export const BCSP_SHELL_CSS = String.raw`
   align-items: center;
   justify-content: space-between;
   gap: var(--bcsp-space-1);
-  min-height: 2rem;
-  padding: 0 0.375rem 0 calc(1.25rem + 0.375rem);
+  min-height: var(--bcsp-control-h-sm);
+  padding: 0 0.125rem;
   border-radius: var(--bcsp-radius-2);
   color: var(--bcsp-ink-2);
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
   font-weight: 400;
   line-height: var(--bcsp-lh-meta);
-  letter-spacing: 0;
   text-decoration: underline;
   text-decoration-color: var(--bcsp-line-strong);
   text-underline-offset: 0.15em;
-  text-transform: none;
   list-style: none;
   cursor: pointer;
-}
-
-/* The row is 32px so the card stays short; the pointer target is still 44px (spec 4.1). */
-.bcsp-service-status__detail summary::before {
-  content: '';
-  position: absolute;
-  inset: -0.375rem 0;
 }
 
 .bcsp-service-status__detail summary::-webkit-details-marker {
@@ -659,39 +562,6 @@ export const BCSP_SHELL_CSS = String.raw`
   overflow-wrap: anywhere;
 }
 
-.bcsp-service-status__retry {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  justify-self: start;
-  gap: var(--bcsp-space-1);
-  min-height: var(--bcsp-control-h);
-  margin-top: var(--bcsp-space-1);
-  padding: 0 var(--bcsp-space-3);
-  border: 1px solid var(--bcsp-line-strong);
-  border-radius: var(--bcsp-radius-2);
-  color: var(--bcsp-ink);
-  background: var(--bcsp-paper-raised);
-  font-family: var(--bcsp-font-sans);
-  font-size: var(--bcsp-text-body);
-  font-weight: 600;
-  line-height: 1.25rem;
-  letter-spacing: 0;
-  text-transform: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--bcsp-dur-1) var(--bcsp-ease-out),
-    border-color var(--bcsp-dur-1) var(--bcsp-ease-out),
-    color var(--bcsp-dur-1) var(--bcsp-ease-out);
-}
-
-.bcsp-service-status__retry:active:not(:focus-visible) {
-  background: var(--bcsp-surface-3);
-  transform: translateY(1px);
-}
-
-/* Interrupted: Retry ends the first row of the card, beside the headline. */
 .bcsp-service-status__lead .bcsp-service-status__retry {
   flex: none;
   margin-top: 0;
@@ -711,8 +581,6 @@ export const BCSP_SHELL_CSS = String.raw`
   font-family: var(--bcsp-font-sans);
   font-size: var(--bcsp-text-meta);
   line-height: var(--bcsp-lh-meta);
-  letter-spacing: 0;
-  text-transform: none;
 }
 
 .bcsp-footer__copyright {
@@ -731,49 +599,15 @@ export const BCSP_SHELL_CSS = String.raw`
   }
 
   .bcsp-service-status__detail summary:hover {
-    background: var(--bcsp-surface-2);
+    background: var(--bcsp-hover);
     color: var(--bcsp-ink);
   }
-
-  .bcsp-service-status__retry:hover {
-    border-color: var(--bcsp-ink-muted);
-    background: var(--bcsp-surface-2);
-  }
-}
-
-/* ---- Locale: zh-CN (spec 3) ---- */
-.bcsp-shell[data-bcsp-locale='zh-CN'] .bcsp-workspace__title {
-  letter-spacing: 0;
-  line-height: 2.125rem;
-}
-
-.bcsp-shell[data-bcsp-locale='zh-CN'] .bcsp-workspace__intro {
-  line-height: 1.625rem;
-}
-
-.bcsp-shell[data-bcsp-locale='zh-CN'] :is(
-  .bcsp-masthead__name,
-  .bcsp-service-status__kicker,
-  .bcsp-service-status__label,
-  .bcsp-service-status__counts dt,
-  .bcsp-service-status__detail,
-  .bcsp-service-status__detail summary,
-  .bcsp-service-status__diagnostics,
-  .bcsp-footer
-) {
-  font-size: 0.8125rem;
-  line-height: 1.25rem;
-}
-
-.bcsp-shell[data-bcsp-locale='zh-CN'] .bcsp-service-status__operation strong {
-  font-size: var(--bcsp-text-body);
-  line-height: 1.375rem;
 }
 
 /* ---- Responsive ---- */
 @media (min-width: 75rem) {
   .bcsp-shell {
-    --bcsp-brand-w: 22rem;
+    --bcsp-brand-w: 18rem;
   }
 
   .bcsp-masthead__name {
@@ -782,54 +616,74 @@ export const BCSP_SHELL_CSS = String.raw`
 }
 
 @media (max-width: 63.999rem) {
-  .bcsp-shell {
-    --bcsp-brand-w: 6rem;
-  }
-
   .bcsp-navigation__link {
     margin-right: var(--bcsp-space-3);
   }
 }
 
-@media (max-width: 61.999rem) {
-  .bcsp-workspace__heading {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 47.999rem) {
-  /* The overlay is dropped: the nav becomes a 44px row under the 56px masthead and both stick. */
-  /* Spec 11.1: flex-wrap with growing links, so the last row fills and never
-     leaves an empty track (5 local links would orphan a column in a 3-up grid). */
+  /* The overlay is dropped: the nav becomes a 44px row under the 48px masthead and both stick. */
   .bcsp-navigation {
     top: var(--bcsp-nav-h);
     display: flex;
-    flex-wrap: wrap;
-    height: auto;
-    min-height: var(--bcsp-control-h);
+    flex-wrap: nowrap;
+    height: 2.75rem;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     margin-top: 0;
     padding: 0 var(--bcsp-gutter);
-    border-bottom: 1px solid var(--bcsp-line);
-    background: var(--bcsp-paper-raised);
+    background: var(--bcsp-paper);
     pointer-events: auto;
   }
 
+  .bcsp-navigation::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    border-bottom: 1px solid var(--bcsp-line);
+    pointer-events: none;
+  }
+  .bcsp-navigation::-webkit-scrollbar { display: none; }
+  .bcsp-navigation__link:focus-visible { outline-offset: -2px; }
+
   .bcsp-navigation__link,
   .bcsp-navigation__link:last-child {
-    flex: 1 1 7rem;
+    flex: none;
     justify-content: center;
-    height: var(--bcsp-control-h);
+    min-inline-size: 2.75rem;
+    height: 100%;
     margin-right: 0;
     padding: 0 0.5rem;
   }
 
   .bcsp-workspace {
-    padding: var(--bcsp-space-3) var(--bcsp-gutter) var(--bcsp-space-5);
+    padding: var(--bcsp-space-1) var(--bcsp-gutter) var(--bcsp-space-5);
   }
 
-  .bcsp-workspace__heading {
-    gap: var(--bcsp-space-3);
+  .bcsp-service-status:not([data-expanded]) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.55fr) minmax(0, 0.55fr) auto;
+    column-gap: 0.25rem;
+    padding-block: 0.25rem;
   }
+  .bcsp-service-status__progress {
+    grid-template-columns: minmax(3.5rem, 1fr) auto;
+    gap: 0.25rem;
+  }
+  .bcsp-workspace__heading {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--bcsp-space-0);
+    padding-bottom: var(--bcsp-space-0);
+  }
+
+  .bcsp-workspace[data-courses]:has(.bcsp-search-workspace[data-has-results]) .bcsp-workspace__intro {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .bcsp-workspace__intro { margin-top: var(--bcsp-space-0); }
 
   .bcsp-footer {
     flex-wrap: wrap;
@@ -838,11 +692,21 @@ export const BCSP_SHELL_CSS = String.raw`
   }
 }
 
-@media (max-width: 20.999rem) {
-  .bcsp-navigation__link,
-  .bcsp-navigation__link:last-child {
-    flex-basis: 6rem;
+@media (max-width: 47.999rem) and (pointer: coarse) {
+  .bcsp-language { height: 2rem; }
+  .bcsp-language__button {
+    position: relative;
+    height: 100%;
+    min-height: 0;
   }
+  .bcsp-language__button::before {
+    content: '';
+    position: absolute;
+    inset: -7px 0;
+  }
+}
+
+@media (max-width: 20.999rem) {
 
   .bcsp-language__button {
     padding: 0 0.5rem;
@@ -880,13 +744,12 @@ export const BCSP_SHELL_CSS = String.raw`
     transform: none;
   }
 
-  .bcsp-service-status .bcsp-service-status__signal,
-  .bcsp-service-status__signal[data-loading='true'] {
+  .bcsp-service-status__signal[data-loading='true']::before {
     animation: none;
   }
 }
 `;
 
 export function ShellStyles() {
-  return <style data-bcsp-shell-styles="">{BCSP_SHELL_CSS}</style>;
+  return <style data-bcsp-shell-styles="" href="bcsp-shell-styles" precedence="bcsp">{BCSP_SHELL_CSS}</style>;
 }

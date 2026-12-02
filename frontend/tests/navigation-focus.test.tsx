@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SharedApplication } from '../src/ui/shared/SharedApplication';
@@ -49,6 +49,21 @@ describe('workspace navigation focus', () => {
     await waitFor(() => expect(document.activeElement).toBe(workspace));
     expect(screen.getByRole('link', { name: /Courses/u }).getAttribute('aria-current')).toBe('page');
     expect(screen.getByRole('link', { name: /Watch desk/u }).hasAttribute('aria-current')).toBe(false);
+  });
+
+  it('scrolls the current narrow navigation link into view when routes change', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(max-width: 47.999rem)' }));
+    try {
+      renderLoadingShell();
+      const watch = screen.getByRole('link', { name: /Watch desk/u });
+      const scroll = vi.fn();
+      watch.scrollIntoView = scroll;
+      fireEvent.click(watch);
+      await waitFor(() => expect(watch.getAttribute('aria-current')).toBe('page'));
+      expect(scroll).toHaveBeenCalledWith({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('leaves initial focus alone, then focuses the workspace and restores per-page scroll', async () => {
@@ -192,4 +207,26 @@ describe('workspace navigation focus', () => {
     expect(document.activeElement).not.toBe(workspace);
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
+});
+
+it.each([[false, 1500], [true, 5000]] as const)('unlocks a course Back when the browser does not traverse (reported=%s)', (reported, timeout) => {
+  function Probe() {
+    const { openCourseEntry, closeCourseEntry, courseEntry } = useAppRouter();
+    return <button onClick={() => courseEntry ? closeCourseEntry() : openCourseEntry({ term: '92026', campus: 'NB', courseString: 'A' })}>
+      {courseEntry ? 'Close course' : 'Open course'}</button>;
+  }
+  vi.useFakeTimers();
+  const before = Object.getOwnPropertyDescriptor(window, 'navigation');
+  Object.defineProperty(window, 'navigation', { configurable: true, value: reported ? { canGoBack: true } : undefined });
+  const back = vi.spyOn(history, 'back').mockImplementation(() => {});
+  try {
+    render(<AppRouterProvider><Probe /></AppRouterProvider>);
+    fireEvent.click(screen.getByText('Open course')); fireEvent.click(screen.getByText('Close course')); fireEvent.click(screen.getByText('Close course'));
+    expect(back).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(timeout));
+    fireEvent.click(screen.getByText('Open course')); fireEvent.click(screen.getByText('Close course'));
+    expect(back).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers(); if (before) Object.defineProperty(window, 'navigation', before); else Reflect.deleteProperty(window, 'navigation');
+  }
 });

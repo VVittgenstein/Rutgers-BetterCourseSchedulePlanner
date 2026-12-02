@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { relative, resolve } from 'node:path';
 
 import react from '@vitejs/plugin-react';
+import { transform as transformCss } from 'lightningcss';
 import type { Plugin, UserConfig } from 'vite';
 
 import { getTargetBuild, type FrontendTarget } from './build/target-build';
@@ -13,6 +14,24 @@ function isAllowedTargetSource(target: FrontendTarget, modulePath: string): bool
   return modulePath === `src/entry.${target}.tsx` ||
     modulePath.startsWith('src/ui/shared/') ||
     modulePath.startsWith(`src/ui/${target}/`);
+}
+
+/** Minify the static embedded styles with the CSS compiler shipped with Vite. */
+function embeddedStylesPlugin(): Plugin {
+  return {
+    name: 'bcsp-embedded-styles',
+    apply: 'build',
+    enforce: 'pre',
+    transform(source, id) {
+      if (!id.endsWith('.tsx') || !source.includes('_CSS = String.raw')) return;
+      const literal = /(^[ \t]*(?:export )?const [A-Z_]+_CSS = )String\.raw`([^`]*)`;/gmu;
+      return source.replace(literal, (original: string, declaration: string, css: string) => {
+        if (css.includes('$' + '{')) return original;
+        const { code } = transformCss({ filename: id, code: Buffer.from(css), minify: true });
+        return declaration + JSON.stringify(code.toString()) + ';';
+      });
+    },
+  };
 }
 
 function targetManifestPlugin(target: FrontendTarget): Plugin {
@@ -57,7 +76,7 @@ export function createTargetConfig(target: FrontendTarget): UserConfig {
   return {
     appType: 'spa',
     base: '/',
-    plugins: [react(), targetManifestPlugin(target)],
+    plugins: [embeddedStylesPlugin(), react(), targetManifestPlugin(target)],
     publicDir: false,
     root: frontendRoot,
     server: {

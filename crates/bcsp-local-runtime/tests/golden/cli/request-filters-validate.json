@@ -1,0 +1,43 @@
+{
+  "payload": {
+    "filters": {
+      "contractVersion": 3,
+      "values": {
+        "availability": [],
+        "campuses": [
+          "NB"
+        ],
+        "core": {
+          "codes": [],
+          "mode": "ANY"
+        },
+        "courseNumberBands": [],
+        "credits": null,
+        "examCodes": [],
+        "includeIncomplete": {
+          "modality": false,
+          "prerequisite": false,
+          "synchronicity": false
+        },
+        "instructors": [],
+        "keywords": [],
+        "levels": [],
+        "meetingLocations": {
+          "locations": [],
+          "mode": "ANY_MEETING"
+        },
+        "modalities": [],
+        "openStatuses": [],
+        "permission": "ANY",
+        "prerequisite": "ANY",
+        "sectionIndexes": [],
+        "subjects": [
+          "198"
+        ],
+        "synchronicities": [],
+        "term": "92026"
+      }
+    }
+  },
+  "protocolVersion": 1
+}

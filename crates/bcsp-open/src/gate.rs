@@ -1252,4 +1252,184 @@ mod tests {
         gates.promote_candidate(&candidate_identity);
         assert!(!gates.serving_mut().is_quarantined());
     }
+    proptest::proptest! {
+        #[test]
+        fn a_larger_observed_set_cannot_turn_a_healthy_pass_into_a_hold(
+            reference in 0..=600u32, first in 0..=650u32, extra in 0..=150u32,
+            timestamp in -2_000_000_000i64..2_000_000_000,
+        ) {
+            let catalog = set(0..800);
+            let identity = identity_for(&catalog);
+            let runtime = GateRuntime::seeded(identity.clone(), u64::from(reference));
+            let at = OffsetDateTime::from_unix_timestamp(timestamp).unwrap();
+            let decide = |size| {
+                runtime
+                    .evaluate(&sample(&identity, &set(0..size), at))
+                    .disposition
+            };
+            let floor = reference.div_ceil(10).max(25);
+            for size in [first, first + extra] {
+                let hold = reference.saturating_sub(size) >= floor;
+                proptest::prop_assert_eq!(decide(size) == GateDisposition::Hold, hold);
+            }
+            proptest::prop_assert!(
+                decide(first) == GateDisposition::Hold || decide(first + extra) == GateDisposition::Apply
+            );
+        }
+
+        #[test]
+        fn publication_obeys_the_frozen_reference_sample_gaps_and_commit_result(
+            reference in 60..300u32, partial in 0..30u32, timestamp in -2_000_000_000i64..2_000_000_000,
+            events in proptest::collection::vec((
+                proptest::prop_oneof![
+                    proptest::strategy::Just(0u32), proptest::strategy::Just(1), proptest::strategy::Just(2), 3..400u32
+                ],
+                proptest::prop_oneof![proptest::strategy::Just(100i64), -15..160i64],
+                proptest::bool::weighted(0.88),
+            ), 1..55)
+        ) {
+            let catalog = set(0..400);
+            let identity = identity_for(&catalog);
+            let mut runtime = GateRuntime::seeded(identity.clone(), u64::from(reference));
+            let mut at = OffsetDateTime::from_unix_timestamp(timestamp).unwrap();
+            let mut commits = 0u64;
+            for (sample_size, delta, committed) in events {
+                at += Duration::seconds(delta);
+                let size = match sample_size {
+                    0 => 0,
+                    1 => partial,
+                    2 => reference,
+                    n => n,
+                };
+                let observed = set(0..size);
+                let before = runtime.state().clone();
+                let decision = runtime.evaluate(&sample(&identity, &observed, at));
+                proptest::prop_assert_eq!(runtime.state(), &before);
+                proptest::prop_assert_eq!(decision.gate_epoch, commits);
+                proptest::prop_assert_eq!(decision.observed_intersection_count, u64::from(size));
+                let expected = match &before {
+                    GateState::Healthy { baseline } => {
+                        let reference = baseline.as_ref().unwrap().value().unwrap();
+                        let missing = reference.saturating_sub(u64::from(size));
+                        if missing >= 25 && missing * 10 >= reference {
+                            GateDecisionKind::Suspect
+                        } else {
+                            GateDecisionKind::Pass
+                        }
+                    }
+                    GateState::Quarantined { baseline, episode } => {
+                        let reference = baseline.value().unwrap();
+                        let missing = reference.saturating_sub(u64::from(size));
+                        let anchor = episode.anchor_set.as_ref().unwrap();
+                        let within_gap = (0..=120).contains(&(at - episode.last_seen).whole_seconds());
+                        let consistent = anchor.symmetric_difference(&observed).count() <= anchor.len().div_ceil(100);
+                        if missing < 25 || missing * 20 < reference {
+                            GateDecisionKind::QuarantineRecover
+                        } else if within_gap
+                            && consistent
+                            && episode.consistent_count >= 2
+                            && (at - episode.first_seen).whole_seconds() >= 300
+                        {
+                            GateDecisionKind::QuarantineConfirm
+                        } else {
+                            GateDecisionKind::Suspect
+                        }
+                    }
+                };
+                proptest::prop_assert_eq!(decision.kind, expected);
+                proptest::prop_assert_eq!(
+                    decision.disposition == GateDisposition::Hold,
+                    expected == GateDecisionKind::Suspect
+                );
+                if committed {
+                    runtime.advance(&decision);
+                    commits += 1;
+                    proptest::prop_assert_eq!(
+                        runtime.is_quarantined(),
+                        expected == GateDecisionKind::Suspect
+                    );
+                    if let GateState::Quarantined { baseline: old, .. } = &before
+                        && let GateState::Quarantined { baseline: new, .. } = runtime.state()
+                    {
+                        proptest::prop_assert_eq!(old, new);
+                    }
+                    if expected == GateDecisionKind::QuarantineConfirm {
+                        let GateState::Healthy {
+                            baseline: Some(baseline),
+                        } = runtime.state()
+                        else {
+                            unreachable!()
+                        };
+                        proptest::prop_assert_eq!(baseline.value(), Some(u64::from(size)));
+                    }
+                }
+                proptest::prop_assert_eq!(runtime.epoch(), commits);
+            }
+        }
+
+        #[test]
+        fn equal_counts_confirm_only_after_a_consistent_membership_span(
+            members in proptest::collection::btree_set(0..8000u32, 101..211),
+            pivot in 0..211usize, gaps in proptest::collection::vec(100..=120i64, 6),
+            start in -2_000_000_000i64..2_000_000_000,
+        ) {
+            let base: BTreeSet<_> = members.iter().copied().map(index).collect();
+            let tolerance = base.len().div_ceil(100);
+            let shifted = |replacements: usize| {
+                let mut changed = base.clone();
+                for &member in members.iter().cycle().skip(pivot).take(replacements) {
+                    changed.remove(&index(member));
+                    changed.insert(index(member + 10_000));
+                }
+                changed
+            };
+            let disjoint = shifted(base.len());
+            let catalog: BTreeSet<_> = base.union(&disjoint).cloned().collect();
+            let identity = identity_for(&catalog);
+            // The last applied observation contained all catalog sections.
+            let reference = catalog.len() as u64;
+            for changed in [shifted(1), shifted(tolerance / 2 + 1), disjoint] {
+                let mut gate = GateRuntime::seeded(identity.clone(), reference);
+                let mut anchor = &base;
+                let mut anchor_at = start;
+                let mut sample_count = 0;
+                let mut at = start;
+                let mut confirmed = false;
+                for (step, observed) in [&base, &base, &base, &changed, &changed, &changed, &changed]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if step != 0 {
+                        at += gaps[step - 1];
+                    }
+                    let different =
+                        anchor.difference(observed).count() + observed.difference(anchor).count();
+                    if different > tolerance {
+                        anchor = observed;
+                        anchor_at = at;
+                        sample_count = 0;
+                    }
+                    sample_count += 1;
+                    confirmed = sample_count >= 3 && at - anchor_at >= 300;
+                    let sample = sample(
+                        &identity,
+                        observed,
+                        OffsetDateTime::from_unix_timestamp(at).unwrap(),
+                    );
+                    let decision = apply(&mut gate, &sample);
+                    let expected = if confirmed {
+                        GateDecisionKind::QuarantineConfirm
+                    } else {
+                        GateDecisionKind::Suspect
+                    };
+                    proptest::prop_assert_eq!(decision.kind, expected);
+                    proptest::prop_assert_eq!(decision.disposition == GateDisposition::Apply, confirmed);
+                    if confirmed {
+                        break;
+                    }
+                }
+                proptest::prop_assert!(confirmed);
+            }
+        }
+    }
 }

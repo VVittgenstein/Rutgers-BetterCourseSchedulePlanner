@@ -2,12 +2,8 @@
 //!
 //! Discovery reads `data\rbcsp.instance.lock` without claiming anything --
 //! no data folder is created, no lock is taken, no database is opened -- and
-//! then asks the instance it names about itself. Only the record of the
-//! package this executable belongs to is read. The instance at the address
-//! it names is taken to be that package's: the instance route reports
-//! nothing that names a package, so a record left by an instance that was
-//! ended abnormally, whose port another RBCSP package's instance later took,
-//! leads to that instance.
+//! then checks the installation digest returned by the instance. A legacy
+//! response without a digest can serve compatible reads.
 
 use std::fmt;
 use std::thread;
@@ -59,6 +55,7 @@ pub(crate) enum LockRecordState {
     Invalid,
     /// A record naming an address where no instance of this kind answers.
     Unhealthy,
+    ForeignPackage,
 }
 
 /// A session nonce. Never written out: its `Debug` says only that there is
@@ -85,6 +82,7 @@ impl fmt::Debug for Nonce {
 /// What the instance route reported, without its session.
 #[derive(Clone, Debug)]
 pub(crate) struct ReportedFacts {
+    pub(crate) watch_receipts: bool,
     pub(crate) mode: LocalLaunchMode,
     pub(crate) lifecycle: LocalInstanceLifecycleV1,
     pub(crate) release: String,
@@ -103,6 +101,7 @@ pub(crate) struct LiveInstance {
     /// `GET /` and nothing more about itself.
     facts: Option<ReportedFacts>,
     nonce: Option<Nonce>,
+    verified: bool,
 }
 
 impl LiveInstance {
@@ -110,6 +109,7 @@ impl LiveInstance {
         Self {
             url,
             facts: Some(ReportedFacts {
+                watch_receipts: report.watch_receipts,
                 mode: report.mode,
                 lifecycle: report.lifecycle,
                 release: report.release,
@@ -120,6 +120,7 @@ impl LiveInstance {
                 idle_exit: report.idle_exit,
             }),
             nonce: Some(nonce),
+            verified: report.package_id.is_some(),
         }
     }
 
@@ -128,6 +129,18 @@ impl LiveInstance {
             url,
             facts: None,
             nonce: None,
+            verified: false,
+        }
+    }
+
+    pub(crate) fn require_verified(&self) -> Result<(), CliError> {
+        if self.verified {
+            Ok(())
+        } else {
+            Err(CliError::cli(
+                CliErrorCode::PackageUnverified,
+                "This instance does not report a verifiable installation ID. Close it from its own console and start this package.",
+            ))
         }
     }
 
@@ -168,6 +181,7 @@ impl LiveInstance {
     /// instance route reports neither, so only its address is compared.
     pub(crate) fn is_same_as(&self, other: &Self) -> bool {
         self.url == other.url
+            && self.verified == other.verified
             && match (&self.facts, &other.facts) {
                 (Some(mine), Some(theirs)) => {
                     mine.pid == theirs.pid && mine.started_at == theirs.started_at
@@ -230,7 +244,8 @@ impl LiveInstance {
     /// INSTANCE_RELEASE_MISMATCH when the instance is not this release.
     pub(crate) fn warnings(&self) -> Vec<Warning> {
         match &self.facts {
-            Some(facts) if facts.release == RELEASE => Vec::new(),
+            Some(facts) if self.verified && facts.release == RELEASE => Vec::new(),
+            Some(_) if !self.verified => vec![Warning {code:"INSTANCE_RELEASE_MISMATCH",message:"This instance omits its installation ID. Only compatible read operations are available.".into()}],
             Some(facts) => vec![Warning {
                 code: "INSTANCE_RELEASE_MISMATCH",
                 message: format!(
@@ -345,7 +360,9 @@ impl<'package> Reach<'package> {
             LocalInstanceRecord::Absent => Ok(Discovery::NotRunning(LockRecordState::Absent)),
             LocalInstanceRecord::Empty => Ok(Discovery::NotRunning(LockRecordState::Empty)),
             LocalInstanceRecord::Invalid => Ok(Discovery::NotRunning(LockRecordState::Invalid)),
-            LocalInstanceRecord::Published(url) => ask(url, until.min(self.deadline)),
+            LocalInstanceRecord::Published(url) => {
+                ask(url, &self.paths.package_id(), until.min(self.deadline))
+            }
         }
     }
 
@@ -372,6 +389,7 @@ impl<'package> Reach<'package> {
         // branch that goes on to the timeout check below.
         let mut last: Option<LockRecordState>;
         loop {
+            progress.check_cancelled()?;
             match self.discover_until(start_deadline.max(Instant::now() + DISCOVERY_GRACE))? {
                 Discovery::Live(instance) if instance.running() => {
                     if self.launched {
@@ -399,7 +417,15 @@ impl<'package> Reach<'package> {
                             instance.origin()
                         ));
                         let until = (Instant::now() + EXITING_WAIT).min(start_deadline);
-                        self.wait_until_released(instance.url(), until);
+                        while Instant::now() < until {
+                            progress.check_cancelled()?;
+                            if self.wait_until_released(
+                                instance.url(),
+                                until.min(Instant::now() + POLL_INTERVAL),
+                            ) {
+                                break;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -422,6 +448,7 @@ impl<'package> Reach<'package> {
                         // The launcher is waited for until the command's
                         // deadline, not the start timeout's: one left
                         // running would outlast the command.
+                        progress.check_cancelled()?;
                         (self.launcher)(self.package, plan.idle_exit, self.deadline)?;
                         continue;
                     }
@@ -431,7 +458,7 @@ impl<'package> Reach<'package> {
             if now >= start_deadline {
                 return Err(self.start_timeout(now.duration_since(begin), last));
             }
-            thread::sleep(POLL_INTERVAL.min(start_deadline - now));
+            progress.sleep(POLL_INTERVAL.min(start_deadline - now))?;
         }
     }
 
@@ -446,6 +473,14 @@ impl<'package> Reach<'package> {
         .with_detail(last.map_or_else(exiting_detail, |state| self.lock_record_detail(state)))
         .with_data(serde_json::json!({ "launchedByThisCall": self.launched }))
         .with_retry_after(5)
+    }
+
+    pub(crate) fn disable_launch(&mut self) {
+        self.start = None;
+    }
+
+    pub(crate) fn set_deadline(&mut self, until: Instant) {
+        self.deadline = until;
     }
 
     /// The instance again, after a request to it failed in a way that says
@@ -521,14 +556,26 @@ fn exiting_detail() -> serde_json::Value {
 }
 
 /// Asks the instance at `url` about itself, until `deadline` at the latest.
-fn ask(url: LoopbackBrowserUrl, deadline: Instant) -> Result<Discovery, CliError> {
+pub(crate) fn ask(
+    url: LoopbackBrowserUrl,
+    package_id: &str,
+    deadline: Instant,
+) -> Result<Discovery, CliError> {
     let until = deadline.min(Instant::now() + DISCOVERY_REQUEST_LIMIT);
-    let Ok(response) = exchange(url.port(), &Request::get(LOCAL_INSTANCE_PATH), None, until) else {
-        return Ok(Discovery::NotRunning(LockRecordState::Unhealthy));
+    let response = match exchange(url.port(), &Request::get(LOCAL_INSTANCE_PATH), None, until) {
+        Ok(response) => response,
+        Err(super::http::TransportError::Malformed(_) | super::http::TransportError::TooLarge) => {
+            return Err(CliError::cli(
+                CliErrorCode::ResponseMalformed,
+                "The instance discovery response is malformed.",
+            ));
+        }
+        Err(_) => return Ok(Discovery::NotRunning(LockRecordState::Unhealthy)),
     };
     match response.status {
-        200 => match reported_instance(url, &response) {
-            Ok(instance) => Ok(Discovery::Live(instance)),
+        200 => match reported_instance(url, &response, package_id) {
+            Ok(Some(instance)) => Ok(Discovery::Live(instance)),
+            Ok(None) => Ok(Discovery::NotRunning(LockRecordState::ForeignPackage)),
             // Not the RBCSP host: the record outlived its instance, and some
             // other program answers on the port now. No instance is there.
             Err(_) if !served_by_rbcsp_host(&response) => {
@@ -543,8 +590,17 @@ fn ask(url: LoopbackBrowserUrl, deadline: Instant) -> Result<Discovery, CliError
         // through to its product routes, which answer a plain 404 with the
         // headers every answer of the RBCSP host carries. It is healthy if
         // it serves its page.
-        404 if served_by_rbcsp_host(&response) && url.is_healthy() => {
+        404 if served_by_rbcsp_host(&response)
+            && exchange(url.port(), &Request::get("/"), None, until)
+                .is_ok_and(|r| r.status == 200) =>
+        {
             Ok(Discovery::Live(LiveInstance::legacy(url)))
+        }
+        _ if response.status >= 400
+            && response.status != 404
+            && served_by_rbcsp_host(&response) =>
+        {
+            Err(super::http::server_error(LOCAL_INSTANCE_PATH, &response))
         }
         _ => Ok(Discovery::NotRunning(LockRecordState::Unhealthy)),
     }
@@ -554,8 +610,16 @@ fn ask(url: LoopbackBrowserUrl, deadline: Instant) -> Result<Discovery, CliError
 fn reported_instance(
     url: LoopbackBrowserUrl,
     response: &Response,
-) -> Result<LiveInstance, CliError> {
+    expected: &str,
+) -> Result<Option<LiveInstance>, CliError> {
     let mut report: LocalInstanceV1 = success_data(LOCAL_INSTANCE_PATH, response)?;
+    if report
+        .package_id
+        .as_deref()
+        .is_some_and(|id| id != expected)
+    {
+        return Ok(None);
+    }
     let nonce = Nonce::parse(std::mem::take(&mut report.session_nonce)).ok_or_else(|| {
         CliError::cli(
             CliErrorCode::ResponseMalformed,
@@ -563,7 +627,7 @@ fn reported_instance(
         )
         .with_http_status(response.status)
     })?;
-    Ok(LiveInstance::reported(url, report, nonce))
+    Ok(Some(LiveInstance::reported(url, report, nonce)))
 }
 
 /// Whether an answer carries the headers the RBCSP host puts on every
@@ -601,6 +665,8 @@ mod tests {
 
     fn quiet(sink: &mut Vec<u8>) -> Progress<'_> {
         Progress {
+            stdout: None,
+            cancel: None,
             stderr: sink,
             verbose: false,
         }
@@ -853,6 +919,8 @@ mod tests {
         let url = LoopbackBrowserUrl::parse("http://127.0.0.1:49152/").unwrap();
         let nonce = || Nonce::parse("00000000-0000-4000-8000-0000000000aa".to_owned()).unwrap();
         let report = |pid: u32, started_at: &str| LocalInstanceV1 {
+            watch_receipts: true,
+            package_id: None,
             contract_version: 1,
             mode: LocalLaunchMode::Headless,
             lifecycle: LocalInstanceLifecycleV1::Running,
@@ -895,6 +963,8 @@ mod tests {
             Reach::new(&package, Instant::now() + Duration::from_secs(5), None).unwrap();
         let mut sink = Vec::new();
         let mut progress = Progress {
+            stdout: None,
+            cancel: None,
             stderr: &mut sink,
             verbose: false,
         };
@@ -939,6 +1009,7 @@ mod tests {
         let nonce = Nonce::parse("00000000-0000-4000-8000-0000000000aa".to_owned()).unwrap();
         assert_eq!(format!("{nonce:?}"), "Nonce(..)");
         let instance = LiveInstance {
+            verified: false,
             url: LoopbackBrowserUrl::parse("http://127.0.0.1:49152/").unwrap(),
             facts: None,
             nonce: Some(nonce),

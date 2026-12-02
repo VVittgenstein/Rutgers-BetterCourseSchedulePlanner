@@ -51,9 +51,9 @@ export function EmptyResultDiagnosis({
                 >
                   <span>{rowLabel}</span>
                   {' '}
-                  <data value={total}>
-                    {i18n.t('search.diagnosis.count', { count: i18n.formatNumber(total) })}
-                  </data>
+                  <span>
+                    <data value={total}>{i18n.formatNumber(total)}</data> {i18n.t('search.diagnosis.count_unit', { count: total })}
+                  </span>
                 </button>
               </li>
             );

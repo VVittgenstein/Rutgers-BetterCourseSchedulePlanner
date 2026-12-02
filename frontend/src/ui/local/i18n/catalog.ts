@@ -1,6 +1,34 @@
+import type { IntentText } from '../../shared/watch/intentLabels';
 import type { SupportedLocale } from '../../shared/i18n/contract';
 
 export const localEnUSCatalog = {
+  'local.watch.intent.read_failed': 'This page could not read what is being watched.',
+  'local.watch.intent.not_watching': 'Not watching',
+  'local.watch.intent.preparing': 'Preparing',
+  'local.watch.intent.watching': 'Watching',
+  'local.watch.intent.stopping': 'Stopping',
+  'local.watch.intent.attention': 'Cannot watch · needs your decision',
+  'local.watch.intent.loading': 'Reading watch state…',
+  'local.watch.intent.unavailable': 'Watch state unreadable',
+  'local.watch.intent.unavailable_detail': 'The saved watch state could not be read, so nothing below can be shown as watched. Reload to try again.',
+  'local.watch.intent.problem_permanent': 'Cannot be watched ({{reason}}). Your choice is kept; stop it yourself if you no longer want it.',
+  'local.watch.intent.problem_transient': 'Not watching yet ({{reason}}). Retrying automatically; your choice is kept.',
+  'local.watch.intent.remove_blocked': 'Stop it first. Removing it here would hide a watch that is still running.',
+  'local.watch.intent.unmanaged': 'Saved watch',
+  'local.watch.intent.unmanaged_detail': 'This Section is watched but is no longer in your selected list. Stop it here whenever you want.',
+  'local.watch.intent.selection_failed': 'Watch list was not saved',
+  'local.watch.intent.retry_stop': 'Retry stop',
+  'local.watch.intent.refresh': 'Refresh watch state',
+  'local.history.stop.user_requested': 'Stopped by user',
+  'local.history.stop.connection_closed': 'Connection closed',
+  'local.history.stop.heartbeat_timeout': 'Connection heartbeat timed out',
+  'local.history.stop.service_stopping': 'Local service stopped',
+  'local.history.stop.unsupported_target': 'Campus is no longer supported',
+  'local.history.stop.term_out_of_range': 'Term moved outside the watch window',
+  'local.watch.intro': 'Select up to {{max}} Sections. Watch choices are stored on this computer and resume after restart.',
+  'local.settings.watch_policy_hint': 'You can also change the alert policy in the Watch desk.',
+  'local.history.section': 'Section',
+  'local.history.activity_counts': 'Activity counts',
   'local.nav.saved_views': 'Saved views',
   'local.nav.history': 'History',
   'local.nav.settings': 'Settings',
@@ -39,7 +67,7 @@ export const localEnUSCatalog = {
   'local.saved.delete_all': 'Delete all Saved views',
   'local.saved.confirm_delete_all': 'Confirm delete all',
   'local.saved.delete_all_note': 'Current filters remain in place and become a custom search.',
-  'local.saved.revision': 'Revision {{revision}}',
+  'local.saved.revision_label': 'Revision',
   'local.history.title': 'Local watch history',
   'local.history.intro': 'The latest durable watch episodes recorded on this Windows computer.',
   'local.history.recent': 'Most recent {{count}} of {{total}}',
@@ -48,7 +76,8 @@ export const localEnUSCatalog = {
   'local.history.last_seen': 'Last observed',
   'local.history.observations': '{{count}} observations',
   'local.history.actions': '{{count}} recorded actions',
-  'local.history.audible': '{{count}} audible cues',
+  'local.history.audible_one': '{{number}} audible cue',
+  'local.history.audible_other': '{{number}} audible cues',
   'local.history.disposition': 'Disposition',
   'local.history.active': 'Episode remains active',
   'local.settings.title': 'Local settings',
@@ -88,7 +117,6 @@ export const localEnUSCatalog = {
   'local.reset.prepare': 'Prepare full reset',
   'local.reset.prepared': 'Confirmation is valid for {{seconds}} seconds.',
   'local.reset.confirm': 'Confirm full local reset',
-  'local.status.loading': 'Loading local data…',
   'local.status.busy': 'Saving local changes…',
   'local.status.error': 'The local change could not be completed. Reload the current state and try again.',
   'local.action.reload': 'Reload local state',
@@ -105,6 +133,33 @@ export const localEnUSCatalog = {
 export type LocalMessageKey = keyof typeof localEnUSCatalog;
 
 export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
+  'local.watch.intent.read_failed': '此页面读不到当前的监看状态。',
+  'local.watch.intent.not_watching': '未监看',
+  'local.watch.intent.preparing': '准备中',
+  'local.watch.intent.watching': '监看中',
+  'local.watch.intent.stopping': '停止中',
+  'local.watch.intent.attention': '无法监看 · 需要你处理',
+  'local.watch.intent.loading': '正在读取监看状态…',
+  'local.watch.intent.unavailable': '监看状态读取失败',
+  'local.watch.intent.unavailable_detail': '已保存的监看状态读取失败，因此下面任何一项都不会显示为“监看中”。请刷新页面重试。',
+  'local.watch.intent.problem_permanent': '无法监看（{{reason}}）。你的选择已保留；若不再需要，请自行停止。',
+  'local.watch.intent.problem_transient': '尚未开始监看（{{reason}}）。正在自动重试；你的选择已保留。',
+  'local.watch.intent.remove_blocked': '请先停止监看。直接移除会隐藏一个仍在运行的监看。',
+  'local.watch.intent.unmanaged': '已保存的监看',
+  'local.watch.intent.unmanaged_detail': '这门课仍在监看中，但已不在你的已选列表里。你可以随时在这里停止它。',
+  'local.watch.intent.selection_failed': '监看列表未能保存',
+  'local.watch.intent.retry_stop': '重试停止',
+  'local.watch.intent.refresh': '刷新监看状态',
+  'local.history.stop.user_requested': '由用户停止',
+  'local.history.stop.connection_closed': '连接已关闭',
+  'local.history.stop.heartbeat_timeout': '连接心跳超时',
+  'local.history.stop.service_stopping': '本地服务已停止',
+  'local.history.stop.unsupported_target': '校区已不受支持',
+  'local.history.stop.term_out_of_range': '学期已移出可监看范围',
+  'local.watch.intro': '最多选择 {{max}} 个课节。监看意图保存在本机，重启后恢复。',
+  'local.settings.watch_policy_hint': '也可在监看台修改提醒策略。',
+  'local.history.section': '课节',
+  'local.history.activity_counts': '活动计数',
   'local.nav.saved_views': '已保存视图',
   'local.nav.history': '历史记录',
   'local.nav.settings': '设置',
@@ -143,7 +198,7 @@ export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
   'local.saved.delete_all': '删除全部已保存视图',
   'local.saved.confirm_delete_all': '确认全部删除',
   'local.saved.delete_all_note': '当前筛选会保留，并转为自定义搜索。',
-  'local.saved.revision': '修订 {{revision}}',
+  'local.saved.revision_label': '修订',
   'local.history.title': '本地监看历史',
   'local.history.intro': '这台 Windows 电脑上最近持久记录的监看事件。',
   'local.history.recent': '显示最近 {{count}} 条，共 {{total}} 条',
@@ -152,7 +207,8 @@ export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
   'local.history.last_seen': '最近观测',
   'local.history.observations': '{{count}} 次观测',
   'local.history.actions': '{{count}} 个已记录操作',
-  'local.history.audible': '{{count}} 次声音提示',
+  'local.history.audible_one': '{{number}} 次声音提示',
+  'local.history.audible_other': '{{number}} 次声音提示',
   'local.history.disposition': '结束原因',
   'local.history.active': '事件仍在进行',
   'local.settings.title': '本地设置',
@@ -165,7 +221,7 @@ export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
   'local.settings.catalog_refresh': '课程目录刷新间隔（分钟）',
   'local.settings.open_refresh': '开放状态刷新间隔（秒）',
   'local.settings.watch_fast_lane': '监看快速通道间隔（秒）',
-  'local.settings.watch_fast_lane_hint': '允许范围：3–60。被监看的课节使用此值与普通 Open 间隔中更快的一个。',
+  'local.settings.watch_fast_lane_hint': '允许范围：3–60。被监看的课节使用此值与普通开放间隔中更快的一个。',
   'local.scope.pull': '拉取',
   'local.scope.pull_failed': '无法安排该学期的拉取，请检查服务后重试。',
   'local.scope.pull_active': '该学期已进入队列或正在拉取。',
@@ -192,7 +248,6 @@ export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
   'local.reset.prepare': '准备完整重置',
   'local.reset.prepared': '确认在 {{seconds}} 秒内有效。',
   'local.reset.confirm': '确认完整本地重置',
-  'local.status.loading': '正在加载本地数据…',
   'local.status.busy': '正在保存本地更改…',
   'local.status.error': '无法完成本地更改。请重新加载当前状态后再试。',
   'local.action.reload': '重新加载本地状态',
@@ -208,12 +263,25 @@ export const localZhCNCatalog: Readonly<Record<LocalMessageKey, string>> = {
 
 export type LocalInterpolation = Readonly<Record<string, string | number>>;
 
+const countRules = { 'en-US': new Intl.PluralRules('en-US'), 'zh-CN': new Intl.PluralRules('zh-CN') };
+export function isLocalMessageKey(value: string): value is LocalMessageKey {
+  return Object.hasOwn(localEnUSCatalog, value);
+}
+
+export type LocalTranslationKey = LocalMessageKey | 'local.history.audible';
+
 export function localMessage(
   locale: SupportedLocale,
-  key: LocalMessageKey,
+  key: LocalTranslationKey,
   values: LocalInterpolation = {},
 ): string {
-  const template = locale === 'zh-CN' ? localZhCNCatalog[key] : localEnUSCatalog[key];
+  const resolved = key === 'local.history.audible' ? (countRules[locale].select(Number(values.count)) === 'one'
+    ? 'local.history.audible_one' : 'local.history.audible_other') : key;
+  const template = locale === 'zh-CN' ? localZhCNCatalog[resolved] : localEnUSCatalog[resolved];
   return template.replace(/\{\{([A-Za-z0-9_]+)\}\}/gu, (placeholder, name: string) =>
     Object.hasOwn(values, name) ? String(values[name]) : placeholder);
+}
+
+export function watchIntentText(locale: SupportedLocale): IntentText {
+  return (label, values) => localMessage(locale, `local.watch.intent.${label}`, values);
 }

@@ -75,6 +75,7 @@ impl PrimaryInstanceLease {
 
 impl Drop for PrimaryInstanceLease {
     fn drop(&mut self) {
+        #[cfg(windows)]
         drop(self.file.take());
         let _ = fs::remove_file(&self.lock_path);
     }
@@ -254,10 +255,61 @@ fn try_acquire_primary(lock_path: &Path) -> Result<Option<File>, LocalInstanceEr
         .write(true)
         .open(lock_path)
     {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => {
+            file.try_lock()
+                .map_err(|e| LocalInstanceError::AcquireLock(e.into()))?;
+            Ok(Some(file))
+        }
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(source) => Err(LocalInstanceError::AcquireLock(source)),
     }
+}
+
+/// Reuse only the exact, unlocked record checked to belong to a different installation.
+#[cfg(unix)]
+pub(crate) fn reclaim_foreign(
+    paths: &LocalRuntimePaths,
+    expected: &LoopbackBrowserUrl,
+    deadline: Instant,
+) -> Result<Option<PrimaryInstanceLease>, LocalInstanceError> {
+    use std::os::unix::fs::MetadataExt;
+    let path = checked_lock_path(paths)?;
+    let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(LocalInstanceError::AcquireLock(e)),
+    };
+    if file.try_lock().is_err() {
+        return Ok(None);
+    }
+    let opened = file
+        .metadata()
+        .map_err(LocalInstanceError::InspectLockTarget)?;
+    let current = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(LocalInstanceError::InspectLockTarget(e)),
+    };
+    if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        return Ok(None);
+    }
+    let mut content = Vec::new();
+    (&mut file)
+        .take(MAX_LOCK_CONTENT_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(LocalInstanceError::ReadLockRecord)?;
+    if content != format!("{}\n", expected.as_str()).as_bytes()
+        || !crate::cli::foreign_package(expected, paths, deadline)
+    {
+        return Ok(None);
+    }
+    file.set_len(0)
+        .map_err(LocalInstanceError::WriteLockRecord)?;
+    std::io::Seek::rewind(&mut file).map_err(LocalInstanceError::WriteLockRecord)?;
+    Ok(Some(PrimaryInstanceLease {
+        file: Some(file),
+        lock_path: path,
+    }))
 }
 
 /// What a package's instance record says, read without claiming anything.
@@ -544,18 +596,33 @@ mod tests {
         );
 
         // A record that is a link to a well-formed URL elsewhere is still
-        // not one a runtime wrote. Creating links can need privileges the
-        // test account lacks; the check then has nothing to look at.
+        // not one a runtime wrote. A junction also exercises the invalid-target check.
         let (temp, paths) = package();
         fs::create_dir_all(paths.data_directory()).unwrap();
         let outside = temp.path().join("outside.lock");
         fs::write(&outside, b"http://127.0.0.1:49152/\n").unwrap();
-        if create_file_symlink(&outside, &lock_path(&paths)).is_ok() {
-            assert_eq!(
-                read_local_instance_record(&paths),
-                LocalInstanceRecord::Invalid
-            );
+        let target = lock_path(&paths);
+        let link = create_file_symlink(&outside, &target);
+        #[cfg(unix)]
+        link.unwrap();
+        #[cfg(windows)]
+        if let Err(error) = link {
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+            let outside = temp.path().join("outside directory");
+            fs::create_dir(&outside).unwrap();
+            let status=std::process::Command::new("powershell.exe")
+                .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:RBCSP_TEST_LINK -Target $env:RBCSP_TEST_TARGET | Out-Null"])
+                .env("RBCSP_TEST_LINK",&target).env("RBCSP_TEST_TARGET",&outside).status().unwrap();
+            assert!(status.success());
         }
+        assert_eq!(
+            read_local_instance_record(&paths),
+            LocalInstanceRecord::Invalid
+        );
+        assert!(matches!(
+            LocalInstanceClaim::acquire(&paths),
+            Err(LocalInstanceError::InvalidLockTarget)
+        ));
     }
 
     #[test]

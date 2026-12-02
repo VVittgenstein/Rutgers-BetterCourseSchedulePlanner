@@ -189,11 +189,20 @@ export function isIntentRunning(
     && samePolicy(running.policy, policy);
 }
 
+export function awaitingStop(entry: WatchIntentEntry | null): boolean {
+  return entry !== null && entry.policy === null && (entry.stopping || entry.running !== null);
+}
+
+export function canStartIntent(entry: WatchIntentEntry | null): boolean {
+  return entry === null || (entry.policy === null && !awaitingStop(entry));
+}
+
 export function watchIntentState(
   snapshot: WatchIntentSnapshot,
   entry: WatchIntentEntry,
 ): WatchIntentState {
-  if (entry.stopping) return entry.policy === null ? 'STOPPING' : 'PREPARING';
+  if (awaitingStop(entry)) return 'STOPPING';
+  if (entry.stopping) return 'PREPARING';
   if (entry.policy === null) return 'NOT_WATCHING';
   if (isIntentRunning(snapshot, entry)) return 'WATCHING';
   if (entry.problem?.permanent === true) return 'ATTENTION';

@@ -66,6 +66,7 @@ export const EXTERNAL_DEPENDENCY_SPEC = Object.freeze({
   tower: external('=0.5.3', false, ['util']),
   tracing: external('=0.1.44', false, ['attributes', 'std']),
   'tracing-subscriber': external('=0.3.23', false, ['env-filter', 'fmt', 'json', 'std']),
+  tungstenite: external('=0.29.0', false, ['handshake']),
   uuid: external('=1.23.5', false, ['serde', 'std', 'v4']),
 });
 
@@ -80,7 +81,7 @@ export const GRAPH_SPEC = Object.freeze({
     dir: 'crates/bcsp-domain',
     kind: 'lib',
     internal: ['bcsp-contracts'],
-    external: [['jiff', NORMAL], ['proptest', DEV], ['thiserror', NORMAL], ['time', NORMAL]],
+    external: [['jiff', NORMAL], ['thiserror', NORMAL], ['time', NORMAL]],
   },
   'bcsp-query': {
     dir: 'crates/bcsp-query',
@@ -136,7 +137,7 @@ export const GRAPH_SPEC = Object.freeze({
     kind: 'lib',
     internal: ['bcsp-application', 'bcsp-contracts', 'bcsp-domain', 'bcsp-local-user-state', 'bcsp-open', 'bcsp-operational-storage', 'bcsp-watch'],
     internalDev: ['bcsp-catalog', 'bcsp-rutgers-client'],
-    external: [['include_dir', NORMAL], ['open', NORMAL], ['rusqlite', DEV], ['serde', NORMAL], ['serde_json', NORMAL], ['tempfile', DEV], ['thiserror', NORMAL], ['time', NORMAL], ['tokio', NORMAL], ['tracing', NORMAL], ['tracing-subscriber', NORMAL]],
+    external: [['include_dir', NORMAL], ['open', NORMAL], ['rusqlite', DEV], ['serde', NORMAL], ['serde_json', NORMAL], ['tempfile', DEV], ['thiserror', NORMAL], ['time', NORMAL], ['tokio', NORMAL], ['tracing', NORMAL], ['tracing-subscriber', NORMAL], ['tungstenite', NORMAL]],
   },
   'bcsp-public-operations': {
     dir: 'crates/bcsp-public-operations',
@@ -1092,7 +1093,7 @@ export function formatReport(report, jsonMode = false) {
   return `FAIL ${report.check}\n${report.errors.map((error) => `- ${error}`).join('\n')}\n`;
 }
 
-async function main() {
+export async function main(repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')) {
   const args = process.argv.slice(2);
   const jsonMode = args.includes('--json');
   const unknown = args.filter((arg) => arg !== '--json');
@@ -1102,8 +1103,6 @@ async function main() {
   if (unknown.length > 0) {
     errors = [`unknown argument(s): ${unknown.join(', ')}`];
   } else {
-    const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-    const repoRoot = path.resolve(scriptDir, '../..');
     const cargo = process.env.CARGO || 'cargo';
     try {
       const rootManifest = readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
@@ -1124,7 +1123,7 @@ async function main() {
     } else {
       try {
         const metadata = JSON.parse(result.stdout);
-        errors = verifyGraph(metadata, { repoRoot });
+        errors.push(...verifyGraph(metadata, { repoRoot }));
         errors.push(...auditWorkspaceTargetSources(metadata, { repoRoot }));
         let denyDocument;
         try {

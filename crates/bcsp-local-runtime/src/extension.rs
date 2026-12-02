@@ -35,6 +35,11 @@ pub const LOCAL_INSTANCE_CONTRACT_VERSION: u16 = 1;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalInstanceV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+    /// Supports private readiness and decision frames for episode commands.
+    #[serde(default)]
+    pub watch_receipts: bool,
     pub contract_version: u16,
     pub mode: LocalLaunchMode,
     pub lifecycle: LocalInstanceLifecycleV1,
@@ -108,6 +113,20 @@ pub trait LocalSurfaceState: Send + Sync + 'static {
         &self,
         body: &[u8],
     ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure>;
+    /// Returns the revision allocated by each transaction alongside the live state.
+    /// Conditional release must still identify its own write if a later edit
+    /// reaches the same row before the authority constructs its response.
+    fn put_desired_watch_original(
+        &self,
+        _body: &[u8],
+        _batch: bool,
+    ) -> Result<LocalSurfaceOutcome, LocalSurfaceFailure> {
+        Err(LocalSurfaceFailure {
+            status: 405,
+            code: LocalApiErrorCode::MethodNotAllowed,
+            current_revision: None,
+        })
+    }
     fn settings(&self) -> Result<Vec<u8>, LocalSurfaceFailure>;
     fn put_settings(&self, body: &[u8]) -> Result<Vec<u8>, LocalSurfaceFailure>;
     fn selection(&self) -> Result<Vec<u8>, LocalSurfaceFailure>;
@@ -443,13 +462,25 @@ impl RouteExtension for LocalRouteExtension {
                 self.surface_response(|surface| surface.desired_watch())
             }
             (RequestMethod::Put, crate::LOCAL_DESIRED_WATCH_PATH) => {
-                match self.surface.put_desired_watch(request.body()) {
+                let result = if request.query() == Some("commitRevision=original") {
+                    self.surface
+                        .put_desired_watch_original(request.body(), false)
+                } else {
+                    self.surface.put_desired_watch(request.body())
+                };
+                match result {
                     Ok(outcome) => ExtensionResponse::json_bytes(outcome.status, outcome.body),
                     Err(error) => failure_response(error),
                 }
             }
             (RequestMethod::Put, crate::LOCAL_DESIRED_WATCH_BATCH_PATH) => {
-                match self.surface.put_desired_watch_batch(request.body()) {
+                let result = if request.query() == Some("commitRevision=original") {
+                    self.surface
+                        .put_desired_watch_original(request.body(), true)
+                } else {
+                    self.surface.put_desired_watch_batch(request.body())
+                };
+                match result {
                     Ok(outcome) => ExtensionResponse::json_bytes(outcome.status, outcome.body),
                     Err(error) => failure_response(error),
                 }

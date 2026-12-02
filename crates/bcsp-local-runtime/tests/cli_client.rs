@@ -6,14 +6,14 @@
 //! release is written there as `<release>`, so a new version number changes
 //! no golden; the tests check the release itself separately.
 //!
-//! The instance and query commands run against a runtime served on loopback
-//! WITHOUT `PreparedLocalRuntime::start`, which would also start the
-//! official refresh and reach Rutgers. The server is the shared host `start`
-//! binds, with the same three routes, and the test publishes its address the
+//! These tests start the production loopback runtime with upstream refresh disabled.
+//! The test publishes its address the
 //! way the runtime does. Every query is given `--no-start`. The course data a
 //! query reads is seeded locally, in a first lifetime of the package's
 //! runtime, as `tests/support` writes it.
 
+#[path = "support/cli_peer.rs"]
+mod cli_peer;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,14 +22,12 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bcsp_application::{
-    LoopbackServer, PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH,
-    PRODUCT_SECTION_DETAIL_PATH, PRODUCT_SECTION_SEARCH_PATH, RouteExtension,
-    SecondaryWebSocketRoute, WebSocketExtension, spawn_loopback_server_with_sockets,
+    PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH, PRODUCT_SECTION_DETAIL_PATH,
+    PRODUCT_SECTION_SEARCH_PATH,
 };
 use bcsp_contracts::{
     ApiErrorCode, CampusCode, CourseDetailRequestV1, CourseGroupKey, CourseQueryRequestV1,
@@ -40,8 +38,8 @@ use bcsp_contracts::{
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowScope};
 use bcsp_local_runtime::{
     CliPackage, LOCAL_INSTANCE_PATH, LOCAL_PRESENCE_SOCKET_PATH, LocalApiErrorCode,
-    LocalInstanceClaim, LocalRuntimePaths, LocalWatchRoute, PreparedLocalRuntime,
-    PrimaryInstanceLease, run_cli_with,
+    LocalInstanceClaim, LocalRuntimePaths, PreparedLocalRuntime, PrimaryInstanceLease,
+    run_cli_with,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -62,9 +60,12 @@ impl TestDirectory {
     }
 }
 
+#[path = "support/cleanup.rs"]
+mod cleanup;
+
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        cleanup::remove_directory(&self.0);
     }
 }
 
@@ -229,6 +230,24 @@ const HELP_TOPICS: &[(&str, &[&str])] = &[
     ("help-sections.txt", &["sections"]),
     ("help-sections-search.txt", &["sections", "search"]),
     ("help-sections-show.txt", &["sections", "show"]),
+    ("help-watch.txt", &["watch"]),
+    ("help-terms.txt", &["terms"]),
+    ("help-settings.txt", &["settings"]),
+    ("help-watch-list.txt", &["watch", "list"]),
+    ("help-watch-add.txt", &["watch", "add"]),
+    ("help-watch-remove.txt", &["watch", "remove"]),
+    ("help-watch-wait.txt", &["watch", "wait"]),
+    ("help-terms-pull.txt", &["terms", "pull"]),
+    ("help-history.txt", &["history"]),
+    ("help-filters-validate.txt", &["filters", "validate"]),
+    ("help-filters-schema.txt", &["filters", "schema"]),
+    ("help-open-target.txt", &["open", "target"]),
+    ("help-watch-events.txt", &["watch", "events"]),
+    ("help-watch-ack.txt", &["watch", "ack"]),
+    ("help-watch-dismiss.txt", &["watch", "dismiss"]),
+    ("help-watch-resume.txt", &["watch", "resume"]),
+    ("help-watch-reset-audible.txt", &["watch", "reset-audible"]),
+    ("help-settings-get.txt", &["settings", "get"]),
     ("help-open.txt", &["open"]),
     ("help-open-status.txt", &["open", "status"]),
 ];
@@ -338,6 +357,21 @@ fn describe_lists_every_command_help_lists_and_every_error_code() {
             "sections search",
             "sections show",
             "open status",
+            "watch list",
+            "watch add",
+            "watch remove",
+            "watch wait",
+            "terms pull",
+            "history",
+            "filters validate",
+            "filters schema",
+            "open target",
+            "watch events",
+            "watch ack",
+            "watch dismiss",
+            "watch resume",
+            "watch reset-audible",
+            "settings get",
         ]
     );
     let overview = run(&package.cli(), &["help"]).stdout;
@@ -408,6 +442,18 @@ fn describe_lists_every_command_help_lists_and_every_error_code() {
         "TERM_NOT_OFFERED",
         "TERM_NOT_PULLED",
         "SECTIONS_NOT_FOUND",
+        "NOT_WATCHABLE",
+        "NOT_IN_WATCH_LIST",
+        "WATCH_NOT_ACTIVE",
+        "EPISODE_ACTION_REJECTED",
+        "WATCH_TARGET_NOT_FOUND",
+        "STALE_GENERATION",
+        "STALE_REVISION",
+        "AUTHORITY_FULL",
+        "LIMIT_EXCEEDED",
+        "MUTATION_ID_CONFLICT",
+        "WAIT_TIMEOUT",
+        "WAIT_INTERRUPTED",
         "OUTPUT_TOO_LARGE",
         "RESPONSE_MALFORMED",
         "INTERNAL",
@@ -428,7 +474,7 @@ fn describe_lists_every_command_help_lists_and_every_error_code() {
     }
     assert_eq!(
         codes.len(),
-        ApiErrorCode::ALL.len() + LocalApiErrorCode::ALL.len() + 16
+        ApiErrorCode::ALL.len() + LocalApiErrorCode::ALL.len() + 30
     );
     for entry in &codes {
         let exit = entry["exitCode"]
@@ -629,18 +675,17 @@ fn a_start_that_cannot_launch_fails_with_instance_start_failed() {
 /// [`Served::new`], has published its address there, as a started runtime
 /// does.
 struct Served {
-    package: Package,
-    prepared: PreparedLocalRuntime,
-    server: LoopbackServer,
+    running: bcsp_local_runtime::RunningLocalRuntime,
     lease: Option<PrimaryInstanceLease>,
     authority: String,
     origin: String,
     nonce: String,
+    package: Package,
 }
 
 impl Served {
     async fn new(label: &str) -> Self {
-        Self::published(Package::new(label)).await
+        Self::published(Package::new(label), OffsetDateTime::now_utc).await
     }
 
     /// [`Served::new`] over a database that already holds course data:
@@ -653,17 +698,18 @@ impl Served {
         ready: &[&str],
         discovered: &[&str],
         courses: &[serde_json::Value],
+        clock: fn() -> OffsetDateTime,
     ) -> Self {
         let package = Package::new(label);
-        let seeding = PreparedLocalRuntime::open(package.paths.clone()).unwrap();
+        let seeding = PreparedLocalRuntime::open_with_clock(package.paths.clone(), clock).unwrap();
         support::seed_query_scope_with(&seeding, ready, discovered, courses);
         drop(seeding);
-        Self::published(package).await
+        Self::published(package, clock).await
     }
 
-    async fn published(package: Package) -> Self {
-        let mut served = Self::serving(package).await;
-        let url = served.server.browser_url();
+    async fn published(package: Package, clock: fn() -> OffsetDateTime) -> Self {
+        let mut served = Self::serving(package, clock).await;
+        let url = served.running.browser_url();
         served
             .lease
             .as_mut()
@@ -676,38 +722,23 @@ impl Served {
     /// A runtime serving with its package taken but its address not yet
     /// written: an empty record, as a starting runtime leaves it.
     async fn starting(label: &str) -> Self {
-        Self::serving(Package::new(label)).await
+        Self::serving(Package::new(label), OffsetDateTime::now_utc).await
     }
 
-    async fn serving(package: Package) -> Self {
-        let prepared = PreparedLocalRuntime::open(package.paths.clone()).unwrap();
-        let extension: Arc<dyn RouteExtension> = prepared.route_extension();
-        let watch: Arc<dyn WebSocketExtension> = Arc::new(LocalWatchRoute::new(
-            prepared.watch_socket(),
-            prepared.desired_watch(),
-        ));
-        let presence: Arc<dyn WebSocketExtension> = prepared.presence();
-        let presence = SecondaryWebSocketRoute::new(LOCAL_PRESENCE_SOCKET_PATH, presence).unwrap();
-        let server = spawn_loopback_server_with_sockets(
-            extension,
-            watch,
-            vec![presence],
-            prepared.nonce().clone(),
-        )
-        .await
-        .unwrap();
+    async fn serving(package: Package, clock: fn() -> OffsetDateTime) -> Self {
+        let prepared = PreparedLocalRuntime::open_with_clock(package.paths.clone(), clock).unwrap();
+        let running = prepared.without_upstream_refresh().start().await.unwrap();
         let LocalInstanceClaim::Primary(lease) =
             LocalInstanceClaim::acquire(&package.paths).unwrap()
         else {
             panic!("the test runtime must own its package");
         };
-        let origin = server.origin().to_owned();
+        let origin = running.origin().to_owned();
         let authority = origin.strip_prefix("http://").unwrap().to_owned();
-        let nonce = prepared.nonce().as_str().to_owned();
+        let nonce = running.nonce().as_str().to_owned();
         Self {
             package,
-            prepared,
-            server,
+            running,
             lease: Some(lease),
             authority,
             origin,
@@ -730,7 +761,7 @@ impl Served {
         delay: Option<Duration>,
     ) -> std::thread::JoinHandle<bool> {
         let mut lease = self.lease.take().expect("the lease");
-        let url = self.server.browser_url();
+        let url = self.running.browser_url();
         let authority = self.authority.clone();
         std::thread::spawn(move || {
             if let Some(delay) = delay {
@@ -751,15 +782,9 @@ impl Served {
     }
 
     async fn shutdown(self) {
-        let Self {
-            prepared,
-            server,
-            lease,
-            ..
-        } = self;
-        server.shutdown().await.unwrap();
+        let Self { running, lease, .. } = self;
+        running.shutdown().await.unwrap();
         drop(lease);
-        drop(prepared);
     }
 }
 
@@ -1031,8 +1056,8 @@ async fn max_bytes_is_range_checked_and_an_instance_report_fits_the_smallest_lim
 
 /// The current and next term of the Rutgers term window today, as the
 /// instance computes them.
-fn term_window() -> (String, String) {
-    let window = RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Local)
+fn term_window_at(now: OffsetDateTime) -> (String, String) {
+    let window = RutgersTermWindow::at(now, RutgersTermWindowScope::Local)
         .expect("the bundled calendar covers today");
     (
         window.current_term().as_str().to_owned(),
@@ -1130,8 +1155,16 @@ impl Seeded {
 
     /// [`Seeded::new`] with `courses` beside the fixture course instead.
     async fn with_courses(label: &str, courses: &[serde_json::Value]) -> Self {
-        let (current, next) = term_window();
-        let served = Served::seeded(label, &[&current], &[&next], courses).await;
+        Self::with_clock(label, courses, OffsetDateTime::now_utc).await
+    }
+
+    async fn with_clock(
+        label: &str,
+        courses: &[serde_json::Value],
+        clock: fn() -> OffsetDateTime,
+    ) -> Self {
+        let (current, next) = term_window_at(clock());
+        let served = Served::seeded(label, &[&current], &[&next], courses, clock).await;
         Self {
             served,
             current,
@@ -1144,7 +1177,11 @@ impl Seeded {
     async fn run(&self, line: &[&str]) -> Ran {
         let mut line = line.to_vec();
         line.push("--no-start");
-        run_blocking(&self.served.package.cli(), &line).await
+        let ran = run_blocking(&self.served.package.cli(), &line).await;
+        assert!(
+            !ran.stdout.contains(&self.served.nonce) && !ran.stderr.contains(&self.served.nonce)
+        );
+        ran
     }
 
     /// The key of section `index` of the current term on the fixture campus.
@@ -1943,7 +1980,7 @@ async fn before_its_first_listing_an_instance_is_waited_for_and_then_reported() 
     assert_eq!(status["data"]["discovery"], unlisted);
 
     // What the instance itself answers, asked the way the page asks.
-    let (current, _) = term_window();
+    let (current, _) = term_window_at(OffsetDateTime::now_utc());
     let every_campus = FilterRequestV1::new(
         NormalizedFilterValuesV1::try_new(FilterValuesInputV1::for_term(
             TermId::try_from(current.as_str()).unwrap(),
@@ -2049,7 +2086,7 @@ fn pulled_only_terms() -> Vec<String> {
 /// --wait-ready, and none is reported as an empty list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terms_no_wait_can_ready_end_the_command_at_once() {
-    let (current, next) = term_window();
+    let (current, next) = term_window_at(OffsetDateTime::now_utc());
     let pulled_only = pulled_only_terms();
     // One such term Rutgers has listed, with no course data, and one it has
     // not listed at all, which a listing this fresh calls unpublished.
@@ -2059,7 +2096,14 @@ async fn terms_no_wait_can_ready_end_the_command_at_once() {
         .expect("a term before the current")
         .clone();
     assert_ne!(manual, unlisted);
-    let served = Served::seeded("pulled", &[&current], &[&next, &manual], &[]).await;
+    let served = Served::seeded(
+        "pulled",
+        &[&current],
+        &[&next, &manual],
+        &[],
+        OffsetDateTime::now_utc,
+    )
+    .await;
     let cli = served.package.cli();
     let run = |line: Vec<String>| {
         let mut line = line;
@@ -2304,4 +2348,1850 @@ async fn available_keeps_a_section_whose_every_timed_meeting_fits_one_window_of_
         assert_eq!(outcomes, expected, "{windows:?}");
     }
     seeded.shutdown().await;
+}
+
+fn projection(name: &str, data: &serde_json::Value, current: &str) {
+    fn normalize(v: &mut serde_json::Value, current: &str) {
+        match v {
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|v| normalize(v, current)),
+            serde_json::Value::Object(fields) => {
+                for (k, v) in fields {
+                    if matches!(
+                        k.as_str(),
+                        "runningSeconds"
+                            | "notRunningSeconds"
+                            | "waitedSeconds"
+                            | "lastKnownGoodAgeSeconds"
+                    ) && v.is_number()
+                    {
+                        *v = json!("<seconds>");
+                    } else if k == "events" && v.is_number() {
+                        *v = json!("<event-count>");
+                    } else {
+                        normalize(v, current);
+                    }
+                }
+            }
+            serde_json::Value::String(text)
+                if text == current || text.starts_with(&format!("{current}/")) =>
+            {
+                *text = text.replacen(current, "<term>", 1)
+            }
+            serde_json::Value::String(text)
+                if time::OffsetDateTime::parse(
+                    text,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .is_ok() =>
+            {
+                *text = "<time>".into()
+            }
+            serde_json::Value::String(text) if text.parse::<bcsp_contracts::TraceId>().is_ok() => {
+                *text = "<uuid>".into()
+            }
+            serde_json::Value::String(text)
+                if text.len() == 10 && text.as_bytes().get(4) == Some(&b'-') =>
+            {
+                *text = "<date>".into()
+            }
+            _ => (),
+        }
+    }
+    let mut value = data.clone();
+    normalize(&mut value, current);
+    assert_golden(
+        &format!("projection-{name}.json"),
+        &(serde_json::to_string_pretty(&value).unwrap() + "\n"),
+    );
+}
+
+impl Seeded {
+    fn background(&self, args: &[&str]) -> tokio::task::JoinHandle<Ran> {
+        let nonce = self.served.nonce.clone();
+        let package = self.served.package.cli();
+        let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            let mut words: Vec<_> = args.iter().map(String::as_str).collect();
+            words.push("--no-start");
+            let ran = run(&package, &words);
+            assert!(!ran.stdout.contains(&nonce) && !ran.stderr.contains(&nonce));
+            ran
+        })
+    }
+    fn waiting_for_running(
+        &self,
+        key: &str,
+        removal_option: &'static str,
+        timeout: &'static str,
+    ) -> (
+        tokio::task::JoinHandle<Ran>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        struct Captured {
+            bytes: Vec<u8>,
+            ready: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                if serde_json::from_slice::<serde_json::Value>(bytes)
+                    .is_ok_and(|v| v["type"] == "WATCH_STATE" && v["state"] == "RUNNING")
+                    && let Some(tx) = self.ready.take()
+                {
+                    let _ = tx.send(());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cli = self.served.package.cli();
+        let key = key.to_owned();
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut out = Captured {
+                bytes: Vec::new(),
+                ready: Some(tx),
+            };
+            let mut err = Vec::new();
+            let exit = run_cli_with(
+                [
+                    "watch",
+                    "wait",
+                    &key,
+                    removal_option,
+                    "--stream",
+                    "--timeout",
+                    timeout,
+                    "--no-start",
+                ]
+                .map(Into::into)
+                .to_vec(),
+                &cli,
+                &mut out,
+                &mut err,
+            );
+            Ran {
+                exit,
+                stdout: String::from_utf8(out.bytes).unwrap(),
+                stderr: String::from_utf8(err).unwrap(),
+            }
+        });
+        (handle, rx)
+    }
+    async fn armed(&self) {
+        let socket = self.served.running.prepared().watch_socket();
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while socket.owner_watched_sections().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a saved section must materialize");
+    }
+    fn observation(&self, index: &str, seq: u64, state: &str) -> bcsp_contracts::OpenObservationV1 {
+        let now = OffsetDateTime::now_utc();
+        let stamp = |t: OffsetDateTime| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let id = format!("00000000-0000-4000-8000-{seq:012x}");
+        let o = json!({"contractVersion":1,"observationId":id,"refreshObservationId":id,"batch":{"term":self.current,"campus":"NB"},
+            "sectionKey":{"term":self.current,"campus":"NB","index":index},"pullSequence":seq,"catalogContentVersion":1,"state":state,
+            "observedAt":stamp(now),"freshUntil":stamp(now+time::Duration::seconds(60)),"schedulerLagMilliseconds":0,
+            "counterSnapshot":{"runCounts":{"attempted":1,"succeeded":1,"failed":0,"empty":0},"todayCounts":{"attempted":1,"succeeded":1,"failed":0,"empty":0},
+            "rutgersDay":"2026-07-17","dayTimezone":"America/New_York"}});
+        serde_json::from_value(o).unwrap()
+    }
+    fn publish(&self, index: &str, seq: u64, state: &str) {
+        self.served
+            .running
+            .prepared()
+            .watch_socket()
+            .publish(self.observation(index, seq, state))
+            .unwrap();
+    }
+}
+
+fn lines(ran: &Ran) -> Vec<serde_json::Value> {
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+    ran.stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn diagnostics_use_the_scoped_routes_and_project_both_views() {
+    // The seeded successful pull and the daily counters use the same Rutgers day.
+    let seeded = Seeded::with_clock("diagnostics", &[timetabled_course()], || {
+        OffsetDateTime::from_unix_timestamp(1_795_176_000).unwrap() // 2026-11-20, the golden target is fall 2026
+    })
+    .await;
+    for cmd in [
+        &["service", "status", "--term", "current"][..],
+        &[
+            "service", "status", "--term", "current", "--campus", "NB", "--campus", "NB", "--view",
+            "full",
+        ],
+    ] {
+        let result = succeeded(&seeded.run(cmd).await);
+        assert_eq!(result["data"]["termWindow"]["currentTerm"], seeded.current);
+    }
+    failed(
+        &seeded.run(&["service", "status", "--campus", "NB"]).await,
+        2,
+        "USAGE_ERROR",
+    );
+    failed(
+        &seeded
+            .run(&["service", "status", "--term", "current", "--campus", "CM"])
+            .await,
+        4,
+        "INVALID_FILTER",
+    );
+    // Persist a real episode on a previously closed fixture section.
+    let key = seeded.section("10002");
+    succeeded(
+        &seeded
+            .run(&["watch", "add", &key, "--mode", "continuous"])
+            .await,
+    );
+    let events = seeded.background(&["watch", "events", "--timeout", "1s"]);
+    seeded.armed().await;
+    seeded.publish("10002", 11, "OPEN");
+    seeded.publish("10002", 12, "CLOSED");
+    assert_eq!(events.await.unwrap().exit, 0);
+    seeded
+        .served
+        .running
+        .prepared()
+        .watch_socket()
+        .flush_dispatch_sink();
+    for (name, args) in [
+        ("settings-get", vec!["settings", "get"]),
+        ("history", vec!["history"]),
+        ("filters-schema", vec!["filters", "schema"]),
+        (
+            "filters-validate",
+            vec![
+                "filters",
+                "validate",
+                "--term",
+                "current",
+                "--campus",
+                "NB",
+                "--subject",
+                "198",
+            ],
+        ),
+        (
+            "open-target",
+            vec!["open", "target", "--term", "current", "--campus", "NB"],
+        ),
+    ] {
+        let data = succeeded(&seeded.run(&args).await)["data"].clone();
+        projection(name, &data, &seeded.current);
+        match name {
+            "filters-schema" => assert_eq!(data["fields"].as_array().unwrap().len(), 18),
+            "open-target" => assert!(
+                data["scheduler"].is_object()
+                    && data["circuit"].is_object()
+                    && data["freshness"].is_object()
+            ),
+            "settings-get" => assert_eq!(
+                data,
+                succeeded(&seeded.run(&["settings", "get", "--view", "full"]).await)["data"]["value"]
+            ),
+            "history" => {
+                let original = succeeded(&seeded.run(&["history", "--view", "full"]).await);
+                assert_eq!(
+                    data["items"][0]["actionCount"],
+                    original["data"]["items"][0]["actionCount"]
+                );
+                assert!(data["items"][0]["actionCount"].as_u64().unwrap() > 0);
+                assert_eq!(data["limit"], original["data"]["limit"]);
+            }
+            _ => (),
+        }
+    }
+    let invalid = succeeded(
+        &seeded
+            .run(&[
+                "filters",
+                "validate",
+                "--term",
+                "current",
+                "--subject",
+                "999",
+            ])
+            .await,
+    );
+    assert!(
+        invalid["data"]["invalidValues"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty()),
+        "{invalid}"
+    );
+    failed(
+        &seeded
+            .run(&[
+                "open",
+                "target",
+                "--term",
+                "current",
+                "--campus",
+                "CM",
+                "--wait-ready",
+                "0s",
+            ])
+            .await,
+        4,
+        "INVALID_FILTER",
+    );
+    failed(
+        &seeded.run(&["terms", "pull", "current"]).await,
+        4,
+        "TERM_OUT_OF_RANGE",
+    );
+    seeded.shutdown().await;
+    let manual = pulled_only_terms()[0].clone();
+    let served = Served::seeded(
+        "pull-command",
+        &[],
+        &[&manual],
+        &[],
+        OffsetDateTime::now_utc,
+    )
+    .await;
+    let cli = served.package.cli();
+    let data = succeeded(&run_blocking(&cli, &["terms", "pull", &manual, "--no-start"]).await);
+    assert_eq!(data["data"]["disposition"], "ENQUEUED");
+    projection("terms-pull", &data["data"], &manual);
+    let full = succeeded(
+        &run_blocking(
+            &cli,
+            &["terms", "pull", &manual, "--view", "full", "--no-start"],
+        )
+        .await,
+    );
+    assert_eq!(full["data"]["contractVersion"], 1);
+    assert_eq!(full["data"]["disposition"], "ALREADY_REQUESTED");
+    served.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn watch_list_mutations_and_wait_baseline_share_the_authority() {
+    let s = Seeded::new("watch-list-baseline").await;
+    let open = s.section("10001");
+    let closed = s.section("10002");
+    let initial = succeeded(&s.run(&["watch", "wait", &closed, &open, "--no-add"]).await);
+    assert_eq!(initial["data"]["observation"]["source"], "STATUS_AT_START");
+    projection("watch-wait-open", &initial["data"], &s.current);
+    assert!(
+        s.served
+            .running
+            .prepared()
+            .desired_watch()
+            .read()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    failed(
+        &s.run(&["watch", "wait", &open, "--max-age", "0s", "--no-add"])
+            .await,
+        4,
+        "NOT_IN_WATCH_LIST",
+    );
+    failed(
+        &s.run(&["watch", "wait", &open, "current/NB/99999"]).await,
+        5,
+        "SECTIONS_NOT_FOUND",
+    );
+    failed(
+        &s.run(&["watch", "wait", "fall-2020/NB/99999"]).await,
+        4,
+        "NOT_WATCHABLE",
+    );
+    failed(
+        &s.run(&["watch", "wait", &closed, "--no-add"]).await,
+        4,
+        "NOT_IN_WATCH_LIST",
+    );
+    let added = succeeded(
+        &s.run(&[
+            "watch",
+            "add",
+            &open,
+            &closed,
+            "--mode",
+            "continuous",
+            "--continuous-duration",
+            "unlimited",
+            "--max-audible",
+            "7",
+        ])
+        .await,
+    );
+    projection("watch-add", &added["data"], &s.current);
+    let list = succeeded(&s.run(&["watch", "list", "--view", "full"]).await);
+    assert_eq!(list["data"]["entries"][0]["reason"], "NO_WATCH_CONNECTION");
+    projection("watch-list", &list["data"], &s.current);
+    let result = succeeded(&s.run(&["watch", "remove", &open, &closed]).await);
+    projection("watch-remove", &result["data"], &s.current);
+    assert_eq!(
+        succeeded(&s.run(&["watch", "remove", &open]).await)["data"]["items"][0]["changed"],
+        false
+    );
+    assert_eq!(
+        succeeded(&s.run(&["watch", "list"]).await)["data"]["entries"],
+        json!([])
+    );
+    assert_eq!(
+        succeeded(&s.run(&["watch", "list", "--include-removed"]).await)["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_live_open_wait_releases_its_own_addition() {
+    let s = Seeded::new("watch-live").await;
+    let key = s.section("10002");
+    let wait = s.background(&[
+        "watch",
+        "wait",
+        &key,
+        "--remove-added",
+        "--stream",
+        "--timeout",
+        "6s",
+    ]);
+    s.armed().await;
+    s.publish("10002", 20, "OPEN");
+    let ran = wait.await.unwrap();
+    assert_eq!(ran.exit, 0, "{}", ran.stdout);
+    let frames = lines(&ran);
+    assert_eq!(
+        frames.last().unwrap()["data"]["observation"]["source"],
+        "OPEN_OBSERVATION"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|event| event["type"] == "OPEN_OBSERVATION")
+    );
+    assert_eq!(
+        frames.last().unwrap()["data"]["desiredWatch"]["removed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn timeout_projects_the_last_observation_and_verified_coverage() {
+    let s = Seeded::new("timeout-observations").await;
+    let key = s.section("10003");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    let (wait, verified) = s.waiting_for_running(&key, "--no-add", "4s");
+    tokio::time::timeout(Duration::from_secs(3), verified)
+        .await
+        .unwrap()
+        .unwrap();
+    s.publish("10003", 21, "CLOSED");
+    let ran = wait.await.unwrap();
+    assert_eq!(ran.exit, 7);
+    let frames = lines(&ran);
+    assert!(
+        frames
+            .iter()
+            .any(|e| e["type"] == "WATCH_STATE" && e["state"] == "RUNNING")
+    );
+    let timeout = frames.last().unwrap();
+    assert_eq!(timeout["error"]["code"], "WAIT_TIMEOUT");
+    let data = &timeout["data"];
+    assert_eq!(data["sections"][0]["lastObservation"]["state"], "CLOSED");
+    assert_eq!(
+        data["sections"][0]["lastObservation"]["source"],
+        "OPEN_OBSERVATION"
+    );
+    assert!(data["coverage"]["runningSeconds"].as_f64().unwrap() > 0.0);
+    assert_eq!(data["desiredWatch"]["added"], json!([]));
+    projection("watch-wait-timeout", data, &s.current);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_external_edit_is_retained_when_a_live_observation_ends_the_wait() {
+    let s = Seeded::new("external-revision").await;
+    let key = s.section("10002");
+    let (wait, verified) = s.waiting_for_running(&key, "--remove-added", "12s");
+    tokio::time::timeout(Duration::from_secs(4), verified)
+        .await
+        .unwrap()
+        .unwrap();
+    let edit = succeeded(&s.run(&["watch", "add", &key, "--mode", "continuous"]).await);
+    s.publish("10002", 31, "OPEN");
+    let ran = wait.await.unwrap();
+    assert_eq!(ran.exit, 0, "{}", ran.stdout);
+    let frames = lines(&ran);
+    let outcome = &frames.last().unwrap()["data"]["desiredWatch"];
+    assert_eq!(outcome["retained"], json!([key]));
+    assert_eq!(outcome["removed"], json!([]));
+    assert!(outcome["cleanupError"].is_null());
+    let current = succeeded(&s.run(&["watch", "list"]).await);
+    assert_eq!(
+        current["data"]["entries"][0]["revision"],
+        edit["data"]["items"][0]["revision"]
+    );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_timed_out_wait_conditionally_releases_its_unmodified_addition() {
+    let s = Seeded::new("timeout-release").await;
+    let other = s.section("10004");
+    let started = Instant::now();
+    let cleanup = s.background(&["watch", "wait", &other, "--timeout", "3s", "--remove-added"]);
+    let key: SectionKey = other.parse().unwrap();
+    let watch = s.served.running.prepared().watch_socket();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !watch.owner_watched_sections().contains(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the wait added and armed its target before timing out");
+    drop(watch);
+    let end = failed(&cleanup.await.unwrap(), 7, "WAIT_TIMEOUT");
+    assert_eq!(end["data"]["desiredWatch"]["added"], json!([other]));
+    assert_eq!(
+        end["data"]["desiredWatch"]["removed"],
+        json!([other]),
+        "{end}"
+    );
+    assert!(started.elapsed() < Duration::from_millis(3500));
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn deleting_a_watch_and_stopping_the_instance_interrupt_waits() {
+    let s = Seeded::new("watch-interrupt").await;
+    let key = s.section("10002");
+    let w = s.background(&["watch", "wait", &key, "--timeout", "20s"]);
+    s.armed().await;
+    succeeded(&s.run(&["watch", "remove", &key]).await);
+    let removed = failed(&w.await.unwrap(), 8, "WAIT_INTERRUPTED");
+    assert_eq!(removed["data"]["reason"], "WATCH_REMOVED");
+    assert_eq!(removed["data"]["desiredWatch"]["retained"], json!([]));
+    let w = s.background(&["watch", "wait", &key, "--timeout", "10s"]);
+    s.armed().await;
+    s.shutdown().await;
+    assert_eq!(
+        failed(&w.await.unwrap(), 8, "WAIT_INTERRUPTED")["data"]["reason"],
+        "INSTANCE_EXITED"
+    );
+}
+
+fn open_audio_watch(served: &Served) -> tungstenite::WebSocket<TcpStream> {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = format!(
+        "ws://{}/api/v1/watch?session={}",
+        served.authority, served.nonce
+    )
+    .into_client_request()
+    .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", served.origin.parse().unwrap());
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "bcsp.v1, bcsp.audio.v1".parse().unwrap(),
+    );
+    let stream = TcpStream::connect(&served.authority).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (ws, response) = tungstenite::client(request, stream).unwrap();
+    assert_eq!(response.headers()["sec-websocket-protocol"], "bcsp.v1");
+    ws
+}
+
+fn next_browser_cue(
+    browser: &mut tungstenite::WebSocket<TcpStream>,
+) -> Result<bcsp_contracts::WatchAudioCueV1, String> {
+    use bcsp_contracts::{WatchAudioDispositionV1, WatchServerEventV1, WsServerEnvelope};
+    loop {
+        if let tungstenite::Message::Text(text) =
+            browser.read().map_err(|error| error.to_string())?
+        {
+            let frame: WsServerEnvelope<WatchServerEventV1> =
+                serde_json::from_str(&text).map_err(|error| error.to_string())?;
+            match frame.into_payload() {
+                WatchServerEventV1::AudioDisposition {
+                    audio: WatchAudioDispositionV1::CueRequested { cue },
+                } => return Ok(cue),
+                WatchServerEventV1::AudioDisposition {
+                    audio: WatchAudioDispositionV1::CueQueued { .. },
+                } => return Err("new observation was queued behind an unheard cue".into()),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn first_browser_watch_connection_receives_the_initial_open_cue_during_restore() {
+    let s = Seeded::new("watch-restore-initial-cue").await;
+    let key = s.section("10001");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    assert_eq!(s.served.running.prepared().presence().state().pages, 0);
+    let mut browser = open_audio_watch(&s.served);
+    let cue = next_browser_cue(&mut browser);
+    let _ = browser.close(None);
+    drop(browser);
+    s.shutdown().await;
+    assert_eq!(cue.unwrap().section_key.to_string(), key);
+}
+
+async fn wait_for_watch_audience(served: &Served, count: usize) {
+    let watch = served.running.prepared().watch_socket();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watch.audience_connection_count() != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("watch audience changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cli_only_watch_mutes_while_presence_is_registered_and_reconnected_browser_can_report_playback()
+ {
+    let s = Seeded::new("watch-cues").await;
+    let key = s.section("10002");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    let events = s.background(&["watch", "events", "--section", &key, "--timeout", "3s"]);
+    s.armed().await;
+    let page = open_page(&s.served);
+    let mut browser = open_audio_watch(&s.served);
+    wait_for_watch_audience(&s.served, 2).await;
+    browser.close(None).unwrap();
+    drop(browser);
+    wait_for_watch_audience(&s.served, 1).await;
+    assert_eq!(s.served.running.prepared().presence().state().pages, 1);
+    s.publish("10002", 10, "OPEN");
+    s.publish("10002", 11, "OPEN");
+    let mut browser = open_audio_watch(&s.served);
+    wait_for_watch_audience(&s.served, 2).await;
+    s.publish("10002", 12, "OPEN");
+    let cue = next_browser_cue(&mut browser);
+    if let Ok(cue) = &cue {
+        let report = bcsp_contracts::WatchClientCommandV1::ReportCueOutcome {
+            report: bcsp_contracts::WatchCueOutcomeReportV1 {
+                cue_id: cue.cue_id,
+                active_watch_id: cue.active_watch_id,
+                section_key: cue.section_key.clone(),
+                outcome: bcsp_contracts::WatchCueOutcome::Started,
+                reported_at: OffsetDateTime::now_utc(),
+            },
+        };
+        let message_id: bcsp_contracts::TraceId =
+            "00000000-0000-4000-8000-00000000cc02".parse().unwrap();
+        browser
+            .send(tungstenite::Message::text(
+                serde_json::to_string(&bcsp_contracts::WsClientEnvelope::new(message_id, report))
+                    .unwrap(),
+            ))
+            .unwrap();
+    }
+    let ran = events.await.unwrap();
+    let current = s.current.clone();
+    let _ = browser.close(None);
+    drop(browser);
+    drop(page);
+    s.shutdown().await;
+    cue.expect("the reconnected playback recipient must receive a fresh request");
+    assert_eq!(ran.exit, 0, "{}", ran.stdout);
+    let frames = lines(&ran);
+    let muted: Vec<_> = frames
+        .iter()
+        .filter(|v| v["type"] == "CUE_OUTCOME_RECORDED" && v["receipt"]["outcome"] == "MUTED")
+        .collect();
+    assert_eq!(muted.len(), 2, "{frames:?}");
+    for event in muted {
+        assert_eq!(event["receipt"]["outcome"], "MUTED");
+        assert_eq!(event["receipt"]["audibleCount"], 0);
+    }
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|v| v["audio"]["disposition"] == "CUE_REQUESTED")
+            .count(),
+        1
+    );
+    assert_eq!(frames.last().unwrap()["data"]["result"], "COMPLETED");
+    assert_eq!(frames.last().unwrap()["data"]["events"], frames.len() - 1);
+    assert!(frames.iter().any(|v| v["type"] == "CUE_OUTCOME_RECORDED"
+        && v["receipt"]["outcome"] == "STARTED"
+        && v["receipt"]["audibleCount"] == 1));
+    projection("watch-events", &frames.last().unwrap()["data"], &current);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn episode_controls_return_the_owner_decision_and_events_acknowledges_heartbeats() {
+    let s = Seeded::new("watch-controls").await;
+    let key = s.section("10001");
+    let unknown = "00000000-0000-4000-8000-000000004321";
+    failed(
+        &s.run(&["watch", "reset-audible", &key]).await,
+        4,
+        "WATCH_NOT_ACTIVE",
+    );
+    succeeded(
+        &s.run(&[
+            "watch",
+            "add",
+            &key,
+            "--mode",
+            "continuous",
+            "--continuous-duration",
+            "1s",
+        ])
+        .await,
+    );
+    let recording = s.background(&["watch", "events", "--timeout", "2s"]);
+    s.armed().await;
+    let keep = s.background(&["watch", "events", "--timeout", "12s", "--section", &key]);
+    let ran = recording.await.unwrap();
+    let frames = lines(&ran);
+    let episode = frames
+        .iter()
+        .find(|v| v["type"] == "EPISODE_UPDATED")
+        .unwrap()["episodeId"]
+        .as_str()
+        .unwrap();
+    let alert = frames
+        .iter()
+        .find(|v| v["type"] == "ALERT_UPDATED")
+        .unwrap()["alertId"]
+        .as_str()
+        .unwrap();
+    let reset = succeeded(&s.run(&["watch", "reset-audible", &key]).await);
+    projection("watch-reset-audible", &reset["data"], &s.current);
+    assert_eq!(reset["data"]["accepted"], true);
+    let start = Instant::now();
+    let resume = succeeded(
+        &s.run(&["watch", "resume", &key, "--episode", episode])
+            .await,
+    );
+    projection("watch-resume", &resume["data"], &s.current);
+    assert!(
+        resume["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["state"] == "UNACKNOWLEDGED")
+    );
+    failed(
+        &s.run(&["watch", "resume", &key, "--episode", episode])
+            .await,
+        4,
+        "EPISODE_ACTION_REJECTED",
+    );
+    projection(
+        "watch-ack",
+        &succeeded(&s.run(&["watch", "ack", &key, "--episode", episode]).await)["data"],
+        &s.current,
+    );
+    succeeded(&s.run(&["watch", "ack", "--all"]).await);
+    projection(
+        "watch-dismiss",
+        &succeeded(
+            &s.run(&[
+                "watch",
+                "dismiss",
+                &key,
+                "--episode",
+                episode,
+                "--alert",
+                alert,
+            ])
+            .await,
+        )["data"],
+        &s.current,
+    );
+    failed(
+        &s.run(&[
+            "watch",
+            "dismiss",
+            &key,
+            "--episode",
+            episode,
+            "--alert",
+            unknown,
+        ])
+        .await,
+        4,
+        "EPISODE_ACTION_REJECTED",
+    );
+    failed(
+        &s.run(&["watch", "reset-audible", &key, "--watch-id", unknown])
+            .await,
+        5,
+        "WATCH_TARGET_NOT_FOUND",
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    succeeded(&s.run(&["watch", "add", &key, "--mode", "one-shot"]).await);
+    failed(
+        &s.run(&["watch", "ack", &key, "--episode", episode]).await,
+        4,
+        "EPISODE_ACTION_REJECTED",
+    );
+    let ran = keep.await.unwrap();
+    assert_eq!(ran.exit, 0, "{}", ran.stdout);
+    assert!(
+        s.served
+            .running
+            .prepared()
+            .watch_socket()
+            .accepted_heartbeat_acks()
+            > 0
+    );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn healthy_instance_reconnects_after_transport_loss_and_honors_the_limit() {
+    let s = Seeded::new("watch-reconnect").await;
+    let key = s.section("10002");
+    let wait = s.background(&[
+        "watch",
+        "wait",
+        &key,
+        "--timeout",
+        "10s",
+        "--max-reconnects",
+        "1",
+    ]);
+    s.armed().await;
+    let socket = s.served.running.prepared().watch_socket();
+    socket.stop();
+    s.armed().await;
+    s.publish("10002", 71, "OPEN");
+    let outcome = succeeded(&wait.await.unwrap());
+    assert_eq!(outcome["data"]["coverage"]["reconnects"], 1);
+    let events = s.background(&[
+        "watch",
+        "events",
+        "--max-reconnects",
+        "0",
+        "--timeout",
+        "5s",
+    ]);
+    s.armed().await;
+    socket.stop();
+    let result = events.await.unwrap();
+    assert_eq!(result.exit, 8, "{}", result.stdout);
+    assert_eq!(
+        lines(&result).last().unwrap()["data"]["reason"],
+        "CONNECTION_LOST"
+    );
+    drop(socket);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_event_client_cancels_the_browser_countdown_until_its_connection_closes() {
+    use bcsp_local_runtime::LocalPresencePhase;
+    let fixture = Seeded::new("countdown-client").await;
+    let presence = fixture.served.running.prepared().presence();
+    let page = open_page(&fixture.served);
+    drop(page);
+    let countdown = || async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let LocalPresencePhase::CountingDown { due_at, .. } = presence.state().phase {
+                    break due_at;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let first = countdown().await;
+    let events = fixture.background(&["watch", "events", "--timeout", "2s"]);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if presence.state().phase == LocalPresencePhase::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(presence.state().pages, 0);
+    let before_close = Instant::now();
+    assert_eq!(events.await.unwrap().exit, 0);
+    let next = countdown().await;
+    assert!(next > first && next >= before_close + Duration::from_secs(60));
+    drop(presence);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_episode_acknowledgements_receive_only_their_own_events() {
+    let s = Seeded::new("private-decisions").await;
+    let key = s.section("10001");
+    succeeded(&s.run(&["watch", "add", &key, "--mode", "continuous"]).await);
+    let events = s.background(&["watch", "events", "--timeout", "3s"]);
+    s.armed().await;
+    s.served
+        .running
+        .prepared()
+        .watch_socket()
+        .flush_dispatch_sink();
+    let history = succeeded(&s.run(&["history"]).await);
+    let episode = history["data"]["items"][0]["episodeId"].as_str().unwrap();
+    let specs = ["watch", "ack", &key, "--episode", episode];
+    let (a, b) = tokio::join!(s.run(&specs), s.run(&specs));
+    let counts = [a, b].map(|r| succeeded(&r)["data"]["events"].as_array().unwrap().len());
+    assert!(
+        counts.contains(&0) && counts.iter().any(|&n| n > 0),
+        "{counts:?}"
+    );
+    assert_eq!(events.await.unwrap().exit, 0);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn term_only_status_waits_for_the_first_discovery_then_expands_offered_campuses() {
+    let mut s = Served::new("first-discovery-scope").await;
+    let term = term_window_at(OffsetDateTime::now_utc()).0;
+    let no_wait = run_blocking(
+        &s.package.cli(),
+        &[
+            "service",
+            "status",
+            "--term",
+            &term,
+            "--wait-ready",
+            "0s",
+            "--no-start",
+        ],
+    )
+    .await;
+    assert_eq!(
+        failed(&no_wait, 6, "DISCOVERY_NOT_READY")["error"]["retryAfterSeconds"],
+        2
+    );
+    let (first, observed) = tokio::sync::oneshot::channel();
+    let first = std::sync::Mutex::new(Some(first));
+    let reads = std::sync::Arc::new(AtomicU64::new(0));
+    let counter = reads.clone();
+    let peer = cli_peer::Peer::new(
+        s.authority.clone(),
+        move |line, _| {
+            if line.starts_with("POST /api/v1/catalog/discovery ") {
+                counter.fetch_add(1, Ordering::AcqRel);
+                if let Some(first) = first.lock().unwrap().take() {
+                    let _ = first.send(());
+                }
+            }
+            true
+        },
+        |_| panic!("status does not open a watch socket"),
+    );
+    s.point_record_at(&peer.url);
+    let cli = s.package.cli();
+    let term2 = term.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        run(
+            &cli,
+            &[
+                "service",
+                "status",
+                "--term",
+                &term2,
+                "--wait-ready",
+                "6s",
+                "--no-start",
+            ],
+        )
+    });
+    tokio::time::timeout(Duration::from_secs(3), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pending.is_finished());
+    support::seed_ready_query_scope(s.running.prepared(), &[&term]);
+    let ran = pending.await.unwrap();
+    succeeded(&ran);
+    assert!(reads.load(Ordering::Acquire) >= 2);
+    drop(peer);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn location_mode_warning_requires_both_explicit_options() {
+    let s = Seeded::new("location-mode").await;
+    for words in [
+        &["courses", "search"][..],
+        &["sections", "search"],
+        &["filters", "validate"],
+    ] {
+        for (extra, warn) in [
+            (
+                vec!["--location", "CAC", "--location-mode", "ANY_MEETING"],
+                true,
+            ),
+            (
+                vec![
+                    "--location",
+                    "CAC",
+                    "--location-mode",
+                    "ALL_REQUIRED_MEETINGS",
+                ],
+                false,
+            ),
+            (vec!["--location", "CAC"], false),
+            (vec!["--location-mode", "any-meeting"], false),
+        ] {
+            let mut args = words.to_vec();
+            args.extend(["--term", "current", "--campus", "NB"]);
+            args.extend(extra);
+            let result = s.run(&args).await.document();
+            assert_eq!(
+                result["meta"]["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["code"] == "LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED"),
+                warn,
+                "{result}"
+            );
+        }
+    }
+    s.shutdown().await;
+}
+
+impl Served {
+    fn point_record_at(&mut self, url: &str) {
+        drop(self.lease.take());
+        let LocalInstanceClaim::Primary(mut lease) =
+            LocalInstanceClaim::acquire(&self.package.paths).unwrap()
+        else {
+            panic!("test lease")
+        };
+        lease.publish_browser_url(url).unwrap();
+        self.lease = Some(lease);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lost_committed_put_is_replayed_for_cleanup_or_reported_unverified() {
+    use std::sync::Mutex;
+    for recover in [true, false] {
+        let mut fixture = Seeded::new("lost-add-response").await;
+        let ids = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = ids.clone();
+        let peer = cli_peer::Peer::new(
+            fixture.served.authority.clone(),
+            move |line, body| {
+                if line.starts_with("PUT ") {
+                    let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    if !value["payload"]["policy"].is_null() {
+                        let mut ids = recorded.lock().unwrap();
+                        ids.push(value["payload"]["mutationId"].clone());
+                        return recover && ids.len() > 2;
+                    }
+                }
+                true
+            },
+            |_| panic!("unconfirmed preflight must not connect"),
+        );
+        fixture.served.point_record_at(&peer.url);
+        let key = fixture.section("10002");
+        let result = fixture
+            .run(&["watch", "wait", &key, "--remove-added", "--timeout", "5s"])
+            .await
+            .document();
+        let watch = &result["data"]["desiredWatch"];
+        {
+            let ids = ids.lock().unwrap();
+            assert!(ids.len() >= 3, "{result}");
+            assert!(ids.iter().all(|id| id == &ids[0]));
+        }
+        let authority = fixture
+            .served
+            .running
+            .prepared()
+            .desired_watch()
+            .read()
+            .unwrap();
+        let row = authority
+            .entries
+            .iter()
+            .find(|entry| entry.section.to_string() == key)
+            .unwrap();
+        if recover {
+            assert_eq!(watch["added"], json!([key]));
+            assert_eq!(watch["removed"], json!([key]));
+            assert!(watch["cleanupError"].is_null());
+            assert!(row.policy.is_none());
+            assert_eq!(row.revision, 2);
+        } else {
+            assert_eq!(watch["unverified"], json!([key]));
+            assert_eq!(watch["cleanupError"], "MUTATION_UNCONFIRMED");
+            assert!(row.policy.is_some());
+            assert_eq!(row.revision, 1);
+        }
+        drop(peer);
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn preflight_cancellation_after_the_authority_read_sends_no_put() {
+    use std::sync::atomic::AtomicBool;
+    let mut fixture = Seeded::new("cancel-before-put").await;
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = cancelled.clone();
+    let peer = cli_peer::Peer::new(
+        fixture.served.authority.clone(),
+        move |line, _| {
+            assert!(!line.starts_with("PUT "));
+            if line.starts_with("GET /api/v1/local/desired-watch ") {
+                seen.store(true, Ordering::Release);
+            }
+            true
+        },
+        |_| panic!("no upgrade after cancellation"),
+    );
+    fixture.served.point_record_at(&peer.url);
+    let cli = fixture.served.package.cli();
+    let (exit, out) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = bcsp_local_runtime::run_cli_with_cancellation(
+            [
+                "watch",
+                "wait",
+                "current/NB/10002",
+                "--remove-added",
+                "--no-start",
+            ]
+            .map(Into::into)
+            .to_vec(),
+            &cli,
+            &mut out,
+            &mut err,
+            &|| cancelled.load(Ordering::Acquire),
+        );
+        assert!(err.is_empty());
+        (exit, out)
+    })
+    .await
+    .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(exit, 8);
+    assert_eq!(doc["data"]["reason"], "INTERRUPTED");
+    assert!(
+        fixture
+            .served
+            .running
+            .prepared()
+            .desired_watch()
+            .read()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    drop(peer);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancellation_after_commit_reports_the_candidate_without_another_write() {
+    use std::sync::atomic::AtomicBool;
+    let mut s = Seeded::new("cancel-confirmed-add").await;
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let notified = flag.clone();
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        move |line, body| {
+            if line.starts_with("PUT ") {
+                assert!(
+                    !notified.swap(true, Ordering::AcqRel),
+                    "a second write followed cancellation"
+                );
+                assert!(
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap()["payload"]["policy"]
+                        .is_object()
+                );
+            }
+            true
+        },
+        |_| panic!("cancelled before upgrade"),
+    );
+    s.served.point_record_at(&peer.url);
+    let cli = s.served.package.cli();
+    let key = s.section("10002");
+    let arg = key.clone();
+    let (exit, doc) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = bcsp_local_runtime::run_cli_with_cancellation(
+            ["watch", "wait", &arg, "--remove-added", "--no-start"]
+                .map(Into::into)
+                .to_vec(),
+            &cli,
+            &mut out,
+            &mut err,
+            &|| flag.load(Ordering::Acquire),
+        );
+        (
+            code,
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit, 8, "{doc}");
+    assert_eq!(doc["data"]["desiredWatch"]["added"], json!([key]));
+    assert_eq!(doc["data"]["desiredWatch"]["unverified"], json!([key]));
+    assert!(doc["data"]["desiredWatch"]["cleanupError"].is_string());
+    drop(peer);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn lost_cleanup_receipts_leave_the_removed_key_unverified_in_the_result() {
+    check_lost_cleanup_after_open(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_open_observation_with_a_lost_delete_receipt_survives_the_output_limit() {
+    check_lost_cleanup_after_open(true).await;
+}
+
+async fn check_lost_cleanup_after_open(limited: bool) {
+    use tungstenite::Message;
+    let mut s = Seeded::new("lost-cleanup").await;
+    let key = s.section("10002");
+    let observation = s.observation("10002", 77, "OPEN");
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        move |line, body| {
+            !(line.starts_with("PUT ")
+                && serde_json::from_slice::<serde_json::Value>(body).unwrap()["payload"]["policy"]
+                    .is_null())
+        },
+        move |stream| {
+            let mut ws = cli_peer::accept_watch(stream);
+            let id = "00000000-0000-4000-8000-000000003404";
+            let event = json!({"protocolVersion":1,"messageId":id,"payload":{"type":"OPEN_OBSERVATION","fanout":{"contractVersion":1,"activeWatchId":id,"observation":observation}}});
+            ws.send(Message::text(event.to_string())).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        },
+    );
+    s.served.point_record_at(&peer.url);
+    let mut args = vec!["watch", "wait", &key, "--remove-added", "--timeout", "6s"];
+    if limited {
+        args.extend(["--max-bytes", "1024", "--pretty"]);
+    }
+    let run = s.run(&args).await;
+    let doc = if limited {
+        assert_eq!(run.exit, 4, "{}", run.stdout);
+        assert!(run.stderr.is_empty() && run.stdout.ends_with('\n') && run.stdout.len() <= 1024);
+        let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "OUTPUT_TOO_LARGE");
+        assert_eq!(doc["data"]["desiredWatch"]["unverifiedCount"], 1);
+        doc
+    } else {
+        let doc = succeeded(&run);
+        assert_eq!(doc["data"]["result"], "OPEN");
+        doc
+    };
+    let final_state = &doc["data"]["desiredWatch"];
+    assert_eq!(final_state["added"], json!([key]));
+    assert_eq!(final_state["unverified"], json!([key]));
+    assert!(final_state["cleanupError"].is_string());
+    assert_eq!(final_state["removed"], json!([]));
+    let authority = s.served.running.prepared().desired_watch().read().unwrap();
+    assert!(authority.entries[0].policy.is_none());
+    assert_eq!(authority.entries[0].revision, 2);
+    drop(peer);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn buffered_open_and_heartbeat_are_processed_before_a_slow_authority_read() {
+    use tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+    };
+    let mut fixture = Seeded::new("frame-before-http").await;
+    let key = fixture.section("10002");
+    succeeded(&fixture.run(&["watch", "add", &key]).await);
+    let reads = std::sync::Arc::new(AtomicU64::new(0));
+    let counter = reads.clone();
+    let observation = fixture.observation("10002", 91, "OPEN");
+    let peer = cli_peer::Peer::new(
+        fixture.served.authority.clone(),
+        move |line, _| {
+            if line.starts_with("GET /api/v1/local/desired-watch ")
+                && counter.fetch_add(1, Ordering::AcqRel) > 0
+            {
+                std::thread::sleep(Duration::from_millis(900));
+            }
+            true
+        },
+        move |stream| {
+            #[expect(
+                clippy::result_large_err,
+                reason = "the handshake callback uses tungstenite's HTTP error type"
+            )]
+            let upgrade = |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", "bcsp.v1".parse().unwrap());
+                Ok(response)
+            };
+            let mut ws = tungstenite::accept_hdr(stream, upgrade).unwrap();
+            let mut observation = serde_json::to_value(&observation).unwrap();
+            let now = OffsetDateTime::now_utc();
+            let stamp = &time::format_description::well_known::Rfc3339;
+            observation["observedAt"] = json!(now.format(stamp).unwrap());
+            observation["freshUntil"] = json!(
+                (now + time::Duration::milliseconds(330))
+                    .format(stamp)
+                    .unwrap()
+            );
+            let id = "00000000-0000-4000-8000-000000002344";
+            for payload in [
+                json!({"type":"PING","sequence":99}),
+                json!({"type":"OPEN_OBSERVATION","fanout":{"contractVersion":1,"activeWatchId":id,"observation":observation}}),
+            ] {
+                ws.write(Message::text(
+                    json!({"protocolVersion":1,"messageId":id,"payload":payload}).to_string(),
+                ))
+                .unwrap();
+            }
+            ws.flush().unwrap();
+            let ack: serde_json::Value =
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                ack["payload"],
+                json!({"type":"HEARTBEAT_ACK","sequence":99})
+            );
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        },
+    );
+    fixture.served.point_record_at(&peer.url);
+    let ran = fixture
+        .run(&[
+            "watch",
+            "wait",
+            &key,
+            "--no-add",
+            "--stream",
+            "--timeout",
+            "3s",
+        ])
+        .await;
+    assert_eq!(ran.exit, 0, "{}", ran.stdout);
+    let events = lines(&ran);
+    let open = events
+        .iter()
+        .find(|v| v["type"] == "OPEN_OBSERVATION")
+        .unwrap();
+    let final_open = &events.last().unwrap()["data"]["observation"];
+    for f in [
+        "state",
+        "freshUntil",
+        "observedAt",
+        "observationId",
+        "source",
+        "uncertainty",
+        "freshAtEvaluation",
+    ] {
+        assert!(open.get(f).is_some());
+        assert_eq!(open[f], final_open[f]);
+    }
+    assert_eq!(open["freshAtEvaluation"], true);
+    assert_eq!(
+        reads.load(Ordering::Acquire),
+        1,
+        "both frames precede the first recheck"
+    );
+    drop(peer);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_silent_watch_socket_starts_running_only_after_its_first_control_frame() {
+    use tungstenite::Message;
+    let mut s = Seeded::new("silent-coverage").await;
+    let key = s.section("10002");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    // Keep the real authority's four stamps current while the second client's
+    // socket is deliberately silent. Both connections use loopback.
+    let audience = s.background(&["watch", "events", "--timeout", "28s"]);
+    s.armed().await;
+    let open = s.observation("10002", 511, "OPEN");
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        |_, _| true,
+        move |stream| {
+            let mut ws = cli_peer::accept_watch(stream);
+            std::thread::sleep(Duration::from_secs(20));
+            ws.send(Message::Pong(Vec::new().into())).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            let id = "00000000-0000-4000-8000-000000006511";
+            ws.send(Message::text(json!({"protocolVersion":1,"messageId":id,"payload":{
+            "type":"OPEN_OBSERVATION","fanout":{"contractVersion":1,"activeWatchId":id,"observation":open}
+        }}).to_string())).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        },
+    );
+    s.served.point_record_at(&peer.url);
+    let run = s
+        .run(&[
+            "watch",
+            "wait",
+            &key,
+            "--no-add",
+            "--stream",
+            "--timeout",
+            "27s",
+        ])
+        .await;
+    assert_eq!(run.exit, 0, "{}", run.stdout);
+    let frames = lines(&run);
+    let states: Vec<_> = frames
+        .iter()
+        .filter(|e| e["type"] == "WATCH_STATE")
+        .collect();
+    assert_eq!(states.len(), 2, "{frames:?}");
+    assert_eq!(states[0]["state"], "NOT_RUNNING");
+    assert_eq!(states[0]["reason"], "NO_RECENT_SERVER_FRAME");
+    assert_eq!(states[1]["state"], "RUNNING");
+    let result = &frames.last().unwrap()["data"];
+    assert_eq!(result["result"], "OPEN");
+    let coverage = &result["coverage"];
+    assert!(
+        coverage["notRunningSeconds"].as_f64().unwrap() >= 20.0,
+        "{coverage}"
+    );
+    assert!(
+        coverage["runningSeconds"].as_f64().unwrap() > 0.0,
+        "{coverage}"
+    );
+    assert_eq!(coverage["reconnects"], 0);
+    drop(peer);
+    assert_eq!(audience.await.unwrap().exit, 0);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_target_stop_as_the_first_frame_never_reports_running() {
+    use bcsp_local_runtime::{DesiredWatchMutationV1, DesiredWatchOutcomeV1};
+    use std::sync::{Arc, OnceLock};
+    use tungstenite::Message;
+
+    let mut s = Seeded::new("silent-stop").await;
+    let key = s.section("10002");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    let audience = s.background(&["watch", "events", "--timeout", "28s"]);
+    s.armed().await;
+
+    let desired = s.served.running.prepared().desired_watch();
+    let reader = desired.clone();
+    let target: SectionKey = key.parse().unwrap();
+    let snapshot = Arc::new(OnceLock::new());
+    let checked = snapshot.clone();
+    let stopped_watch = snapshot.clone();
+    let reads = Arc::new(AtomicU64::new(0));
+    let count = reads.clone();
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        move |line, _| {
+            if line.starts_with("GET /api/v1/local/desired-watch ") {
+                match count.fetch_add(1, Ordering::AcqRel) {
+                    // The first GET is preflight. The second verifies the four stamps at 15 s.
+                    1 => {
+                        let state = reader.read().unwrap();
+                        let row = state
+                            .entries
+                            .iter()
+                            .find(|row| row.section == target)
+                            .unwrap();
+                        let stamp = row.materialized.as_ref().unwrap();
+                        assert_eq!(stamp.authority_generation, state.authority_generation);
+                        assert_eq!(stamp.revision, row.revision);
+                        assert_eq!(stamp.materialization_epoch, row.materialization_epoch);
+                        assert_eq!(Some(&stamp.policy), row.policy.as_ref());
+                        let remove = DesiredWatchMutationV1 {
+                            contract_version: 1,
+                            section: target.clone(),
+                            policy: None,
+                            based_on_revision: row.revision,
+                            authority_generation: state.authority_generation,
+                            mutation_id: "00000000-0000-4000-8000-000000009471".parse().unwrap(),
+                        };
+                        checked
+                            .set((Instant::now(), stamp.active_watch_id, remove))
+                            .unwrap();
+                    }
+                    // Keep the stop recheck observable inside its 350 ms request budget.
+                    2 => std::thread::sleep(Duration::from_millis(150)),
+                    _ => {}
+                }
+            }
+            true
+        },
+        move |stream| {
+            let mut ws = cli_peer::accept_watch(stream);
+            let connected = Instant::now();
+            std::thread::sleep(Duration::from_secs(20));
+            let (read_at, id, remove) = stopped_watch.get().expect("15 s stamp verification");
+            assert!(read_at.saturating_duration_since(connected) >= Duration::from_secs(14));
+            assert_eq!(
+                desired.submit(remove).unwrap().outcome,
+                DesiredWatchOutcomeV1::Committed
+            );
+            let frame = json!({
+                "protocolVersion": 1,
+                "messageId": "00000000-0000-4000-8000-000000009472",
+                "payload": {
+                    "type": "WATCH_STOPPED",
+                    "stopped": {
+                        "contractVersion": 1,
+                        "activeWatchId": id,
+                        "sectionKey": remove.section,
+                        "reason": "USER_REQUESTED",
+                        "stoppedAt": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
+                    }
+                }
+            });
+            ws.send(Message::text(frame.to_string())).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        },
+    );
+    s.served.point_record_at(&peer.url);
+    let run = s
+        .run(&[
+            "watch",
+            "wait",
+            &key,
+            "--no-add",
+            "--stream",
+            "--timeout",
+            "27s",
+        ])
+        .await;
+    drop(peer);
+    let audience = audience.await.unwrap();
+    s.shutdown().await;
+
+    assert_eq!(audience.exit, 0);
+    assert_eq!(run.exit, 8, "{}", run.stdout);
+    let frames = lines(&run);
+    assert!(frames.iter().any(|e| e["type"] == "WATCH_STATE"
+        && e["state"] == "NOT_RUNNING"
+        && e["reason"] == "NO_RECENT_SERVER_FRAME"));
+    let event = frames
+        .iter()
+        .find(|e| e["type"] == "WATCH_STOPPED")
+        .unwrap();
+    let (_, id, removal) = snapshot.get().unwrap();
+    assert_eq!(event["stopped"]["activeWatchId"], json!(id));
+    assert_eq!(event["stopped"]["sectionKey"], json!(removal.section));
+    assert!(
+        !frames
+            .iter()
+            .any(|e| e["type"] == "WATCH_STATE" && e["state"] == "RUNNING"),
+        "{frames:?}"
+    );
+    let result = frames.last().unwrap();
+    assert_eq!(result["error"]["code"], "WAIT_INTERRUPTED");
+    assert_eq!(result["data"]["reason"], "WATCH_REMOVED");
+    assert_eq!(
+        result["data"]["coverage"]["runningSeconds"].as_f64(),
+        Some(0.0)
+    );
+    assert!(reads.load(Ordering::Acquire) >= 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stopped_target_cannot_be_satisfied_by_the_next_buffered_open() {
+    use tungstenite::Message;
+    let mut s = Seeded::new("stop-before-open").await;
+    let key = s.section("10002");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    let reads = std::sync::Arc::new(AtomicU64::new(0));
+    let counter = reads.clone();
+    let open = s.observation("10002", 93, "OPEN");
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        move |line, _| {
+            if line.starts_with("GET /api/v1/local/desired-watch ")
+                && counter.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // Also cover the retry window after an inconclusive stop check.
+                std::thread::sleep(Duration::from_millis(650));
+            }
+            true
+        },
+        move |stream| {
+            let mut ws = cli_peer::accept_watch(stream);
+            let id = "00000000-0000-4000-8000-000000003711";
+            let stopped = json!({"type":"WATCH_STOPPED","stopped":{"contractVersion":1,"activeWatchId":id,
+            "sectionKey":open.section_key(),"reason":"UNSUPPORTED_TARGET","stoppedAt":"2026-01-01T00:00:00Z"}});
+            let observation = json!({"type":"OPEN_OBSERVATION","fanout":{"contractVersion":1,"activeWatchId":id,"observation":open}});
+            for event in [stopped, observation] {
+                ws.write(Message::text(
+                    json!({"protocolVersion":1,"messageId":id,"payload":event}).to_string(),
+                ))
+                .unwrap();
+            }
+            ws.flush().unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        },
+    );
+    s.served.point_record_at(&peer.url);
+    let doc = failed(
+        &s.run(&["watch", "wait", &key, "--no-add", "--timeout", "5s"])
+            .await,
+        8,
+        "WAIT_INTERRUPTED",
+    );
+    assert_eq!(doc["data"]["reason"], "NOT_WATCHABLE");
+    assert!(reads.load(Ordering::SeqCst) >= 3);
+    drop(peer);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn continuous_frames_still_revalidate_the_authority_at_fifteen_seconds() {
+    use tungstenite::Message;
+    let mut s = Seeded::new("busy-recheck").await;
+    let key = s.section("10002");
+    succeeded(&s.run(&["watch", "add", &key]).await);
+    let reads = std::sync::Arc::new(AtomicU64::new(0));
+    let count = reads.clone();
+    let (send, first_check) = tokio::sync::oneshot::channel();
+    let send = std::sync::Mutex::new(Some(send));
+    let closed = s.observation("10002", 97, "CLOSED");
+    let peer = cli_peer::Peer::new(
+        s.served.authority.clone(),
+        move |line, _| {
+            if line.starts_with("GET /api/v1/local/desired-watch ")
+                && count.fetch_add(1, Ordering::AcqRel) == 1
+            {
+                let _ = send.lock().unwrap().take().unwrap().send(Instant::now());
+            }
+            true
+        },
+        move |stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(32)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(25)))
+                .unwrap();
+            let mut ws = cli_peer::accept_watch(stream);
+            let id = "00000000-0000-4000-8000-000000004542";
+            let frame = Message::text(
+                json!({"protocolVersion":1,"messageId":id,"payload":{"type":"OPEN_OBSERVATION",
+            "fanout":{"contractVersion":1,"activeWatchId":id,"observation":closed}}})
+                .to_string(),
+            );
+            for _ in 0..800 {
+                // The listener may close while the peer is filling its send buffer.
+                if ws.write(frame.clone()).is_err() {
+                    return;
+                }
+            }
+            if ws.flush().is_ok() {
+                let _ = ws.read();
+            }
+        },
+    );
+    s.served.point_record_at(&peer.url);
+    struct Paced {
+        observations: usize,
+        document: serde_json::Value,
+    }
+    impl Write for Paced {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let event: serde_json::Value = serde_json::from_slice(bytes)?;
+            if event["type"] == "OPEN_OBSERVATION" {
+                self.observations += 1;
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            if event.get("cliContract").is_some() {
+                self.document = event;
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let cli = s.served.package.cli();
+    let arg = key.clone();
+    let wait = tokio::task::spawn_blocking(move || {
+        let mut out = Paced {
+            observations: 0,
+            document: serde_json::Value::Null,
+        };
+        let code = run_cli_with(
+            [
+                "watch",
+                "wait",
+                &arg,
+                "--no-add",
+                "--stream",
+                "--timeout",
+                "26s",
+                "--no-start",
+            ]
+            .map(Into::into)
+            .to_vec(),
+            &cli,
+            &mut out,
+            &mut Vec::new(),
+        );
+        (code, out)
+    });
+    let verified = tokio::time::timeout(Duration::from_secs(5), first_check)
+        .await
+        .expect("first busy-channel check")
+        .unwrap();
+    let authority = s.served.running.prepared().desired_watch();
+    let state = authority.read().unwrap();
+    let row = &state.entries[0];
+    let mutation = bcsp_local_runtime::DesiredWatchMutationV1 {
+        contract_version: 1,
+        section: row.section.clone(),
+        policy: None,
+        based_on_revision: row.revision,
+        authority_generation: state.authority_generation,
+        mutation_id: "00000000-0000-4000-8000-000000004548".parse().unwrap(),
+    };
+    authority.submit(&mutation).unwrap();
+    drop(authority);
+    let (exit, out) = wait.await.unwrap();
+    assert_eq!(exit, 8, "{}", out.document);
+    assert_eq!(out.document["data"]["reason"], "WATCH_REMOVED");
+    assert!(reads.load(Ordering::Acquire) >= 3);
+    assert!(out.observations > 32);
+    assert!(verified.elapsed() >= Duration::from_secs(14));
+    drop(peer);
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_writer_panic_after_a_committed_addition_closes_the_socket_and_cleans_up() {
+    let s = Seeded::new("panic-cleanup").await;
+    let key = s.section("10002");
+    let cli = s.served.package.cli();
+    let k = key.clone();
+    let coordinator = s.served.running.prepared().desired_watch();
+    let (code, after) = tokio::task::spawn_blocking(move || {
+        struct Fail<F> {
+            check: F,
+            panicked: bool,
+            after: usize,
+        }
+        impl<F: Fn()> Write for Fail<F> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.panicked {
+                    self.after += 1;
+                    return Ok(bytes.len());
+                }
+                let event: serde_json::Value = serde_json::from_slice(bytes)?;
+                if event["type"] == "START_RESULT" || event["type"] == "WATCH_STATE" {
+                    (self.check)();
+                    self.panicked = true;
+                    panic!("injected stream writer panic");
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Fail {
+            check: || {
+                assert!(
+                    coordinator
+                        .read()
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .any(|e| e.section.to_string() == k && e.policy.is_some())
+                )
+            },
+            panicked: false,
+            after: 0,
+        };
+        let code = run_cli_with(
+            [
+                "watch",
+                "wait",
+                &k,
+                "--remove-added",
+                "--stream",
+                "--timeout",
+                "8s",
+                "--no-start",
+            ]
+            .map(Into::into)
+            .to_vec(),
+            &cli,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert!(out.panicked);
+        (code, out.after)
+    })
+    .await
+    .unwrap();
+    assert_eq!((code, after), (1, 0));
+    let state = s.served.running.prepared().desired_watch().read().unwrap();
+    let row = state
+        .entries
+        .iter()
+        .find(|row| row.section.to_string() == key)
+        .unwrap();
+    assert!(row.policy.is_none());
+    assert_eq!(row.revision, 2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while s
+            .served
+            .running
+            .prepared()
+            .watch_socket()
+            .audience_connection_count()
+            != 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.shutdown().await;
 }

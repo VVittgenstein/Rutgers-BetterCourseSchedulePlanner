@@ -467,7 +467,7 @@ describe('RC3 unified Course workspace controller', () => {
       contractVersion: 3,
       field: request.field,
       options: [],
-      targetVersions: [],
+      targetVersions: request.campuses.map((campus) => ({ target: { campus, term: request.term }, contentVersion: 1 })),
       truncated: false,
     }));
     const runtime = productRuntime({ filterOptions, searchCourses });
@@ -562,7 +562,7 @@ describe('RC3 unified Course workspace controller', () => {
         : request.field === 'INSTRUCTOR'
           ? [{ value: 'Ada Lovelace', label: 'Ada Lovelace' }]
           : [],
-      targetVersions: [],
+      targetVersions: request.campuses.map((campus) => ({ target: { campus, term: request.term }, contentVersion: 1 })),
       truncated: false,
     }));
     renderWorkspace(productRuntime({ filterOptions, searchCourses }));
@@ -592,8 +592,7 @@ describe('RC3 unified Course workspace controller', () => {
 
   it('keeps Section constraints inside Course search and never calls the legacy Section endpoint', async () => {
     const searchCourses = vi.fn<ProductApiPort['searchCourses']>().mockResolvedValue(emptyCourses);
-    const searchSections = vi.fn<ProductApiPort['searchSections']>();
-    renderWorkspace(productRuntime({ searchCourses, searchSections }));
+    renderWorkspace(productRuntime({ searchCourses }));
     applyNewBrunswick();
     fireEvent.change(screen.getByLabelText('Section indexes'), { target: { value: '12345' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add Section indexes' }));
@@ -601,10 +600,8 @@ describe('RC3 unified Course workspace controller', () => {
 
     await waitFor(() => expect(mainSearches(searchCourses)).toHaveLength(1));
     expect(mainSearches(searchCourses)[0]?.filters.values.sectionIndexes).toEqual(['12345']);
-    expect(searchSections).not.toHaveBeenCalled();
     await diagnosisSettled(document.body);
     expect(probeSearches(searchCourses).every((request) => request.page.pageSize === 1)).toBe(true);
-    expect(searchSections).not.toHaveBeenCalled();
   });
 
   it('keeps an invalid Section index local, identifies its row, and focuses its control', async () => {
@@ -694,7 +691,7 @@ describe('stored scope restore on load', () => {
   it('restores a stored ready scope on load without Apply or revalidation', async () => {
     const validateDynamicFilters = vi.fn<ProductApiPort['validateDynamicFilters']>();
     const filterOptions = vi.fn<ProductApiPort['filterOptions']>().mockImplementation(async (request) => ({
-      contractVersion: 3, field: request.field, options: [], targetVersions: [], truncated: false,
+      contractVersion: 3, field: request.field, options: [], targetVersions: request.campuses.map((campus) => ({ target: { campus, term: request.term }, contentVersion: 1 })), truncated: false,
     }));
     const searchCourses = vi.fn<ProductApiPort['searchCourses']>().mockResolvedValue(emptyCourses);
     const onFiltersChange = vi.fn();
@@ -922,7 +919,7 @@ describe('stored scope restore on load', () => {
       runtime: productRuntime({ searchCourses }),
     }));
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-    const alert = await screen.findByRole('alert');
+    const alert = await within(screen.getByRole('region', { name: 'Results' })).findByRole('alert');
     expect(alert.textContent).toContain('Keyword match: retired-token');
     expect(alert.textContent).toContain('Subject: 198');
     expect(alert.textContent).not.toContain('FLT-');
@@ -932,7 +929,7 @@ describe('stored scope restore on load', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() => expect(mainSearches(searchCourses)).toHaveLength(2));
-    const named = await screen.findByRole('alert');
+    const named = await within(screen.getByRole('region', { name: 'Results' })).findByRole('alert');
     expect(named.textContent).toContain('Keyword match: retired-token');
     expect(named.textContent).not.toContain('Subject');
   });

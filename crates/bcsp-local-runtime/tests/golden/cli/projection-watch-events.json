@@ -1,0 +1,6 @@
+{
+  "events": "<event-count>",
+  "reconnects": 0,
+  "result": "COMPLETED",
+  "waitedSeconds": "<seconds>"
+}

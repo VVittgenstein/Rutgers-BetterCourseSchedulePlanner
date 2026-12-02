@@ -4,7 +4,7 @@ import { useBcspI18n } from '../../shared/i18n/runtime';
 import {
   localMessage,
   type LocalInterpolation,
-  type LocalMessageKey,
+  type LocalTranslationKey,
 } from './catalog';
 
 export function useLocalI18n() {
@@ -13,7 +13,7 @@ export function useLocalI18n() {
     formatDate: shared.formatDate,
     formatNumber: shared.formatNumber,
     locale: shared.locale,
-    t: (key: LocalMessageKey, values?: LocalInterpolation) =>
+    t: (key: LocalTranslationKey, values?: LocalInterpolation) =>
       localMessage(shared.locale, key, values),
   }), [shared]);
 }

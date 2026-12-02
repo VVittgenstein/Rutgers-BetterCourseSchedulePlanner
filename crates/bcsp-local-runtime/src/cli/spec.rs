@@ -31,6 +31,21 @@ pub(crate) enum CommandId {
     SectionsSearch,
     SectionsShow,
     OpenStatus,
+    WatchList,
+    WatchAdd,
+    WatchRemove,
+    WatchWait,
+    TermsPull,
+    History,
+    FiltersValidate,
+    FiltersSchema,
+    OpenTarget,
+    WatchEvents,
+    WatchAck,
+    WatchDismiss,
+    WatchResume,
+    WatchResetAudible,
+    SettingsGet,
 }
 
 /// How the value of an option or positional argument is read.
@@ -53,6 +68,8 @@ pub(crate) enum ValueKind {
     /// Text that is not empty and holds no control character. The contract
     /// type it becomes checks it further before anything is sent.
     Text,
+    Uuid,
+    DurationOrUnlimited,
     /// A term ID such as 92026, `current` or `next`, or a season and year
     /// such as `fall-2026`.
     Term,
@@ -105,6 +122,8 @@ impl ValueKind {
             Self::CommandWords => "command",
             Self::Text => "text",
             Self::Term => "term",
+            Self::Uuid => "uuid",
+            Self::DurationOrUnlimited => "duration-or-unlimited",
             Self::Campus => "campus",
             Self::SectionKey => "section-key",
             Self::CourseKey => "course-key",
@@ -160,6 +179,7 @@ pub(crate) struct PositionalSpec {
 pub(crate) enum OutputFormat {
     /// One JSON document and a line feed.
     Json,
+    JsonLines,
     /// Plain text; `help` only.
     Text,
     /// Nothing that is part of the interface; `serve` only.
@@ -170,6 +190,7 @@ impl OutputFormat {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Json => "json",
+            Self::JsonLines => "json-lines",
             Self::Text => "text",
             Self::Console => "console",
         }
@@ -202,6 +223,18 @@ impl std::fmt::Debug for CommandSpec {
 }
 
 impl CommandSpec {
+    pub(crate) fn constraints(&self) -> &'static [&'static str] {
+        match self.id {
+            CommandId::WatchAck => &[
+                "Use --all alone or supply KEY and --episode UUID together. --watch-id applies only to the single-episode form.",
+            ],
+            CommandId::ServiceStatus => &[
+                "Every --campus requires --term. Supplying only --term expands its offered or ready campuses.",
+            ],
+            _ => &[],
+        }
+    }
+
     /// The command as it is written, such as `instance start`.
     pub(crate) fn path(&self) -> String {
         self.words.join(" ")
@@ -422,9 +455,7 @@ pub(crate) static GLOBAL_OPTIONS: &[OptionSpec] = &[
         min: Some("1024"),
         max: Some("67108864"),
         filter_field: None,
-        description: "The largest JSON document the command writes. A longer list loses whole \
-                      items from its end and says so in truncated; any other longer result fails \
-                      with OUTPUT_TOO_LARGE.",
+        description: "Maximum bytes including LF for each JSON Lines event and the final success or error envelope. Lists and timeout sections lose whole items and report truncated. An indivisible oversized result returns OUTPUT_TOO_LARGE.",
     },
     OptionSpec {
         name: "--pretty",
@@ -491,7 +522,7 @@ const fn option(
 const TERM_TEXT: &str = "The term: a term ID such as 92026, current or next as the instance's term \
                          window names them, or a season and year such as fall-2026. The instance \
                          prepares the course data of the current and the next term by itself; \
-                         another term of its window has data only once it is pulled in the page \
+                         another term of its window can be requested with RBCSP.exe terms pull <TERM> \
                          (TERM_NOT_PULLED until then).";
 
 const TERM_FILTER: OptionSpec = OptionSpec {
@@ -775,6 +806,25 @@ const LOCATION_FILTER: OptionSpec = OptionSpec {
     )
 };
 
+const LOCATION_MODE: OptionSpec = OptionSpec {
+    default: Some("any-meeting"),
+    ..option(
+        "--location-mode",
+        Some("MODE"),
+        ValueKind::Enum(&[
+            EnumValue {
+                name: "any-meeting",
+                aliases: &["ANY_MEETING"],
+            },
+            EnumValue {
+                name: "all-required-meetings",
+                aliases: &["ALL_REQUIRED_MEETINGS"],
+            },
+        ]),
+        "Sets meetingLocations.mode in the request. The current local query engine matches locations across all required in-person meetings for both modes. Explicit any-meeting with --location returns LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED.",
+    )
+};
+
 const EXAM_FILTER: OptionSpec = OptionSpec {
     repeatable: true,
     filter_field: Some(FilterFieldId::SectionExam),
@@ -937,6 +987,7 @@ const COURSE_SEARCH_OPTIONS: &[OptionSpec] = &[
     INSTRUCTOR_FILTER,
     AVAILABLE_FILTER,
     LOCATION_FILTER,
+    LOCATION_MODE,
     EXAM_FILTER,
     PERMISSION_FILTER,
     INCLUDE_INCOMPLETE,
@@ -980,6 +1031,7 @@ const SECTION_SEARCH_OPTIONS: &[OptionSpec] = &[
     INSTRUCTOR_FILTER,
     AVAILABLE_FILTER,
     LOCATION_FILTER,
+    LOCATION_MODE,
     EXAM_FILTER,
     PERMISSION_FILTER,
     INCLUDE_INCOMPLETE,
@@ -1052,7 +1104,7 @@ const CATALOG_CHECK_TEXT: &str = "The instance first checks the term and campuse
                                   INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or \
                                   campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after \
                                   --wait-ready for one whose course data is still being prepared, \
-                                  TERM_NOT_PULLED (exit 4) for a term not pulled in the page, and \
+                                  TERM_NOT_PULLED (exit 4) for a term awaiting terms pull, and \
                                   DISCOVERY_NOT_READY (exit 6) before its first listing of \
                                   terms. A list is never given for a campus whose data is not \
                                   ready.";
@@ -1060,6 +1112,111 @@ const CATALOG_CHECK_TEXT: &str = "The instance first checks the term and campuse
 const CATALOG_CHECK_ROUTE: &str = "POST /api/v1/query/validate-dynamic-filters with the term and \
                                    campuses alone, which the instance checks as it checks a \
                                    search's";
+
+const LOCAL_READ_ERRORS: &[ErrorCode] = &[
+    USAGE,
+    NOT_RUNNING,
+    START_FAILED,
+    START_TIMEOUT,
+    UNREACHABLE,
+    EXITED,
+    HOST_REFUSED,
+    MALFORMED,
+    TOO_LARGE,
+    INTERNAL,
+    ErrorCode::Local(LocalApiErrorCode::StorageBusy),
+    ErrorCode::Local(LocalApiErrorCode::InternalError),
+];
+const WATCH_EDIT_ERRORS: &[ErrorCode] = &[
+    ErrorCode::Cli(CliErrorCode::PackageUnverified),
+    USAGE,
+    NOT_RUNNING,
+    START_FAILED,
+    START_TIMEOUT,
+    UNREACHABLE,
+    EXITED,
+    HOST_REFUSED,
+    MALFORMED,
+    TOO_LARGE,
+    INTERNAL,
+    ErrorCode::Local(LocalApiErrorCode::StorageBusy),
+    ErrorCode::Local(LocalApiErrorCode::InternalError),
+    ErrorCode::Local(LocalApiErrorCode::InvalidLocalState),
+    ErrorCode::Local(LocalApiErrorCode::StorageFull),
+    ErrorCode::Cli(CliErrorCode::StaleGeneration),
+    ErrorCode::Cli(CliErrorCode::StaleRevision),
+    ErrorCode::Cli(CliErrorCode::AuthorityFull),
+    ErrorCode::Cli(CliErrorCode::LimitExceeded),
+    ErrorCode::Cli(CliErrorCode::MutationIdConflict),
+];
+const WATCH_WAIT_ERRORS: &[ErrorCode] = &[
+    ErrorCode::Cli(CliErrorCode::PackageUnverified),
+    USAGE,
+    NOT_RUNNING,
+    START_FAILED,
+    START_TIMEOUT,
+    UNREACHABLE,
+    EXITED,
+    HOST_REFUSED,
+    MALFORMED,
+    TOO_LARGE,
+    INTERNAL,
+    ErrorCode::Local(LocalApiErrorCode::StorageBusy),
+    ErrorCode::Local(LocalApiErrorCode::InternalError),
+    ErrorCode::Local(LocalApiErrorCode::InvalidLocalState),
+    ErrorCode::Local(LocalApiErrorCode::StorageFull),
+    ErrorCode::Cli(CliErrorCode::StaleGeneration),
+    ErrorCode::Cli(CliErrorCode::StaleRevision),
+    ErrorCode::Cli(CliErrorCode::AuthorityFull),
+    ErrorCode::Cli(CliErrorCode::LimitExceeded),
+    ErrorCode::Cli(CliErrorCode::MutationIdConflict),
+    INVALID_FILTER,
+    NOT_READY,
+    NOT_PULLED,
+    NOT_OFFERED,
+    DISCOVERY,
+    CATALOG_NOT_READY,
+    UNAVAILABLE,
+    SERVER_FAILED,
+    ErrorCode::Cli(CliErrorCode::SectionsNotFound),
+    ErrorCode::Cli(CliErrorCode::NotWatchable),
+    ErrorCode::Cli(CliErrorCode::NotInWatchList),
+    ErrorCode::Cli(CliErrorCode::WaitTimeout),
+    ErrorCode::Cli(CliErrorCode::WaitInterrupted),
+];
+const WATCH_EVENT_ERRORS: &[ErrorCode] = &[
+    USAGE,
+    NOT_RUNNING,
+    START_FAILED,
+    START_TIMEOUT,
+    UNREACHABLE,
+    EXITED,
+    HOST_REFUSED,
+    MALFORMED,
+    TOO_LARGE,
+    INTERNAL,
+    ErrorCode::Cli(CliErrorCode::WaitInterrupted),
+];
+const WATCH_CONTROL_ERRORS: &[ErrorCode] = &[
+    ErrorCode::Cli(CliErrorCode::PackageUnverified),
+    ErrorCode::Cli(CliErrorCode::ReceiptsUnsupported),
+    USAGE,
+    NOT_RUNNING,
+    START_FAILED,
+    START_TIMEOUT,
+    UNREACHABLE,
+    EXITED,
+    HOST_REFUSED,
+    MALFORMED,
+    TOO_LARGE,
+    INTERNAL,
+    ErrorCode::Local(LocalApiErrorCode::StorageBusy),
+    ErrorCode::Local(LocalApiErrorCode::InternalError),
+    ErrorCode::Cli(CliErrorCode::WatchNotActive),
+    ErrorCode::Cli(CliErrorCode::EpisodeActionRejected),
+    ErrorCode::Cli(CliErrorCode::WatchTargetNotFound),
+    ErrorCode::Cli(CliErrorCode::WaitInterrupted),
+];
 
 /// The error codes of `courses search` and `sections search`.
 const SEARCH_ERRORS: &[ErrorCode] = &[
@@ -1104,6 +1261,178 @@ const CATALOG_ERRORS: &[ErrorCode] = &[
     TOO_LARGE,
     MALFORMED,
     INTERNAL,
+];
+
+const KEY: PositionalSpec = PositionalSpec {
+    name: "KEY",
+    kind: ValueKind::SectionKey,
+    required: true,
+    repeatable: false,
+    description: SECTION_KEY_TEXT,
+};
+const KEYS: PositionalSpec = PositionalSpec {
+    repeatable: true,
+    ..KEY
+};
+const OPTIONAL_KEY: PositionalSpec = PositionalSpec {
+    required: false,
+    ..KEY
+};
+const TERM_POS: PositionalSpec = PositionalSpec {
+    name: "TERM",
+    kind: ValueKind::Term,
+    required: true,
+    repeatable: false,
+    description: TERM_TEXT,
+};
+const ONE_CAMPUS: OptionSpec = OptionSpec {
+    required: true,
+    ..option(
+        "--campus",
+        Some("CAMPUS"),
+        ValueKind::Campus,
+        "One product campus.",
+    )
+};
+const MODE: OptionSpec = OptionSpec {
+    default: Some("one-shot"),
+    ..option(
+        "--mode",
+        Some("MODE"),
+        ValueKind::Enum(&[
+            EnumValue {
+                name: "one-shot",
+                aliases: &["ONE_SHOT"],
+            },
+            EnumValue::plain("continuous"),
+        ]),
+        "Notification mode for each section.",
+    )
+};
+const MAX_AUDIBLE: OptionSpec = OptionSpec {
+    default: Some("3"),
+    min: Some("1"),
+    max: Some("9007199254740991"),
+    ..option(
+        "--max-audible",
+        Some("N"),
+        ValueKind::Integer,
+        "Maximum number of audible starts.",
+    )
+};
+const CONTINUOUS_DURATION: OptionSpec = OptionSpec {
+    default: Some("10m"),
+    ..option(
+        "--continuous-duration",
+        Some("DURATION|unlimited"),
+        ValueKind::DurationOrUnlimited,
+        "Duration of a continuous alert.",
+    )
+};
+const MAX_AGE: OptionSpec = OptionSpec {
+    default: Some("60s"),
+    ..option(
+        "--max-age",
+        Some("DURATION"),
+        ValueKind::Duration,
+        "Maximum age of OPEN evidence accepted at the start.",
+    )
+};
+const MAX_RECONNECTS: OptionSpec = OptionSpec {
+    default: Some("3"),
+    ..option(
+        "--max-reconnects",
+        Some("N"),
+        ValueKind::Integer,
+        "Maximum number of reconnection attempts.",
+    )
+};
+const SECTIONS: OptionSpec = OptionSpec {
+    repeatable: true,
+    ..option(
+        "--section",
+        Some("KEY"),
+        ValueKind::SectionKey,
+        "Only emit events for these section keys. Accepts multiple keys.",
+    )
+};
+const EPISODE: OptionSpec = option(
+    "--episode",
+    Some("UUID"),
+    ValueKind::Uuid,
+    "Episode identifier from watch events.",
+);
+const REQUIRED_EPISODE: OptionSpec = OptionSpec {
+    required: true,
+    ..EPISODE
+};
+const ALERT: OptionSpec = OptionSpec {
+    required: true,
+    ..option(
+        "--alert",
+        Some("UUID"),
+        ValueKind::Uuid,
+        "Alert identifier from watch events.",
+    )
+};
+const WATCH_ID: OptionSpec = option(
+    "--watch-id",
+    Some("UUID"),
+    ValueKind::Uuid,
+    "Active watch identifier. Defaults to the current materialized watch.",
+);
+const INCLUDE_REMOVED: OptionSpec = option(
+    "--include-removed",
+    None,
+    ValueKind::Flag,
+    "Include records with a null policy.",
+);
+const STREAM: OptionSpec = option(
+    "--stream",
+    None,
+    ValueKind::Flag,
+    "Write process events as JSON Lines.",
+);
+const NO_ADD: OptionSpec = option(
+    "--no-add",
+    None,
+    ValueKind::Flag,
+    "Require every section to have a saved watch policy.",
+);
+const REMOVE_ADDED: OptionSpec = option(
+    "--remove-added",
+    None,
+    ValueKind::Flag,
+    "Remove watches added by this wait if their revisions still match. Cancellation (Ctrl+C) stops further persistent writes. Check desiredWatch.unverified and cleanupError with RBCSP.exe watch list.",
+);
+const ALL_EPISODES: OptionSpec = option(
+    "--all",
+    None,
+    ValueKind::Flag,
+    "Acknowledge all active continuous episodes.",
+);
+const VALIDATION_OPTIONS: &[OptionSpec] = &[
+    TERM_FILTER,
+    CAMPUS_FILTER,
+    SUBJECT_FILTER,
+    KEYWORD_FILTER,
+    NUMBER_BAND_FILTER,
+    LEVEL_FILTER,
+    CREDITS_FILTER,
+    CORE_FILTER,
+    CORE_MODE,
+    PREREQUISITE_FILTER,
+    INDEX_FILTER,
+    OPEN_STATUS_FILTER,
+    MODALITY_FILTER,
+    SYNC_FILTER,
+    INSTRUCTOR_FILTER,
+    AVAILABLE_FILTER,
+    LOCATION_FILTER,
+    LOCATION_MODE,
+    EXAM_FILTER,
+    PERMISSION_FILTER,
+    INCLUDE_INCOMPLETE,
 ];
 
 static COMMANDS: &[CommandSpec] = &[
@@ -1199,9 +1528,7 @@ static COMMANDS: &[CommandSpec] = &[
         description: &[
             "Reads data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and \
              asks the instance at the address it names about itself. Nothing is started and no \
-             data folder is created. The instance is not checked further to belong to this \
-             package: a record left by an instance that was ended abnormally can name a port \
-             another RBCSP package's instance took later.",
+             data folder is created. The installation digest is checked against the canonical package directory. A record pointing to another package reports FOREIGN_PACKAGE. Older instances without this digest serve compatible reads with an INSTANCE_RELEASE_MISMATCH warning.",
             "A running instance is reported with its mode (BROWSER when a person started it, \
              HEADLESS when it was started for a client), whether it is exiting, its process ID, \
              start time, open pages and watch connections, and, for a headless instance, the \
@@ -1211,7 +1538,7 @@ static COMMANDS: &[CommandSpec] = &[
             "When none is running, lockRecord says what the record holds: ABSENT, no record; \
              EMPTY, an instance has taken the package and is still starting, or one ended before \
              it wrote its address; INVALID, not an address an instance writes; UNHEALTHY, an \
-             address where no instance answers.",
+             address where no instance answers. FOREIGN_PACKAGE identifies an address served by a different installation.",
         ],
         positionals: &[],
         options: &[],
@@ -1219,7 +1546,7 @@ static COMMANDS: &[CommandSpec] = &[
         output_format: OutputFormat::Json,
         output: "Running: data {running: true, origin, mode, lifecycle, release, pid, startedAt, \
                  pages, watchConnections, idleExit, unknownFields}. Not running: data {running: \
-                 false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY}. Both exit 0.",
+                 false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY|FOREIGN_PACKAGE}. Both exit 0.",
         maps_to: &[
             "data\\rbcsp.instance.lock, read without locking it",
             "GET /api/v1/local/instance",
@@ -1282,6 +1609,7 @@ static COMMANDS: &[CommandSpec] = &[
             "RBCSP.exe instance start --idle-exit 30m --start-timeout 90s",
         ],
         error_codes: &[
+            ErrorCode::Cli(CliErrorCode::PackageUnverified),
             ErrorCode::Cli(CliErrorCode::UsageError),
             ErrorCode::Cli(CliErrorCode::InstanceStartFailed),
             ErrorCode::Cli(CliErrorCode::InstanceStartTimeout),
@@ -1350,6 +1678,7 @@ static COMMANDS: &[CommandSpec] = &[
             "RBCSP.exe instance stop --force --wait 30s",
         ],
         error_codes: &[
+            ErrorCode::Cli(CliErrorCode::PackageUnverified),
             ErrorCode::Cli(CliErrorCode::UsageError),
             ErrorCode::Cli(CliErrorCode::InstanceInUse),
             ErrorCode::Cli(CliErrorCode::InstanceStopTimeout),
@@ -1440,12 +1769,18 @@ static COMMANDS: &[CommandSpec] = &[
             "After it, a command on a target that is not usable waits for --wait-ready and ends \
              with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms \
              whose autoManaged is true, the current and the next; a target of another term of \
-             the window is usable only once the term is pulled in the page, and while nothing is \
+             the window is usable only after the term is pulled, and while nothing is \
              downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a \
              term ID as a season and year, such as Fall 2026 for 92026.",
         ],
         positionals: &[],
-        options: &[],
+        options: &[
+            OptionSpec {
+                required: false,
+                ..TERM_OPTION
+            },
+            CAMPUS_LIST,
+        ],
         global_options: QUERY_OPTIONS,
         output_format: OutputFormat::Json,
         output: "Summary: data {observedAt, level, discovery: {availability, lastSuccessAt, \
@@ -1455,8 +1790,13 @@ static COMMANDS: &[CommandSpec] = &[
                  stage, lastCompleteAt, nextRetryAt, errorCode}], issues: [{component, target, \
                  code, severity, recovery, retryAt}]}; a target is written TERM/CAMPUS. Full: \
                  the instance's ServiceStatusV2 unchanged.",
-        maps_to: &["GET /api/v1/service/status, without activeTerm and activeCampus"],
+        maps_to: &[
+            "POST /api/v1/catalog/discovery to expand --term when --campus is omitted",
+            "With --term, authenticated GET with activeTerm and one activeCampus per requested or offered campus.",
+            "GET /api/v1/service/status, without activeTerm and activeCampus",
+        ],
         examples: &[
+            "RBCSP.exe service status --term current --campus NB",
             "RBCSP.exe service status",
             "RBCSP.exe service status --view full --pretty",
         ],
@@ -1468,6 +1808,10 @@ static COMMANDS: &[CommandSpec] = &[
             UNREACHABLE,
             EXITED,
             HOST_REFUSED,
+            INVALID_FILTER,
+            DISCOVERY,
+            NOT_OFFERED,
+            UNAVAILABLE,
             TOO_LARGE,
             MALFORMED,
             INTERNAL,
@@ -1804,10 +2148,7 @@ static COMMANDS: &[CommandSpec] = &[
             "A key the course data does not contain is listed in notFound; when no key is \
              found the command ends with SECTIONS_NOT_FOUND, exit 5. Each answered request also \
              asks the instance to keep refreshing the term and campus for the next two minutes.",
-            "One request takes about a second against a full database and holds the instance's \
-             storage while it runs, so repeating this command in a tight loop slows the page and \
-             every other command. Waiting for a seat belongs to the watch commands of a later \
-             phase.",
+            "Use RBCSP.exe watch wait to wait for a seat to open instead of polling open status.",
         ],
         positionals: &[PositionalSpec {
             name: "KEY",
@@ -1858,5 +2199,270 @@ static COMMANDS: &[CommandSpec] = &[
             MALFORMED,
             INTERNAL,
         ],
+    },
+    CommandSpec {
+        id: CommandId::WatchList,
+        words: &["watch", "list"],
+        phase: "P2",
+        summary: "List desired watches and their current physical state.",
+        description: &[
+            "A legacy instance can omit its audience count. watchConnections is then null, and the reason WATCH_CONNECTION_COUNT_UNKNOWN marks each unverified entry.",
+        ],
+        positionals: &[],
+        options: &[INCLUDE_REMOVED],
+        global_options: QUERY_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Authority generation, read time, audience count and entries with state, reason and failure. Full includes each materialization stamp.",
+        maps_to: &[
+            "GET /api/v1/local/desired-watch",
+            "GET /api/v1/local/instance",
+        ],
+        examples: &["RBCSP.exe watch list --include-removed"],
+        error_codes: LOCAL_READ_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchAdd,
+        words: &["watch", "add"],
+        phase: "P2",
+        summary: "Save a watch policy for one or more sections.",
+        description: &[],
+        positionals: &[KEYS],
+        options: &[MODE, MAX_AUDIBLE, CONTINUOUS_DURATION],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Mutation outcome, changed rows and polling note.",
+        maps_to: &[
+            "GET and PUT /api/v1/local/desired-watch",
+            "PUT /api/v1/local/desired-watch/batch",
+        ],
+        examples: &["RBCSP.exe watch add current/NB/09223 --mode continuous"],
+        error_codes: WATCH_EDIT_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchRemove,
+        words: &["watch", "remove"],
+        phase: "P2",
+        summary: "Remove desired watches using their current revisions.",
+        description: &[],
+        positionals: &[KEYS],
+        options: &[],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Mutation outcome and changed flag for each section.",
+        maps_to: &[
+            "GET and PUT /api/v1/local/desired-watch",
+            "PUT /api/v1/local/desired-watch/batch",
+        ],
+        examples: &["RBCSP.exe watch remove current/NB/09223"],
+        error_codes: WATCH_EDIT_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchWait,
+        words: &["watch", "wait"],
+        phase: "P2",
+        summary: "Wait for fresh evidence that any requested section is open.",
+        description: &[
+            "On an older instance that omits its installation ID, use --no-add for a read-only wait.",
+            "The initial status must be OPEN and FRESH within --max-age. Later OPEN observations must still be fresh when received. Coverage measures the time all requested sections had verified running stamps and a live connection.",
+            "When the wait adds rows, it reserves up to 10 percent of its remaining timeout (at most 250 ms) for the final read and optional conditional deletion. desiredWatch reports unverified cleanup.",
+        ],
+        positionals: &[KEYS],
+        options: &[STREAM, MAX_AGE, NO_ADD, REMOVE_ADDED, MAX_RECONNECTS],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "OPEN evidence or the reason the wait ended, last observations, coverage in seconds and the disposition of added watches. With --stream, compact JSON Lines ends with the result envelope.",
+        maps_to: &[
+            "GET /api/v1/service/status",
+            "POST /api/v1/open/batch-status",
+            "GET and PUT /api/v1/local/desired-watch",
+            "PUT /api/v1/local/desired-watch/batch for several missing keys; commitRevision=original when cleanup is requested",
+            "WebSocket /api/v1/watch",
+        ],
+        examples: &["RBCSP.exe watch wait current/NB/09223 --timeout 90s --remove-added"],
+        error_codes: WATCH_WAIT_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::TermsPull,
+        words: &["terms", "pull"],
+        phase: "P3",
+        summary: "Request course data for a manual term in the local window.",
+        description: &[],
+        positionals: &[TERM_POS],
+        options: &[],
+        global_options: QUERY_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Term, disposition and targetCount. Full includes the response contract version.",
+        maps_to: &["POST /api/v1/local/terms/pull"],
+        examples: &["RBCSP.exe terms pull summer-2026"],
+        error_codes: &[
+            ErrorCode::Cli(CliErrorCode::PackageUnverified),
+            ErrorCode::Local(LocalApiErrorCode::InternalError),
+            USAGE,
+            NOT_RUNNING,
+            START_FAILED,
+            START_TIMEOUT,
+            UNREACHABLE,
+            EXITED,
+            MALFORMED,
+            INTERNAL,
+            TOO_LARGE,
+            ErrorCode::Local(LocalApiErrorCode::TermOutOfRange),
+            ErrorCode::Local(LocalApiErrorCode::TermNotPublished),
+            ErrorCode::Local(LocalApiErrorCode::StorageBusy),
+        ],
+    },
+    CommandSpec {
+        id: CommandId::History,
+        words: &["history"],
+        phase: "P3",
+        summary: "Read the first page of episode history.",
+        description: &[],
+        positionals: &[],
+        options: &[],
+        global_options: QUERY_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Episode summaries, total, limit and offset. Full includes all stored episode fields.",
+        maps_to: &["GET /api/v1/local/history"],
+        examples: &["RBCSP.exe history"],
+        error_codes: LOCAL_READ_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::FiltersValidate,
+        words: &["filters", "validate"],
+        phase: "P3",
+        summary: "Validate dynamic filters for a course search.",
+        description: &[],
+        positionals: &[],
+        options: VALIDATION_OPTIONS,
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "The validation result, including rejected dynamic values.",
+        maps_to: &["POST /api/v1/query/validate-dynamic-filters"],
+        examples: &["RBCSP.exe filters validate --term current --campus NB --subject 198"],
+        error_codes: SEARCH_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::FiltersSchema,
+        words: &["filters", "schema"],
+        phase: "P3",
+        summary: "Read the definitions of the 18 query filter fields.",
+        description: &[],
+        positionals: &[],
+        options: &[],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "The filter schema returned by the instance.",
+        maps_to: &["GET /api/v1/query/filter-schema"],
+        examples: &["RBCSP.exe filters schema"],
+        error_codes: SEARCH_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::OpenTarget,
+        words: &["open", "target"],
+        phase: "P3",
+        summary: "Read refresh, scheduler, breaker and freshness data for one target.",
+        description: &[],
+        positionals: &[],
+        options: &[TERM_OPTION, ONE_CAMPUS],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "The OpenRefreshStatusV1 for the term and campus.",
+        maps_to: &["POST /api/v1/open/status"],
+        examples: &["RBCSP.exe open target --term current --campus NB"],
+        error_codes: SEARCH_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchEvents,
+        words: &["watch", "events"],
+        phase: "P3",
+        summary: "Stream watch events until the deadline.",
+        description: &[],
+        positionals: &[],
+        options: &[SECTIONS, MAX_RECONNECTS],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::JsonLines,
+        output: "One compact JSON line per event, followed by the result envelope with counts and reconnects.",
+        maps_to: &["WebSocket /api/v1/watch"],
+        examples: &["RBCSP.exe watch events --section current/NB/09223 --timeout 30s"],
+        error_codes: WATCH_EVENT_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchAck,
+        words: &["watch", "ack"],
+        phase: "P3",
+        summary: "Acknowledge a continuous episode or all active episodes.",
+        description: &[],
+        positionals: &[OPTIONAL_KEY],
+        options: &[ALL_EPISODES, EPISODE, WATCH_ID],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Private receipt and events produced by this command.",
+        maps_to: &["GET /api/v1/local/desired-watch", "WebSocket /api/v1/watch"],
+        examples: &["RBCSP.exe watch ack --all"],
+        error_codes: WATCH_CONTROL_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchDismiss,
+        words: &["watch", "dismiss"],
+        phase: "P3",
+        summary: "Dismiss a specific alert.",
+        description: &[],
+        positionals: &[KEY],
+        options: &[ALERT, REQUIRED_EPISODE, WATCH_ID],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Private receipt and events produced by this command.",
+        maps_to: &["GET /api/v1/local/desired-watch", "WebSocket /api/v1/watch"],
+        examples: &[
+            "RBCSP.exe watch dismiss current/NB/09223 --episode 12345678-1234-4123-8123-123456789abc --alert 22345678-1234-4123-8123-123456789abc",
+        ],
+        error_codes: WATCH_CONTROL_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchResume,
+        words: &["watch", "resume"],
+        phase: "P3",
+        summary: "Resume a timed-out continuous episode.",
+        description: &[],
+        positionals: &[KEY],
+        options: &[REQUIRED_EPISODE, WATCH_ID],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Private receipt and events produced by this command.",
+        maps_to: &["GET /api/v1/local/desired-watch", "WebSocket /api/v1/watch"],
+        examples: &[
+            "RBCSP.exe watch resume current/NB/09223 --episode 12345678-1234-4123-8123-123456789abc",
+        ],
+        error_codes: WATCH_CONTROL_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::WatchResetAudible,
+        words: &["watch", "reset-audible"],
+        phase: "P3",
+        summary: "Reset the audible count of an active watch.",
+        description: &[],
+        positionals: &[KEY],
+        options: &[WATCH_ID],
+        global_options: LIST_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Private receipt and events produced by this command.",
+        maps_to: &["GET /api/v1/local/desired-watch", "WebSocket /api/v1/watch"],
+        examples: &["RBCSP.exe watch reset-audible current/NB/09223"],
+        error_codes: WATCH_CONTROL_ERRORS,
+    },
+    CommandSpec {
+        id: CommandId::SettingsGet,
+        words: &["settings", "get"],
+        phase: "P3",
+        summary: "Read local settings.",
+        description: &[],
+        positionals: &[],
+        options: &[],
+        global_options: QUERY_OPTIONS,
+        output_format: OutputFormat::Json,
+        output: "Current settings including refresh intervals and sound policy. Full includes the stored revision.",
+        maps_to: &["GET /api/v1/local/settings"],
+        examples: &["RBCSP.exe settings get"],
+        error_codes: LOCAL_READ_ERRORS,
     },
 ];

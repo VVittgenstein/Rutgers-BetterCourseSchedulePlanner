@@ -1,0 +1,27 @@
+{
+  "accepted": true,
+  "events": [
+    {
+      "audibleCount": 0,
+      "episodeId": "<uuid>",
+      "section": {
+        "campus": "NB",
+        "index": "10001",
+        "term": "<term>"
+      },
+      "state": "UNACKNOWLEDGED",
+      "type": "EPISODE_UPDATED",
+      "watchId": "<uuid>"
+    },
+    {
+      "audio": {
+        "disposition": "CONTINUOUS_MIXER_ACTIVE",
+        "emittedAt": "<time>",
+        "episodeIds": [
+          "<uuid>"
+        ]
+      },
+      "type": "AUDIO_DISPOSITION"
+    }
+  ]
+}

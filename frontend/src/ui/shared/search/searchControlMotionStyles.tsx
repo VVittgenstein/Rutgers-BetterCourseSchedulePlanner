@@ -1,5 +1,5 @@
 /* The only home for filter-rail transitions (FILTER_PANEL_CSS stays
- * transition-free). Colour, border, shadow and opacity only, 120ms ease-out;
+ * transition-free). Colour, border and opacity only, 120ms ease-out;
  * the press transform comes from the design-system .bcsp-action rule. */
 export const SEARCH_CONTROL_MOTION_CSS = String.raw`
 .bcsp-search-workspace__filters .bcsp-action,
@@ -16,7 +16,7 @@ export const SEARCH_CONTROL_MOTION_CSS = String.raw`
 .bcsp-search-workspace__filters .query-scope__term,
 .bcsp-search-workspace__filters .bcsp-search-workspace__back,
 .bcsp-search-diagnosis__action {
-  transition-property: background-color, border-color, color, box-shadow, opacity;
+  transition-property: background-color, border-color, color, opacity;
   transition-duration: var(--bcsp-dur-1, 120ms);
   transition-timing-function: var(--bcsp-ease-out);
 }
@@ -38,7 +38,3 @@ export const SEARCH_CONTROL_MOTION_CSS = String.raw`
   }
 }
 `;
-
-export function SearchControlMotionStyles() {
-  return <style data-bcsp-search-control-motion="">{SEARCH_CONTROL_MOTION_CSS}</style>;
-}

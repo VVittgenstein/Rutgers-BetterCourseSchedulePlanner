@@ -137,14 +137,14 @@ describe('the public session ticket', () => {
   });
 
   it('asks once when two callers ask at the same moment', async () => {
-    let release: ((response: Response) => void) | null = null;
+    let release!: (response: Response) => void;
     const { calls, gate } = gateOver([
       () => new Promise<Response>((resolve) => { release = resolve; }),
     ]);
 
     const first = gate();
     const second = gate();
-    release?.(envelope({ renewed: RENEWED }));
+    release(envelope({ renewed: RENEWED }));
     const answers = await Promise.all([first, second]);
 
     // Renewal is anonymous issuance drawn from the same per-client budget as

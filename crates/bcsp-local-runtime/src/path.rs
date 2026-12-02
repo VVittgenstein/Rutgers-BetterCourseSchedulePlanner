@@ -49,6 +49,10 @@ impl LocalRuntimePaths {
         &self.package_root
     }
 
+    pub(crate) fn package_id(&self) -> String {
+        crate::package_id::for_root(self.package_root())
+    }
+
     pub fn data_directory(&self) -> &Path {
         &self.data_directory
     }

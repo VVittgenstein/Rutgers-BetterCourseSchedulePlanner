@@ -1,3 +1,5 @@
+import type { IntentText } from './watch/intentLabels';
+import { describeTermStatus, deterministicTermLabel } from './i18n/presenter';
 import {
   createContext,
   useCallback,
@@ -59,6 +61,7 @@ function retryBootstrap() {
 }
 
 interface ServiceStatusPublisherValue {
+  readonly publishCount: (count: number) => void;
   readonly publish: (resource: ServiceStatusResource | null) => void;
 }
 
@@ -100,11 +103,14 @@ export interface SharedExperienceConfiguration {
    * it the watch desk keeps its connection-scoped behaviour, where a watch
    * lives and dies with the socket that started it.
    */
+  readonly watchIntentText?: IntentText | undefined;
   readonly watchIntent?: WatchIntentPort | undefined;
   readonly initialFilters?: FilterStateV1 | undefined;
   readonly initialSelectedSections?: readonly SectionKey[] | undefined;
   /** Target-specific desk capacity. Shared/public leaves this at nine. */
   readonly maximumSelectedSections?: number | undefined;
+  readonly watchIntro?: string | undefined;
+  readonly maximumAudible?: number | undefined;
   readonly initialVolume?: number | undefined;
   readonly initialWatchPolicy?: WatchPolicyV1 | undefined;
   readonly onFiltersChange?: ((filters: FilterStateV1) => void) | undefined;
@@ -166,12 +172,14 @@ function ShellFrame({
   children,
   i18n,
   maximumSelectedSections,
+  watchIntro,
   onLocaleChange,
   workspaceExtensions,
 }: {
   readonly children: ReactNode;
   readonly i18n: BcspI18nRuntime;
   readonly maximumSelectedSections: number;
+  readonly watchIntro?: string | undefined;
   readonly onLocaleChange?: ((locale: SupportedLocale) => void) | undefined;
   readonly workspaceExtensions: readonly SharedWorkspaceExtension[];
 }) {
@@ -182,7 +190,8 @@ function ShellFrame({
   const publishStatus = useCallback((resource: ServiceStatusResource | null) => {
     setStatusResource(resource);
   }, []);
-  const statusPublisher = useMemo(() => ({ publish: publishStatus }), [publishStatus]);
+  const [selectedCount, publishCount] = useState(0);
+  const statusPublisher = useMemo(() => ({ publish: publishStatus, publishCount }), [publishStatus]);
   const extension = activeExtension(pathname, workspaceExtensions);
   const sectionWorkspace = pathname.startsWith('/sections');
   const watchWorkspace = pathname === '/watch';
@@ -194,7 +203,7 @@ function ShellFrame({
     ? i18n.t('search.section_detail_title')
     : i18n.t('search.course_workspace'));
   const workspaceIntro = extension?.intro ?? (watchWorkspace
-    ? i18n.t('watch.desk_lede', { max: i18n.formatNumber(maximumSelectedSections) })
+    ? watchIntro ?? i18n.t('watch.desk_lede', { max: i18n.formatNumber(maximumSelectedSections) })
     : directSection
     ? i18n.t('search.section_detail_intro')
     : i18n.t('search.course_intro'));
@@ -204,11 +213,18 @@ function ShellFrame({
   }, [navigate, pathname]);
 
   useEffect(() => {
+    if (window.matchMedia?.('(max-width: 47.999rem)').matches) {
+      navigationRef.current?.querySelector<HTMLElement>('[aria-current="page"]')
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+    }
+  }, [pathname]);
+
+  useEffect(() => {
     const navigation = navigationRef.current;
     const root = globalThis.document?.documentElement;
     if (navigation === null || root === undefined) return undefined;
     // The nav is sticky at the top of the viewport (overlaying the masthead) at wide widths
-    // and a second sticky row under the 56px masthead on phones, so its bottom edge is the
+    // and a second sticky row under the masthead on phones, so its bottom edge is the
     // full height of the app bar in both layouts.
     const measure = () => {
       const bottom = Math.max(0, navigation.getBoundingClientRect().bottom);
@@ -286,9 +302,10 @@ function ShellFrame({
           aria-current={watchWorkspace ? 'page' : undefined}
           className="bcsp-navigation__link"
           data-active={watchWorkspace || undefined}
+          aria-label={i18n.t('app.nav_watch') + ', ' + i18n.t('watch.nav_selected', { count: selectedCount })}
           to="/watch"
         >
-          <span>02</span>{i18n.t('app.nav_watch')}
+          <span>02</span>{i18n.t('app.nav_watch')}<data className="bcsp-navigation__count" value={selectedCount}>{i18n.formatNumber(selectedCount)}</data>
         </RouterLink>
         {workspaceExtensions.map((workspace, index) => (
           <RouterLink
@@ -303,7 +320,7 @@ function ShellFrame({
         ))}
       </nav>
       <main className="bcsp-main" id="bcsp-workspace" ref={workspaceRef} tabIndex={-1}>
-        <section className="bcsp-workspace" aria-labelledby="bcsp-workspace-title">
+        <section className="bcsp-workspace" data-courses={pathname === '/' || undefined} aria-labelledby="bcsp-workspace-title">
           <header className="bcsp-workspace__heading">
             <div className="bcsp-workspace__identity">
               <h2 className="bcsp-workspace__title" id="bcsp-workspace-title">
@@ -391,22 +408,31 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
   const offersRetry = interrupted && resource !== BOOTSTRAP_ERROR_RESOURCE;
   const progress = searchDataProgress(status);
   const retrying = status !== null && (isServiceStatusV2(status)
-    ? status.targets.some(({ nextRetryAt, workState }) =>
-      workState === 'RETRY_WAIT' && nextRetryAt !== null)
+    ? status.targets.some((target) => target.nextRetryAt !== null) || status.issues.some((issue) => issue.retryAt !== null)
     : status.operation.phase === 'RETRY_WAIT');
-  const incompleteWithIssue = !progress.ready && (status?.issues.length ?? 0) > 0;
-  const failed = interrupted || status?.level === 'ERROR' || retrying || incompleteWithIssue;
-  const level = interrupted
-    ? i18n.t('service.connection_interrupted')
-    : progress.ready && retrying
-      ? i18n.t('service.overall_ready_retrying')
-      : progress.ready
-        ? i18n.t('service.overall_ready')
-        : failed
-      ? i18n.t('service.overall_retrying')
-      : progress.anyReady
-        ? i18n.t('service.overall_partial', { count: progress.current })
-      : i18n.t('service.overall_preparing');
+  const terms = status && isServiceStatusV2(status) ? status.automaticTermSummaries
+    .map(({ term }) => ({ term, ...describeTermStatus(status, term, i18n) })) : [];
+  const hasTargets = terms.some((term) => term.total > 0);
+  const affected = terms.filter((term) => (!hasTargets || term.total > 0) && term.readiness !== 'ready'
+    || term.active || term.terminal || term.retrying);
+  const termDescriptions = affected.map((term) => [
+    deterministicTermLabel(term.term, i18n), term.label + ' ' + term.ready + '/' + term.total, term.activity,
+  ].filter(Boolean).join(' · '));
+  const serviceLevel = status?.level ?? 'INITIALIZING';
+  const announcements = {
+    INITIALIZING: 'service.announce.initializing', PARTIALLY_READY: 'service.announce.partially_ready',
+    READY: 'service.announce.ready', DEGRADED: 'service.announce.degraded', ERROR: 'service.announce.error',
+  } as const;
+  const announcedLevel = i18n.t(announcements[serviceLevel]);
+  const announce = interrupted ? i18n.t('service.connection_interrupted') + '. ' + announcedLevel : announcedLevel;
+  const failed = interrupted || serviceLevel === 'ERROR' || serviceLevel === 'DEGRADED';
+  const level = interrupted ? i18n.t('service.connection_interrupted')
+    : termDescriptions.length ? [...(failed ? [announcedLevel] : []), ...termDescriptions].join(' / ')
+    : failed ? announcedLevel
+    : progress.ready ? i18n.t('service.overall_ready')
+    : retrying ? i18n.t('service.overall_retrying')
+    : progress.anyReady ? i18n.t('service.overall_partial', { count: progress.current })
+    : i18n.t('service.overall_preparing');
   const phase = status === null
     ? i18n.t('service.phase.starting')
     : isServiceStatusV2(status)
@@ -423,7 +449,7 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
       aria-label={i18n.t('app.system_status')}
       className="bcsp-service-status"
       data-connection={resource.connection.toLowerCase()}
-      data-expanded={interrupted || retrying || !progress.ready || undefined}
+      data-expanded={interrupted || retrying || status?.level === 'ERROR' || status?.level === 'DEGRADED' || undefined}
       data-level={status?.level.toLowerCase() ?? 'initializing'}
       id="bcsp-system-status"
       ref={cardRef}
@@ -432,7 +458,7 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
       <div className="bcsp-service-status__lead">
         <span
           className="bcsp-service-status__signal"
-          data-loading={!progress.ready && !failed || undefined}
+          data-loading={(!terms.length || terms.some((term) => term.active)) && !progress.ready && !failed || undefined}
           aria-hidden="true"
         />
         <div>
@@ -444,7 +470,7 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
         {offersRetry ? (
           <button
             aria-describedby="bcsp-system-status-headline"
-            className="bcsp-service-status__retry"
+            className="bcsp-action bcsp-action--accent bcsp-service-status__retry"
             onClick={(event) => {
               // Retrying ends the interruption and removes this button: keep keyboard
               // focus in the card instead of letting it fall to <body>.
@@ -466,10 +492,11 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
       <div className="bcsp-service-status__progress">
         <progress
           aria-label={i18n.t('service.overall_progress')}
+          aria-valuetext={i18n.t('service.progress_percent', { percent: progress.percent })}
           max={Math.max(1, progress.total)}
           value={progress.current}
         />
-        <span>{i18n.t('service.progress_percent', { percent: progress.percent })}</span>
+        <span aria-hidden="true">{i18n.formatNumber(progress.percent)}%</span>
       </div>
       <dl className="bcsp-service-status__counts">
         {summaries === null ? (
@@ -515,7 +542,7 @@ function ServiceStatusBand({ resource }: { readonly resource: ServiceStatusResou
         </div>
       </details>
       <p className="bcsp-visually-hidden" aria-atomic="true" aria-live="polite" role="status">
-        {interrupted ? i18n.t('service.connection_interrupted') : `${level}. ${phase}`}
+        {announce}
       </p>
     </section>
   );
@@ -548,6 +575,7 @@ function ReadyCatalogContent({
       </div>
       <div hidden={pathname !== '/watch'}>
         <WatchWorkspace
+          maximumAudible={experience.maximumAudible}
           initialPolicy={experience.initialWatchPolicy}
           onPolicyChange={experience.onWatchPolicyChange}
         />
@@ -586,7 +614,9 @@ function ReadyRuntime({
 }) {
   const { t } = useBcspI18n();
   const searchSession = useSearchSession();
-  const { updateWatchableTerms } = useLiveWatch();
+  const { selected, updateWatchableTerms } = useLiveWatch();
+  const publisher = useContext(ServiceStatusPublisherContext);
+  useEffect(() => { publisher?.publishCount(selected.length); }, [publisher, selected.length]);
   const service = useServiceStatus(
     runtime,
     undefined,
@@ -605,7 +635,7 @@ function ReadyRuntime({
       updateWatchableTerms([]);
     }
   }, [service.snapshot, updateWatchableTerms, watchableTermKey]);
-  const { retry, state } = useShellDataState(runtime, service.revision);
+  const { retry, state } = useShellDataState(runtime, service.revision, service.snapshot);
   if (state.status === 'LOADING') {
     return <><ServiceStatusPublisher resource={service} /><InitialState detail={t('app.loading_body')} heading={t('app.loading_title')} kind="loading" /></>;
   }
@@ -655,6 +685,7 @@ function ReadyProduct({
         initialWatchableTerms={[]}
         initialVolume={experience.initialVolume}
         intent={experience.watchIntent}
+        intentText={experience.watchIntentText}
         maximumSelectedSections={experience.maximumSelectedSections}
         onSelectedChange={experience.onSelectedSectionsChange}
         onVolumeChange={experience.onVolumeChange}
@@ -695,6 +726,7 @@ export function SharedApplication({
         <ShellFrame
           i18n={i18n}
           maximumSelectedSections={experience.maximumSelectedSections ?? MAX_SELECTED_SECTIONS}
+          watchIntro={experience.watchIntro}
           onLocaleChange={onLocaleChange}
           workspaceExtensions={workspaceExtensions}
         >

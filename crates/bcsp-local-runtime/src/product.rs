@@ -5,7 +5,7 @@ use bcsp_application::{
     OfficialRefreshRuntime, OfficialRefreshRuntimeBuildError, OpenRuntimeSnapshotRegistry,
     PreparedServingRegistry, ProductStorageAccess, ProductStorageLockError, ServiceStatusRegistry,
     SharedProductRoutes, SharedProductStorage, SharedWatchSocket, StorageConnectionInventoryEntry,
-    SystemApplicationClock, TargetRefreshDemand,
+    TargetRefreshDemand,
 };
 use bcsp_local_user_state::{PersonalStateError, PersonalStateStore, PersonalTransactionState};
 use bcsp_open::OpenCounterAudience;
@@ -172,7 +172,7 @@ impl ProductStorageAccess for LocalRefreshStorageAccess {
 }
 
 pub(crate) type LocalProductRoutes = SharedProductRoutes<
-    SystemApplicationClock,
+    fn() -> time::OffsetDateTime,
     LocalRefreshPolicyProvider,
     LocalProductStorageAccess,
 >;

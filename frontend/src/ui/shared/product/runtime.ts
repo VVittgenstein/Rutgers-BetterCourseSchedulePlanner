@@ -1,3 +1,4 @@
+import type { FilterSchemaV1 } from './contracts/query';
 import {
   ProductClient,
   type ProductClientOptions,
@@ -15,6 +16,7 @@ import {
 } from './WatchClient';
 
 export interface ProductRuntimePort {
+  readonly initialFilterSchema?: FilterSchemaV1;
   readonly product: ProductApiPort;
   readonly watch: WatchClientPort;
   dispose(): void;

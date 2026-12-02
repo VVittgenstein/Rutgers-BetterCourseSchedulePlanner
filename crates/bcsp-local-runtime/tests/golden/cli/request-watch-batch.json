@@ -1,0 +1,42 @@
+{
+  "payload": {
+    "authorityGeneration": 1,
+    "contractVersion": 1,
+    "items": [
+      {
+        "basedOnRevision": 0,
+        "policy": {
+          "continuousDuration": {
+            "kind": "FINITE",
+            "seconds": 600
+          },
+          "maxAudible": 3,
+          "notificationMode": "ONE_SHOT"
+        },
+        "section": {
+          "campus": "NB",
+          "index": "10001",
+          "term": "92026"
+        }
+      },
+      {
+        "basedOnRevision": 0,
+        "policy": {
+          "continuousDuration": {
+            "kind": "FINITE",
+            "seconds": 600
+          },
+          "maxAudible": 3,
+          "notificationMode": "ONE_SHOT"
+        },
+        "section": {
+          "campus": "NB",
+          "index": "10002",
+          "term": "92026"
+        }
+      }
+    ],
+    "mutationId": "<uuid>"
+  },
+  "protocolVersion": 1
+}

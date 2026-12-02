@@ -61,7 +61,7 @@ export interface WatchReadinessInput {
    * How many of those the server is watching under the CURRENT stamp.
    *
    * "Under the current stamp" is the whole content of ring ②: a watch armed
-   * for a policy the user has since changed, or under an authority generation
+   * for a policy the user has since changed, or under a service generation
    * that has been replaced, is a running watch that will not do what the page
    * says it does.
    */

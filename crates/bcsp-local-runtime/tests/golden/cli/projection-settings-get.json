@@ -1,0 +1,15 @@
+{
+  "catalogRefreshMinutes": 10,
+  "localeOverride": "system",
+  "openRefreshSeconds": 30,
+  "soundPolicy": {
+    "continuousDuration": {
+      "kind": "FINITE",
+      "seconds": 600
+    },
+    "maxAudible": 3,
+    "notificationMode": "ONE_SHOT"
+  },
+  "volumePercent": 100,
+  "watchFastLaneSeconds": 10
+}

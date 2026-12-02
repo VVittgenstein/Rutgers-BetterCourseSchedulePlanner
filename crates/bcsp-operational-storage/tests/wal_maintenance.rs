@@ -501,6 +501,36 @@ fn every_public_read_leaves_the_connection_out_of_a_transaction() {
             }),
         ),
         (
+            "visit_course_fts_with_signatures",
+            Box::new(|s| {
+                let scope = target();
+                let all = s
+                    .visit_course_fts_with_signatures(None, |_| Ok(()))
+                    .unwrap();
+                let single = s
+                    .visit_course_fts_with_signatures(Some(&scope), |_| Ok(()))
+                    .unwrap();
+                assert_eq!(single.corpus, all.by_target[&scope]);
+                assert_eq!(all.corpus, s.course_fts_corpus_signature().unwrap());
+            }),
+        ),
+        (
+            "course_fts_term_set",
+            Box::new(move |s| {
+                assert!(
+                    s.course_fts_term_set(&target(), version)
+                        .unwrap()
+                        .contains("synthetic")
+                );
+            }),
+        ),
+        (
+            "catalog_derivation_version",
+            Box::new(|s| {
+                s.catalog_derivation_version(&target()).unwrap();
+            }),
+        ),
+        (
             "published_course_fts_terms",
             Box::new(move |s| {
                 s.published_course_fts_terms(&target(), version, Some("syn"), 8)

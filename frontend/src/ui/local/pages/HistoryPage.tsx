@@ -2,15 +2,17 @@ import { useEffect } from 'react';
 
 import { useBcspI18n } from '../../shared/i18n/runtime';
 import {
+  deterministicTermLabel,
   episodeStateMessageKeys,
   watchNotificationMessageKeys,
 } from '../../shared/i18n/presenter';
+import { RouterLink, sectionHref } from '../../shared/routing';
+import type { LocalMessageKey } from '../i18n/catalog';
 import { useLocalI18n } from '../i18n/runtime';
 import type {
   EpisodeDisposition,
   EpisodeHistorySummary,
   HistoryPage as HistoryPageData,
-  WatchStopReason,
 } from '../personal/contracts';
 import { LocalPageFrame, type LocalPageAsyncState } from './PageFrame';
 
@@ -31,25 +33,12 @@ function safeDate(
   }
 }
 
-function watchStopLabel(reason: WatchStopReason, chinese: boolean): string {
-  const labels: Readonly<Record<WatchStopReason, readonly [string, string]>> = {
-    USER_REQUESTED: ['Stopped by user', '由用户停止'],
-    CONNECTION_CLOSED: ['Connection closed', '连接已关闭'],
-    HEARTBEAT_TIMEOUT: ['Connection heartbeat timed out', '连接心跳超时'],
-    SERVICE_STOPPING: ['Local service stopped', '本地服务已停止'],
-    UNSUPPORTED_TARGET: ['Campus is no longer supported', 'Campus 已不受支持'],
-    TERM_OUT_OF_RANGE: ['Term moved outside the watch window', '学期已移出可监看范围'],
-  };
-  return labels[reason][chinese ? 1 : 0];
-}
-
 function dispositionLabel(
   disposition: EpisodeDisposition | null,
-  chinese: boolean,
   shared: ReturnType<typeof useBcspI18n>,
-  activeLabel: string,
+  local: ReturnType<typeof useLocalI18n>,
 ): string {
-  if (disposition === null) return activeLabel;
+  if (disposition === null) return local.t('local.history.active');
   switch (disposition.kind) {
     case 'SECTION_CLOSED':
       return shared.t(episodeStateMessageKeys.CLOSED);
@@ -58,7 +47,14 @@ function dispositionLabel(
     case 'TIMED_OUT':
       return shared.t(episodeStateMessageKeys.TIMED_OUT);
     case 'WATCH_STOPPED':
-      return watchStopLabel(disposition.reason, chinese);
+      return local.t(({
+        USER_REQUESTED: 'local.history.stop.user_requested',
+        CONNECTION_CLOSED: 'local.history.stop.connection_closed',
+        HEARTBEAT_TIMEOUT: 'local.history.stop.heartbeat_timeout',
+        SERVICE_STOPPING: 'local.history.stop.service_stopping',
+        UNSUPPORTED_TARGET: 'local.history.stop.unsupported_target',
+        TERM_OUT_OF_RANGE: 'local.history.stop.term_out_of_range',
+      } as const satisfies Record<typeof disposition.reason, LocalMessageKey>)[disposition.reason]);
   }
 }
 
@@ -70,7 +66,7 @@ function stateTone(state: EpisodeHistorySummary['state']): string {
     case 'ACKNOWLEDGED':
       return 'READY';
     case 'CLOSED':
-      return 'CLEAN';
+      return 'CLOSED';
   }
 }
 
@@ -84,7 +80,6 @@ export function HistoryPage({
 }: HistoryPageProps) {
   const local = useLocalI18n();
   const shared = useBcspI18n();
-  const chinese = local.locale === 'zh-CN';
   const recent = [...history.items]
     .sort((left, right) => right.lastObservedAt - left.lastObservedAt)
     .slice(0, HISTORY_LIMIT);
@@ -124,9 +119,9 @@ export function HistoryPage({
                   <div className="local-personal__identity">
                     <div>
                       <p className="local-personal__meta">
-                        {chinese ? '课节' : 'Section'} <samp>{sectionKey.index}</samp>
+                        {local.t('local.history.section')} <RouterLink to={sectionHref(sectionKey)}><samp>{sectionKey.index}</samp></RouterLink>
                       </p>
-                      <h4>{sectionKey.term} · {sectionKey.campus}</h4>
+                      <h3 className="local-personal__section-title">{deterministicTermLabel(sectionKey.term, shared)} · <samp>{sectionKey.campus}</samp></h3>
                     </div>
                     <span className="local-personal__badge" data-state={stateTone(episode.state)}>
                       {shared.t(episodeStateMessageKeys[episode.state])}
@@ -155,20 +150,20 @@ export function HistoryPage({
                       <dt>{local.t('local.history.disposition')}</dt>
                       <dd>{dispositionLabel(
                         episode.disposition,
-                        chinese,
                         shared,
-                        local.t('local.history.active'),
+                        local,
                       )}</dd>
                     </div>
                     <div>
-                      <dt>{chinese ? '活动计数' : 'Activity counts'}</dt>
+                      <dt>{local.t('local.history.activity_counts')}</dt>
                       <dd>
                         {local.t('local.history.actions', {
                           count: local.formatNumber(episode.actionCount),
                         })}
                         {' / '}
                         {local.t('local.history.audible', {
-                          count: local.formatNumber(episode.audibleCount),
+                          count: episode.audibleCount,
+                          number: local.formatNumber(episode.audibleCount),
                         })}
                       </dd>
                     </div>

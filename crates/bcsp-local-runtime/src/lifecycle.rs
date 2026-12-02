@@ -151,6 +151,7 @@ fn local_shutdown_channel() -> (LocalShutdownTrigger, LocalShutdownListener) {
 /// because a client deciding whether to start a second runtime must not have
 /// to wait behind the first one's work.
 struct LocalInstanceFacts {
+    package_id: String,
     mode: LocalLaunchMode,
     started_at: OffsetDateTime,
     /// Behind a lock only because a test hook replaces the presence route
@@ -199,6 +200,8 @@ impl LocalInstanceSource for LocalInstanceFacts {
             due_at: schedule.due_at.filter(|_| !exiting).map(wall_clock_millis),
         });
         LocalInstanceV1 {
+            package_id: Some(self.package_id.clone()),
+            watch_receipts: true,
             contract_version: LOCAL_INSTANCE_CONTRACT_VERSION,
             mode: self.mode,
             lifecycle: if exiting {
@@ -259,14 +262,17 @@ fn local_presence_route(
                 )
         }
     };
+    let shutdown = shutdown.clone();
     Arc::new(
         route
+            .with_shutdown_check(move || shutdown.is_requested())
             .with_countdown(countdown)
             .with_console(console.clone()),
     )
 }
 
 pub struct PreparedLocalRuntime {
+    upstream_refresh: bool,
     operational: OperationalGate,
     core: LocalRuntimeCore,
     open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
@@ -311,6 +317,24 @@ impl PreparedLocalRuntime {
         paths: LocalRuntimePaths,
         headless_idle_exit: Option<Duration>,
     ) -> Result<Self, LocalRuntimeError> {
+        Self::open_with_core(paths, headless_idle_exit, create_local_runtime_core)
+    }
+
+    /// Opens a local runtime with one calendar clock for queries and personal-state compatibility.
+    pub fn open_with_clock(
+        paths: LocalRuntimePaths,
+        clock: fn() -> OffsetDateTime,
+    ) -> Result<Self, LocalRuntimeError> {
+        Self::open_with_core(paths, None, |policy| {
+            crate::policy::create_local_runtime_core_with_clock(policy, clock)
+        })
+    }
+
+    fn open_with_core(
+        paths: LocalRuntimePaths,
+        headless_idle_exit: Option<Duration>,
+        make_core: impl FnOnce(LocalRefreshPolicyProvider) -> LocalRuntimeCore,
+    ) -> Result<Self, LocalRuntimeError> {
         let started_at = OffsetDateTime::now_utc().truncate_to_millisecond();
         let operational = OperationalGate::open(paths)?;
         let database = operational.database();
@@ -321,7 +345,7 @@ impl PreparedLocalRuntime {
         // the window during which prepared requests could not be admitted.
         let policy = LocalRefreshPolicyProvider::open(operational.paths().database())
             .map_err(LocalBootstrapError::PersonalState)?;
-        let core = create_local_runtime_core(policy);
+        let core = make_core(policy);
         let open_runtime = Arc::new(OpenRuntimeSnapshotRegistry::default());
         let target_refresh_demand = TargetRefreshDemand::default();
         let product_routes =
@@ -366,17 +390,17 @@ impl PreparedLocalRuntime {
         // from the watch route. A browser runtime records too; nothing reads
         // it there.
         let api_activity = Arc::new(LocalApiActivity::default());
-        let watch_route = Arc::new(
-            LocalWatchRoute::new(watch.clone(), desired_watch.clone())
-                .with_console(console.clone())
-                .with_api_activity(api_activity.clone()),
-        );
-        let personal = PersonalSurface::new(database, mutation_store, watch.clone())
-            .with_target_refresh_demand(target_refresh_demand.clone())
-            .with_service_status(service_status.clone())
-            .with_prepared_serving(prepared_serving.clone())
-            .with_prepared_admission_wait(LOCAL_PREPARED_ADMISSION_WAIT)
-            .with_desired_watch(desired_watch.clone());
+        let personal = PersonalSurface::new(
+            database,
+            mutation_store,
+            watch.clone(),
+            prepared_serving.clone(),
+        )
+        .with_clock(*core.clock())
+        .with_target_refresh_demand(target_refresh_demand.clone())
+        .with_service_status(service_status.clone())
+        .with_prepared_admission_wait(LOCAL_PREPARED_ADMISSION_WAIT)
+        .with_desired_watch(desired_watch.clone());
         let mutation_store = personal.mutation_store_handle();
         let nonce = SessionNonce::generate();
         let (shutdown_trigger, shutdown_requests) = local_shutdown_channel();
@@ -394,6 +418,7 @@ impl PreparedLocalRuntime {
             LOCAL_IDLE_EXIT_COUNTDOWN,
         );
         let instance = Arc::new(LocalInstanceFacts {
+            package_id: operational.paths().package_id(),
             mode: if headless_idle_exit.is_some() {
                 LocalLaunchMode::Headless
             } else {
@@ -404,6 +429,20 @@ impl PreparedLocalRuntime {
             watch: watch.clone(),
             shutdown: shutdown_trigger.clone(),
         });
+        watch.enable_owner_cue_settlement();
+        let presence_facts = Arc::downgrade(&instance);
+        let watch_route = Arc::new(
+            LocalWatchRoute::new(watch.clone(), desired_watch.clone())
+                .with_command_receipts()
+                .with_presence(move || {
+                    presence_facts
+                        .upgrade()?
+                        .presence()
+                        .try_enter_watch_connection()
+                })
+                .with_console(console.clone())
+                .with_api_activity(api_activity.clone()),
+        );
         let exit_trigger = shutdown_trigger.clone();
         let instance_source: Arc<dyn LocalInstanceSource> = instance.clone();
         let extension = Arc::new(
@@ -416,6 +455,7 @@ impl PreparedLocalRuntime {
             .with_instance(instance_source, api_activity.clone()),
         );
         Ok(Self {
+            upstream_refresh: true,
             operational,
             core,
             open_runtime,
@@ -524,6 +564,10 @@ impl PreparedLocalRuntime {
         &self.core
     }
 
+    pub fn service_status_for_test(&self) -> Arc<ServiceStatusRegistry> {
+        self.service_status.clone()
+    }
+
     pub fn open_runtime(&self) -> Arc<OpenRuntimeSnapshotRegistry> {
         self.open_runtime.clone()
     }
@@ -541,24 +585,37 @@ impl PreparedLocalRuntime {
         self.core.refresh_policy_provider().clone()
     }
 
+    /// Serves the prepared database and loopback routes without creating an upstream client.
+    #[must_use]
+    pub fn without_upstream_refresh(mut self) -> Self {
+        self.upstream_refresh = false;
+        self
+    }
+
     pub async fn start(self) -> Result<RunningLocalRuntime, LocalRuntimeError> {
-        let refresh = start_local_product_refresh(
-            LocalRefreshStorageAccess::new(LocalConnectionInventory {
-                refresh_storage: self.operational.refresh_storage(),
-                database: self.operational.database(),
-                mutation_store: self.mutation_store.clone(),
-                desired_watch: self.desired_watch.clone(),
-                history: self.history.clone(),
-            }),
-            &self.core,
-            LocalProductRefreshResources {
-                watch: self.watch.clone(),
-                open_runtime: self.open_runtime.clone(),
-                service_status: self.service_status.clone(),
-                target_refresh_demand: self.target_refresh_demand.clone(),
-                prepared_serving: self.prepared_serving.clone(),
-            },
-        )?;
+        let refresh = if self.upstream_refresh {
+            Some(start_local_product_refresh(
+                LocalRefreshStorageAccess::new(LocalConnectionInventory {
+                    refresh_storage: self.operational.refresh_storage(),
+                    database: self.operational.database(),
+                    mutation_store: self.mutation_store.clone(),
+                    desired_watch: self.desired_watch.clone(),
+                    history: self.history.clone(),
+                }),
+                &self.core,
+                LocalProductRefreshResources {
+                    watch: self.watch.clone(),
+                    open_runtime: self.open_runtime.clone(),
+                    service_status: self.service_status.clone(),
+                    target_refresh_demand: self.target_refresh_demand.clone(),
+                    prepared_serving: self.prepared_serving.clone(),
+                },
+            )?)
+        } else {
+            use bcsp_application::CoordinatorStatusSink;
+            self.service_status.mark_stopped();
+            None
+        };
         let extension: Arc<dyn RouteExtension> = self.extension.clone();
         // The local build serves the shared watch socket THROUGH the local
         // route, so a page cannot start or stop a watch by sending a frame
@@ -602,7 +659,7 @@ where
 pub struct RunningLocalRuntime {
     prepared: PreparedLocalRuntime,
     server: LoopbackServer,
-    refresh: OfficialRefreshRuntime,
+    refresh: Option<OfficialRefreshRuntime>,
 }
 
 impl RunningLocalRuntime {
@@ -642,7 +699,9 @@ impl RunningLocalRuntime {
             refresh,
         } = self;
         let database_path = prepared.paths().database().to_path_buf();
-        refresh.shutdown().await;
+        if let Some(refresh) = refresh {
+            refresh.shutdown().await;
+        }
         // Sealed first: a countdown that expired while the runtime was
         // already exiting would ask for a second shutdown of something that
         // is halfway through the first.
@@ -686,8 +745,7 @@ async fn run_primary(
     // in their own language rather than as a structured English event.
     install_diagnostics(prepared.console());
     let mut running = prepared.start().await?;
-    // The ORIGIN, never the browser URL: that one carries the session nonce,
-    // and a console is a place people paste screenshots from.
+    // The browser entry URL contains only the loopback address and port. The session nonce stays in memory.
     running
         .prepared()
         .console()
@@ -909,10 +967,19 @@ fn claim_for_headless(
         match LocalInstanceClaim::acquire(paths)? {
             LocalInstanceClaim::Primary(lease) => return Ok(Some(lease)),
             LocalInstanceClaim::Secondary(instance) => {
-                if crate::instance::read_browser_url(instance.lock_path())
-                    .is_ok_and(|browser_url| browser_url.is_healthy())
-                {
-                    return Ok(None);
+                if let Ok(url) = crate::instance::read_browser_url(instance.lock_path()) {
+                    #[cfg(unix)]
+                    if let Some(lease) =
+                        crate::instance::reclaim_foreign(paths, &url, started + timeout)?
+                    {
+                        return Ok(Some(lease));
+                    }
+                    if url.is_healthy()
+                        && crate::instance::read_browser_url(instance.lock_path())
+                            .is_ok_and(|record| record == url)
+                    {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -1122,6 +1189,8 @@ mod tests {
         assert_eq!(
             report,
             LocalInstanceV1 {
+                package_id: Some(prepared.paths().package_id()),
+                watch_receipts: true,
                 contract_version: 1,
                 mode: LocalLaunchMode::Browser,
                 lifecycle: LocalInstanceLifecycleV1::Running,
@@ -1189,6 +1258,59 @@ mod tests {
         let report = instance(&prepared.route_extension());
         assert_eq!(report.mode, LocalLaunchMode::Headless);
         assert_eq!(report.idle_exit.map(|idle| idle.after_seconds), Some(5));
+    }
+
+    #[test]
+    fn browser_countdown_restarts_in_full_after_the_last_watch_disconnects() {
+        let (_temp, paths) = package();
+        let prepared = PreparedLocalRuntime::open(paths)
+            .unwrap()
+            .with_presence_countdown(Duration::from_secs(60));
+        let route = &prepared.watch_route;
+        let presence = prepared.presence();
+        let (sender, _rx) = OutboundSender::unbounded_pair();
+        assert!(route.connect(trace(1), sender));
+        route.disconnect(trace(1));
+        assert_eq!(presence.state().phase, LocalPresencePhase::Running);
+        let (sender, _rx) = OutboundSender::unbounded_pair();
+        assert!(presence.connect(trace(2), sender));
+        presence.receive_text(
+            trace(2),
+            &serde_json::to_string(&WsClientEnvelope::new(
+                trace(3),
+                LocalPresenceCommandV1::Hello { tab_id: trace(4) },
+            ))
+            .unwrap(),
+        );
+        let (sender, _rx) = OutboundSender::unbounded_pair();
+        assert!(route.connect(trace(5), sender));
+        presence.disconnect(trace(2));
+        assert_eq!(presence.state().phase, LocalPresencePhase::Running);
+        route.disconnect(trace(5));
+        let LocalPresencePhase::CountingDown { due_at: first, .. } = presence.state().phase else {
+            panic!("expected countdown")
+        };
+        let (sender, _rx) = OutboundSender::unbounded_pair();
+        assert!(route.connect(trace(6), sender));
+        assert_eq!(presence.state().phase, LocalPresencePhase::Running);
+        let left = Instant::now();
+        route.disconnect(trace(6));
+        let LocalPresencePhase::CountingDown { due_at, .. } = presence.state().phase else {
+            panic!("expected restarted countdown")
+        };
+        assert!(due_at > first && due_at >= left + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_shutdown_request_refuses_a_watch_before_transport_attachment() {
+        let (_dir, paths) = package();
+        let prepared = PreparedLocalRuntime::open(paths).unwrap();
+        prepared
+            .shutdown_trigger
+            .request(LocalExitReason::Requested);
+        let (out, _rx) = OutboundSender::unbounded_pair();
+        assert!(!prepared.watch_route.connect(trace(44), out));
+        assert_eq!(prepared.watch.audience_connection_count(), 0);
     }
 
     #[test]

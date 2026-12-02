@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "authorityGeneration": 1,
+    "basedOnRevision": 0,
+    "contractVersion": 1,
+    "mutationId": "<uuid>",
+    "policy": {
+      "continuousDuration": {
+        "kind": "FINITE",
+        "seconds": 600
+      },
+      "maxAudible": 3,
+      "notificationMode": "ONE_SHOT"
+    },
+    "section": {
+      "campus": "NB",
+      "index": "10001",
+      "term": "92026"
+    }
+  },
+  "protocolVersion": 1
+}

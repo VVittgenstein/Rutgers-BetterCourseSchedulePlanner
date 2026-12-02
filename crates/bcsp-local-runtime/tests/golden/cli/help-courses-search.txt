@@ -20,9 +20,9 @@ Options:
                                 or a season and year such as fall-2026. The
                                 instance prepares the course data of the
                                 current and the next term by itself; another
-                                term of its window has data only once it is
-                                pulled in the page (TERM_NOT_PULLED until
-                                then). Required. Filter FLT-C01.
+                                term of its window can be requested with
+                                RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED
+                                until then). Required. Filter FLT-C01.
   --campus CAMPUS               A campus to search: NB, NK or CM, in any case.
                                 Without --campus the instance searches every
                                 campus it offers for the term. Repeatable.
@@ -115,6 +115,16 @@ Options:
                                 section with no meetings matches when it is
                                 taught online and otherwise stays with match
                                 UNCERTAIN. Repeatable. Filter FLT-S07.
+  --location-mode MODE          Sets meetingLocations.mode in the request. The
+                                current local query engine matches locations
+                                across all required in-person meetings for both
+                                modes. Explicit any-meeting with --location
+                                returns
+                                LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED. One of
+                                any-meeting, all-required-meetings. Also
+                                accepted: ANY_MEETING for any-meeting,
+                                ALL_REQUIRED_MEETINGS for
+                                all-required-meetings. Default any-meeting.
   --exam CODE                   An exam code, as RBCSP.exe filters options
                                 exam-code lists them, in any case. Repeatable.
                                 Filter FLT-S09.
@@ -175,11 +185,12 @@ Global options:
                             once it is pulled in the page is not waited for.
                             --timeout still bounds the whole command. Default
                             30s. From 0s to 24h.
-  --max-bytes N             The largest JSON document the command writes. A
-                            longer list loses whole items from its end and says
-                            so in truncated; any other longer result fails with
-                            OUTPUT_TOO_LARGE. Default 65536. From 1024 to
-                            67108864.
+  --max-bytes N             Maximum bytes including LF for each JSON Lines
+                            event and the final success or error envelope.
+                            Lists and timeout sections lose whole items and
+                            report truncated. An indivisible oversized result
+                            returns OUTPUT_TOO_LARGE. Default 65536. From 1024
+                            to 67108864.
   --pretty                  Indent the JSON document.
   --utf8                    Write characters outside ASCII as UTF-8 instead of
                             \uXXXX escapes.
@@ -231,42 +242,26 @@ Error codes:
   INSTANCE_EXITED                 Exit 3. The instance exited while the command
                                   ran; repeat the command, which starts a new
                                   instance unless --no-start is given.
-  MALFORMED_REQUEST (shared)      Exit 4. The instance refused the request
-                                  itself; with httpStatus 403 or 421 the
-                                  instance changed while the command ran and
-                                  repeating it can succeed; otherwise compare
-                                  RBCSP.exe version with RBCSP.exe instance
-                                  status and run RBCSP.exe instance stop when
-                                  the releases differ.
-  INVALID_FILTER (shared)         Exit 4. The request was refused as given: the
-                                  term must be one RBCSP.exe service status
-                                  lists in termWindow.visibleTerms with
-                                  publication PUBLISHED, the campus NB, NK or
-                                  CM and one Rutgers lists for that term, and
-                                  every filter value in a form RBCSP.exe help
-                                  <command> describes; correct it and repeat
-                                  the command.
+  MALFORMED_REQUEST (shared)      Exit 4. HTTP 400 is exit 4 and requires
+                                  correcting the request. HTTP 403 or 421
+                                  persisting after rediscovery is exit 3 and
+                                  can be retried.
+  INVALID_FILTER (shared)         Exit 4. Check the visible term and its
+                                  offered campuses in RBCSP.exe service status,
+                                  and check filter values with RBCSP.exe
+                                  filters validate.
   INVALID_FILTER_OPTION (shared)  Exit 4. A filter value is not offered in that
                                   term and campus; look it up with RBCSP.exe
                                   filters options, or RBCSP.exe catalog
                                   subjects or catalog core-codes, and repeat
                                   the command with a value they list.
-  TERM_NOT_OFFERED                Exit 4. The instance's listing of terms and
-                                  campuses has no campus for the term: it is
-                                  outside the term window, or Rutgers has not
-                                  published it. Repeat the command with a term
-                                  RBCSP.exe service status lists in
-                                  termWindow.visibleTerms with publication
-                                  PUBLISHED.
-  TERM_NOT_PULLED                 Exit 4. The term in details is one the
-                                  instance prepares only once it is pulled
-                                  (autoManaged false in RBCSP.exe service
-                                  status), and nothing is downloading its data,
-                                  so waiting does not help. Ask the person to
-                                  pull it with the Pull button of the term in
-                                  the RBCSP page and repeat the command once
-                                  service status reports its targets usable, or
-                                  choose the current or the next term.
+  TERM_NOT_OFFERED                Exit 4. Use RBCSP.exe service status to
+                                  choose a visible term and an offered campus.
+                                  Ready targets can be queried while
+                                  publication is UNKNOWN.
+  TERM_NOT_PULLED                 Exit 4. Run RBCSP.exe terms pull <TERM> and
+                                  repeat the query when service status reports
+                                  the target usable.
   CATALOG_NOT_READY (shared)      Exit 6. Course data for the term is not
                                   downloaded yet; RBCSP.exe service status
                                   shows its progress. Wait retryAfterSeconds

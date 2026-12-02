@@ -21,8 +21,6 @@ import type {
   FilterSchemaV1,
   SectionDetailRequestV1,
   SectionDetailResponseV1,
-  SectionQueryRequestV1,
-  SectionQueryResponseV1,
 } from '../src/ui/shared/product/contracts/query';
 import type {
   OpenBatchStatusRequestV1,
@@ -127,10 +125,6 @@ describe('ProductApi', () => {
       };
     }>>('http-request-v1.json');
     const courseRequest = readGolden<CourseQueryRequestV1>('course-query-request-v1.json');
-    const sectionRequest: SectionQueryRequestV1 = {
-      ...courseRequest,
-      sort: { field: 'SECTION_INDEX', direction: 'ASCENDING' },
-    };
     const discoveryRequest: CatalogDiscoveryRequestV1 = { contractVersion: 1 };
     const dynamicFilterValidationRequest: DynamicFilterValidationRequestV3 = {
       filters: courseRequest.filters,
@@ -172,7 +166,6 @@ describe('ProductApi', () => {
     const dynamicFilterValidation: Promise<DynamicFilterValidationResponseV3> = api
       .validateDynamicFilters(dynamicFilterValidationRequest);
     const courses: Promise<CourseQueryResponseV1> = api.searchCourses(courseRequest);
-    const sections: Promise<SectionQueryResponseV1> = api.searchSections(sectionRequest);
     const courseDetail: Promise<CourseDetailResponseV1> = api.courseDetail(courseDetailRequest);
     const sectionDetail: Promise<SectionDetailResponseV1> = api.sectionDetail(sectionDetailRequest);
     const openStatus: Promise<OpenRefreshStatusV1> = api.openStatus(openStatusRequest);
@@ -187,7 +180,6 @@ describe('ProductApi', () => {
       discovery,
       dynamicFilterValidation,
       courses,
-      sections,
       courseDetail,
       sectionDetail,
       openStatus,
@@ -223,12 +215,6 @@ describe('ProductApi', () => {
         envelope: { protocolVersion: 1, payload: courseRequest },
         method: 'POST',
         path: '/api/v1/query/courses',
-        session: 'synthetic-session',
-      },
-      {
-        envelope: { protocolVersion: 1, payload: sectionRequest },
-        method: 'POST',
-        path: '/api/v1/query/sections',
         session: 'synthetic-session',
       },
       {

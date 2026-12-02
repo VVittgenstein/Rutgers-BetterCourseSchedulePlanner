@@ -742,6 +742,14 @@ impl DesiredWatchCoordinator {
         &self,
         mutation: &DesiredWatchMutationV1,
     ) -> Result<DesiredWatchMutationResultV1, DesiredWatchCoordinatorError> {
+        self.submit_with_revisions(mutation, false)
+    }
+
+    pub(crate) fn submit_with_revisions(
+        &self,
+        mutation: &DesiredWatchMutationV1,
+        original_revisions: bool,
+    ) -> Result<DesiredWatchMutationResultV1, DesiredWatchCoordinatorError> {
         let command = DesiredWatchCommand {
             section: mutation.section.clone(),
             policy: mutation.policy.clone(),
@@ -768,7 +776,7 @@ impl DesiredWatchCoordinator {
         // write, including the STOP that would fix it, would be refused
         // forever.
         self.rotate_if_due()?;
-        self.stamp(&mut result, &mutation.section)?;
+        self.stamp(&mut result, &mutation.section, original_revisions)?;
         Ok(result)
     }
 
@@ -777,6 +785,14 @@ impl DesiredWatchCoordinator {
     pub fn submit_batch(
         &self,
         mutation: &DesiredWatchBatchMutationV1,
+    ) -> Result<DesiredWatchBatchMutationResultV1, DesiredWatchCoordinatorError> {
+        self.submit_batch_with_revisions(mutation, false)
+    }
+
+    pub(crate) fn submit_batch_with_revisions(
+        &self,
+        mutation: &DesiredWatchBatchMutationV1,
+        original_revisions: bool,
     ) -> Result<DesiredWatchBatchMutationResultV1, DesiredWatchCoordinatorError> {
         let unique = mutation
             .items
@@ -808,7 +824,7 @@ impl DesiredWatchCoordinator {
             self.reconcile()?;
         }
         self.rotate_if_due()?;
-        self.stamp_batch(&mut result)?;
+        self.stamp_batch(&mut result, original_revisions)?;
         Ok(result)
     }
 
@@ -1097,6 +1113,7 @@ impl DesiredWatchCoordinator {
         &self,
         result: &mut DesiredWatchMutationResultV1,
         section: &SectionKey,
+        original_revisions: bool,
     ) -> Result<(), DesiredWatchCoordinatorError> {
         let state = self.read()?;
         result.authority_generation = state.authority_generation;
@@ -1111,7 +1128,7 @@ impl DesiredWatchCoordinator {
             }
             return Ok(());
         }
-        if let Some(committed) = result.committed.as_mut() {
+        if !original_revisions && let Some(committed) = result.committed.as_mut() {
             // `epochChanged` is a fact about the COMMIT -- did the desired
             // value change -- and rotation does not change it. The two
             // numbers are the ones rotation renumbers.
@@ -1145,13 +1162,14 @@ impl DesiredWatchCoordinator {
     fn stamp_batch(
         &self,
         result: &mut DesiredWatchBatchMutationResultV1,
+        original_revisions: bool,
     ) -> Result<(), DesiredWatchCoordinatorError> {
         let state = self.read()?;
         result.authority_generation = state.authority_generation;
         if result.outcome != DesiredWatchOutcomeV1::Committed {
             return Ok(());
         }
-        if let Some(committed) = result.committed.as_mut() {
+        if !original_revisions && let Some(committed) = result.committed.as_mut() {
             for item in committed {
                 match state
                     .entries
@@ -2174,9 +2192,9 @@ mod tests {
     }
 
     struct Fixture {
-        _directory: TempDir,
         path: std::path::PathBuf,
         coordinator: Arc<DesiredWatchCoordinator>,
+        _directory: TempDir,
     }
 
     impl Fixture {
@@ -2461,6 +2479,38 @@ mod tests {
             Some(current),
             "the revision and the generation must come from the same authority",
         );
+    }
+
+    #[test]
+    fn a_replayed_cleanup_receipt_carries_the_original_revision_after_a_later_edit() {
+        let fixture = Fixture::new(Arc::new(Handoff::watching(Arc::new(Owner::default()))));
+        let key = section(1);
+        let mutation = DesiredWatchMutationV1 {
+            contract_version: 1,
+            section: key.clone(),
+            policy: Some(WatchPolicyV1::default()),
+            based_on_revision: 0,
+            authority_generation: 1,
+            mutation_id: watch_trace(31),
+        };
+        let first = fixture
+            .coordinator
+            .submit_with_revisions(&mutation, true)
+            .unwrap()
+            .committed
+            .unwrap();
+        let second = fixture
+            .submit(&key, Some(WatchPolicyV1::default()), first.revision, 1, 32)
+            .committed
+            .unwrap();
+        assert_ne!(first.revision, second.revision);
+        let replay = fixture
+            .coordinator
+            .submit_with_revisions(&mutation, true)
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.committed.unwrap().revision, first.revision);
+        assert_eq!(revision_of(&replay.state.unwrap(), &key), second.revision);
     }
 
     /// A COMMIT whose row is legitimately gone by the time it is stamped.

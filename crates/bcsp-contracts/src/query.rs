@@ -1716,37 +1716,3 @@ pub struct SectionDetailResponseV1 {
     pub variant: NormalizedCourseVariantV1,
     pub section: SectionQueryItemV1,
 }
-
-// V2 is a wire-shape revision over the established query result model. These
-// aliases let new callers state the active contract explicitly without
-// duplicating result DTOs whose fields did not change.
-pub type FilterSchemaV2 = FilterSchemaV1;
-pub type FilterFieldSchemaV2 = FilterFieldSchemaV1;
-pub type FilterRequestV2 = FilterRequestV1;
-pub type FilterValuesInputV2 = FilterValuesInputV1;
-pub type NormalizedFilterValuesV2 = NormalizedFilterValuesV1;
-pub type CourseQueryRequestV2 = CourseQueryRequestV1;
-pub type CourseQueryResponseV2 = CourseQueryResponseV1;
-pub type SectionQueryRequestV2 = SectionQueryRequestV1;
-pub type SectionQueryResponseV2 = SectionQueryResponseV1;
-
-// V3 changes the strict request values while preserving the established Rust
-// DTO names and additive result shape. These aliases make the active contract
-// explicit at call sites without creating parallel evaluation models.
-pub type FilterSchemaV3 = FilterSchemaV1;
-pub type FilterFieldSchemaV3 = FilterFieldSchemaV1;
-pub type FilterRequestV3 = FilterRequestV1;
-pub type FilterValuesInputV3 = FilterValuesInputV1;
-pub type NormalizedFilterValuesV3 = NormalizedFilterValuesV1;
-pub type CourseQueryRequestV3 = CourseQueryRequestV1;
-pub type CourseQueryResponseV3 = CourseQueryResponseV1;
-pub type SectionQueryRequestV3 = SectionQueryRequestV1;
-pub type SectionQueryResponseV3 = SectionQueryResponseV1;
-
-pub fn filter_schema_v2() -> FilterSchemaV2 {
-    filter_schema_v1()
-}
-
-pub fn filter_schema_v3() -> FilterSchemaV3 {
-    filter_schema_v1()
-}

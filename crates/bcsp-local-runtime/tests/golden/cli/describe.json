@@ -13,11 +13,11 @@
       "durations": "A duration is a whole number and one unit, s, m or h: 90s, 10m, 2h.",
       "keys": "TERM is a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. CAMPUS is read in upper case. A section is written TERM/CAMPUS/INDEX, such as 92026/NB/09223, and a course TERM/CAMPUS/COURSE, such as 92026/NB/01:198:111.",
       "help": "RBCSP.exe help [COMMAND...] prints text help; -h or --help after a command prints the help of that command.",
-      "stdout": "A command writes exactly one JSON document and a line feed: {cliContract, ok: true, command, data, meta} on success, {cliContract, ok: false, command, error, data?, meta} on failure. ok is true exactly when the exit code is 0. Two commands succeed with other output: help writes text, and serve writes the console text of the instance it runs. Both still answer a usage error with a JSON document.",
+      "stdout": "watch events and watch wait --stream emit JSON Lines ending with the usual envelope. Other JSON commands write one document and a line feed: {cliContract, ok: true, command, data, meta} on success, {cliContract, ok: false, command, error, data?, meta} on failure. ok is true exactly when the exit code is 0. Two commands succeed with other output: help writes text, and serve writes the console text of the instance it runs. Both still answer a usage error with a JSON document.",
       "data": "In data, a field whose value is not known is null and named in the unknownFields of the object that holds it; an object without unknownFields of its own, such as open or permission, has its unknown fields named with their path in the object around it, as open.observedAt. A null field not named there is one the source leaves empty. An enumerated field such as modality, synchronicity or prerequisite may instead hold a value of its own such as UNKNOWN, UNKNOWN_CONFLICT or UNSPECIFIED, which is how the source states that it does not know; such a value is not named in unknownFields. Every open status carries state, observedAt, freshUntil, uncertainty and source, and freshAtEvaluation, which is true only while freshUntil is later than meta.evaluatedAt. A list that --max-bytes shortened loses whole items from its end and says so in truncated: {returned, omitted, reason: MAX_BYTES}. meta.view is the view of a command with --view: summary keeps the fields a caller needs, full is the instance's data unchanged.",
       "stderr": "Empty unless --verbose is given; its text is not part of the interface.",
       "encoding": "Characters outside ASCII are written as \\uXXXX escapes unless --utf8 is given. Lines end with a line feed. Times are RFC 3339 in UTC.",
-      "instance": "Commands that need the instance read data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and use the instance at the address it names. That instance is not checked further to belong to this package: a record left by an instance that was ended abnormally can name a port another RBCSP package's instance took later."
+      "instance": "Commands that need the instance read data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and use the instance at the address it names. A reported installation digest must match the canonical package directory. Legacy instances without the digest allow compatible reads and report INSTANCE_RELEASE_MISMATCH."
     },
     "globalOptions": [
       {
@@ -114,7 +114,7 @@
         "min": "1024",
         "max": "67108864",
         "filterFieldId": null,
-        "description": "The largest JSON document the command writes. A longer list loses whole items from its end and says so in truncated; any other longer result fails with OUTPUT_TOO_LARGE."
+        "description": "Maximum bytes including LF for each JSON Lines event and the final success or error envelope. Lists and timeout sections lose whole items and report truncated. An indivisible oversized result returns OUTPUT_TOO_LARGE."
       },
       {
         "name": "--pretty",
@@ -286,9 +286,9 @@
         "phase": "P1",
         "summary": "Report whether the instance of this package is running, without starting one.",
         "description": [
-          "Reads data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and asks the instance at the address it names about itself. Nothing is started and no data folder is created. The instance is not checked further to belong to this package: a record left by an instance that was ended abnormally can name a port another RBCSP package's instance took later.",
+          "Reads data\\rbcsp.instance.lock next to RBCSP.exe, the record of this package, and asks the instance at the address it names about itself. Nothing is started and no data folder is created. The installation digest is checked against the canonical package directory. A record pointing to another package reports FOREIGN_PACKAGE. Older instances without this digest serve compatible reads with an INSTANCE_RELEASE_MISMATCH warning.",
           "A running instance is reported with its mode (BROWSER when a person started it, HEADLESS when it was started for a client), whether it is exiting, its process ID, start time, open pages and watch connections, and, for a headless instance, the earliest time it exits if nothing uses it. Asking is an API request: it starts the idle period of a headless instance again, so with nothing attached that time is the idle period from now.",
-          "When none is running, lockRecord says what the record holds: ABSENT, no record; EMPTY, an instance has taken the package and is still starting, or one ended before it wrote its address; INVALID, not an address an instance writes; UNHEALTHY, an address where no instance answers."
+          "When none is running, lockRecord says what the record holds: ABSENT, no record; EMPTY, an instance has taken the package and is still starting, or one ended before it wrote its address; INVALID, not an address an instance writes; UNHEALTHY, an address where no instance answers. FOREIGN_PACKAGE identifies an address served by a different installation."
         ],
         "usage": "RBCSP.exe instance status [options]",
         "arguments": [],
@@ -300,7 +300,7 @@
           "--verbose"
         ],
         "outputFormat": "json",
-        "output": "Running: data {running: true, origin, mode, lifecycle, release, pid, startedAt, pages, watchConnections, idleExit, unknownFields}. Not running: data {running: false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY}. Both exit 0.",
+        "output": "Running: data {running: true, origin, mode, lifecycle, release, pid, startedAt, pages, watchConnections, idleExit, unknownFields}. Not running: data {running: false, lockRecord: ABSENT|EMPTY|INVALID|UNHEALTHY|FOREIGN_PACKAGE}. Both exit 0.",
         "mapsTo": [
           "data\\rbcsp.instance.lock, read without locking it",
           "GET /api/v1/local/instance",
@@ -375,6 +375,10 @@
           "RBCSP.exe instance start --idle-exit 30m --start-timeout 90s"
         ],
         "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
           {
             "code": "USAGE_ERROR",
             "codeSet": "CLI"
@@ -461,6 +465,10 @@
           "RBCSP.exe instance stop --force --wait 30s"
         ],
         "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
           {
             "code": "USAGE_ERROR",
             "codeSet": "CLI"
@@ -559,15 +567,49 @@
       },
       {
         "path": "service status",
+        "constraints": [
+          "Every --campus requires --term. Supplying only --term expands its offered or ready campuses."
+        ],
         "phase": "P1",
         "summary": "Report whether the instance's course data is ready, by term and campus.",
         "description": [
           "Reads the service status the browser page shows: the overall level; whether the instance has listed the terms and campuses it offers; the term window, with the current term, the next term and every term the instance offers; and for each term and campus (a target) whether its search data can be used, what is being fetched, when it was last complete and when the next attempt is due.",
           "The instance keeps its listing in its data folder, so discovery.availability is UNAVAILABLE_NO_FIRST_SUCCESS only until the first listing in a data folder that has never had one, as in a new package. Until then the instance serves no term, and the other query commands wait for the listing for --wait-ready and end with DISCOVERY_NOT_READY (exit 6).",
-          "After it, a command on a target that is not usable waits for --wait-ready and ends with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms whose autoManaged is true, the current and the next; a target of another term of the window is usable only once the term is pulled in the page, and while nothing is downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a term ID as a season and year, such as Fall 2026 for 92026."
+          "After it, a command on a target that is not usable waits for --wait-ready and ends with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms whose autoManaged is true, the current and the next; a target of another term of the window is usable only after the term is pulled, and while nothing is downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a term ID as a season and year, such as Fall 2026 for 92026."
         ],
         "usage": "RBCSP.exe service status [options]",
-        "arguments": [],
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A campus to list: NB, NK or CM, in any case. Without --campus every campus the instance offers for the term is listed, and each must be ready."
+          }
+        ],
         "globalOptions": [
           "--view",
           "--timeout",
@@ -582,9 +624,12 @@
         "outputFormat": "json",
         "output": "Summary: data {observedAt, level, discovery: {availability, lastSuccessAt, errorCode}, termWindow: {currentTerm, nextTerm, visibleTerms: [{term, label, relativeOffset, publication, autoManaged, manualPullAllowed, watchable, unknownFields}]}, targets: [{target, usable, snapshotAvailability, workState, stage, lastCompleteAt, nextRetryAt, errorCode}], issues: [{component, target, code, severity, recovery, retryAt}]}; a target is written TERM/CAMPUS. Full: the instance's ServiceStatusV2 unchanged.",
         "mapsTo": [
+          "POST /api/v1/catalog/discovery to expand --term when --campus is omitted",
+          "With --term, authenticated GET with activeTerm and one activeCampus per requested or offered campus.",
           "GET /api/v1/service/status, without activeTerm and activeCampus"
         ],
         "examples": [
+          "RBCSP.exe service status --term current --campus NB",
           "RBCSP.exe service status",
           "RBCSP.exe service status --view full --pretty"
         ],
@@ -618,6 +663,22 @@
             "codeSet": "SHARED"
           },
           {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
             "code": "OUTPUT_TOO_LARGE",
             "codeSet": "CLI"
           },
@@ -637,7 +698,7 @@
         "summary": "List the subject codes and names of a term, for --subject.",
         "description": [
           "Reads the subject dictionary of the term, on the campuses given or on every campus the instance offers for the term, and keeps the subjects whose code or name contains --query, ignoring case. Each subject is listed for each campus that has it.",
-          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term not pulled in the page, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
+          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term awaiting terms pull, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
         ],
         "usage": "RBCSP.exe catalog subjects --term TERM [options]",
         "arguments": [
@@ -654,7 +715,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -804,7 +865,7 @@
         "summary": "List the core curriculum codes of a term and what they stand for, for --core.",
         "description": [
           "Reads the core code dictionaries derived from the published course data of the term, on the campuses given or on every campus the instance offers for the term, and keeps the codes whose code or description contains --query, ignoring case. A code that several campuses describe the same way is listed once, with those campuses.",
-          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term not pulled in the page, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
+          "The instance first checks the term and campuses as it checks those of a search, and the command ends the way a search does: INVALID_FILTER or TERM_NOT_OFFERED (exit 4) for a term or campus it does not offer, SEARCH_DATA_NOT_READY (exit 6) after --wait-ready for one whose course data is still being prepared, TERM_NOT_PULLED (exit 4) for a term awaiting terms pull, and DISCOVERY_NOT_READY (exit 6) before its first listing of terms. A list is never given for a campus whose data is not ready."
         ],
         "usage": "RBCSP.exe catalog core-codes --term TERM [options]",
         "arguments": [
@@ -821,7 +882,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1025,7 +1086,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1184,7 +1245,7 @@
             "min": null,
             "max": null,
             "filterFieldId": "FLT-C01",
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1467,6 +1528,31 @@
             "max": null,
             "filterFieldId": "FLT-S07",
             "description": "A meeting location, as RBCSP.exe filters options meeting-location lists them, in any case. Every meeting a student travels to must be at one of the locations given, or the section is left out; online and remote meetings do not count, and one marked optional is ignored. A section with no meeting elsewhere stays in the results with match UNCERTAIN when a meeting has no location data, or it is not known whether it is attended in person. A section with no meetings matches when it is taught online and otherwise stays with match UNCERTAIN."
+          },
+          {
+            "name": "--location-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "MODE",
+            "required": false,
+            "repeatable": false,
+            "default": "any-meeting",
+            "values": [
+              "any-meeting",
+              "all-required-meetings"
+            ],
+            "valueAliases": {
+              "any-meeting": [
+                "ANY_MEETING"
+              ],
+              "all-required-meetings": [
+                "ALL_REQUIRED_MEETINGS"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Sets meetingLocations.mode in the request. The current local query engine matches locations across all required in-person meetings for both modes. Explicit any-meeting with --location returns LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED."
           },
           {
             "name": "--exam",
@@ -1862,7 +1948,7 @@
             "min": null,
             "max": null,
             "filterFieldId": "FLT-C01",
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window has data only once it is pulled in the page (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -2145,6 +2231,31 @@
             "max": null,
             "filterFieldId": "FLT-S07",
             "description": "A meeting location, as RBCSP.exe filters options meeting-location lists them, in any case. Every meeting a student travels to must be at one of the locations given, or the section is left out; online and remote meetings do not count, and one marked optional is ignored. A section with no meeting elsewhere stays in the results with match UNCERTAIN when a meeting has no location data, or it is not known whether it is attended in person. A section with no meetings matches when it is taught online and otherwise stays with match UNCERTAIN."
+          },
+          {
+            "name": "--location-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "MODE",
+            "required": false,
+            "repeatable": false,
+            "default": "any-meeting",
+            "values": [
+              "any-meeting",
+              "all-required-meetings"
+            ],
+            "valueAliases": {
+              "any-meeting": [
+                "ANY_MEETING"
+              ],
+              "all-required-meetings": [
+                "ALL_REQUIRED_MEETINGS"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Sets meetingLocations.mode in the request. The current local query engine matches locations across all required in-person meetings for both modes. Explicit any-meeting with --location returns LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED."
           },
           {
             "name": "--exam",
@@ -2521,7 +2632,7 @@
         "description": [
           "Asks the instance's open-seat record of each term and campus, one request for each, about the sections given. state is OPEN, CLOSED or UNKNOWN as the instance last observed it; freshness is FRESH while that observation is within its freshness window, STALE after it, and UNKNOWN without one; ageSeconds is the age of the observation at meta.evaluatedAt.",
           "A key the course data does not contain is listed in notFound; when no key is found the command ends with SECTIONS_NOT_FOUND, exit 5. Each answered request also asks the instance to keep refreshing the term and campus for the next two minutes.",
-          "One request takes about a second against a full database and holds the instance's storage while it runs, so repeating this command in a tight loop slows the page and every other command. Waiting for a seat belongs to the watch commands of a later phase."
+          "Use RBCSP.exe watch wait to wait for a seat to open instead of polling open status."
         ],
         "usage": "RBCSP.exe open status <KEY...> [options]",
         "arguments": [
@@ -2632,6 +2743,2357 @@
             "codeSet": "CLI"
           }
         ]
+      },
+      {
+        "path": "watch list",
+        "phase": "P2",
+        "summary": "List desired watches and their current physical state.",
+        "description": [
+          "A legacy instance can omit its audience count. watchConnections is then null, and the reason WATCH_CONNECTION_COUNT_UNKNOWN marks each unverified entry."
+        ],
+        "usage": "RBCSP.exe watch list [options]",
+        "arguments": [
+          {
+            "name": "--include-removed",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Include records with a null policy."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Authority generation, read time, audience count and entries with state, reason and failure. Full includes each materialization stamp.",
+        "mapsTo": [
+          "GET /api/v1/local/desired-watch",
+          "GET /api/v1/local/instance"
+        ],
+        "examples": [
+          "RBCSP.exe watch list --include-removed"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          }
+        ]
+      },
+      {
+        "path": "watch add",
+        "phase": "P2",
+        "summary": "Save a watch policy for one or more sections.",
+        "description": [],
+        "usage": "RBCSP.exe watch add <KEY...> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "MODE",
+            "required": false,
+            "repeatable": false,
+            "default": "one-shot",
+            "values": [
+              "one-shot",
+              "continuous"
+            ],
+            "valueAliases": {
+              "one-shot": [
+                "ONE_SHOT"
+              ],
+              "continuous": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Notification mode for each section."
+          },
+          {
+            "name": "--max-audible",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "3",
+            "values": null,
+            "valueAliases": null,
+            "min": "1",
+            "max": "9007199254740991",
+            "filterFieldId": null,
+            "description": "Maximum number of audible starts."
+          },
+          {
+            "name": "--continuous-duration",
+            "positional": false,
+            "kind": "duration-or-unlimited",
+            "valueName": "DURATION|unlimited",
+            "required": false,
+            "repeatable": false,
+            "default": "10m",
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Duration of a continuous alert."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Mutation outcome, changed rows and polling note.",
+        "mapsTo": [
+          "GET and PUT /api/v1/local/desired-watch",
+          "PUT /api/v1/local/desired-watch/batch"
+        ],
+        "examples": [
+          "RBCSP.exe watch add current/NB/09223 --mode continuous"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INVALID_LOCAL_STATE",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STORAGE_FULL",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STALE_GENERATION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STALE_REVISION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "AUTHORITY_FULL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "LIMIT_EXCEEDED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MUTATION_ID_CONFLICT",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch remove",
+        "phase": "P2",
+        "summary": "Remove desired watches using their current revisions.",
+        "description": [],
+        "usage": "RBCSP.exe watch remove <KEY...> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Mutation outcome and changed flag for each section.",
+        "mapsTo": [
+          "GET and PUT /api/v1/local/desired-watch",
+          "PUT /api/v1/local/desired-watch/batch"
+        ],
+        "examples": [
+          "RBCSP.exe watch remove current/NB/09223"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INVALID_LOCAL_STATE",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STORAGE_FULL",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STALE_GENERATION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STALE_REVISION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "AUTHORITY_FULL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "LIMIT_EXCEEDED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MUTATION_ID_CONFLICT",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch wait",
+        "phase": "P2",
+        "summary": "Wait for fresh evidence that any requested section is open.",
+        "description": [
+          "On an older instance that omits its installation ID, use --no-add for a read-only wait.",
+          "The initial status must be OPEN and FRESH within --max-age. Later OPEN observations must still be fresh when received. Coverage measures the time all requested sections had verified running stamps and a live connection.",
+          "When the wait adds rows, it reserves up to 10 percent of its remaining timeout (at most 250 ms) for the final read and optional conditional deletion. desiredWatch reports unverified cleanup."
+        ],
+        "usage": "RBCSP.exe watch wait <KEY...> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--stream",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Write process events as JSON Lines."
+          },
+          {
+            "name": "--max-age",
+            "positional": false,
+            "kind": "duration",
+            "valueName": "DURATION",
+            "required": false,
+            "repeatable": false,
+            "default": "60s",
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Maximum age of OPEN evidence accepted at the start."
+          },
+          {
+            "name": "--no-add",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Require every section to have a saved watch policy."
+          },
+          {
+            "name": "--remove-added",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Remove watches added by this wait if their revisions still match. Cancellation (Ctrl+C) stops further persistent writes. Check desiredWatch.unverified and cleanupError with RBCSP.exe watch list."
+          },
+          {
+            "name": "--max-reconnects",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "3",
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Maximum number of reconnection attempts."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "OPEN evidence or the reason the wait ended, last observations, coverage in seconds and the disposition of added watches. With --stream, compact JSON Lines ends with the result envelope.",
+        "mapsTo": [
+          "GET /api/v1/service/status",
+          "POST /api/v1/open/batch-status",
+          "GET and PUT /api/v1/local/desired-watch",
+          "PUT /api/v1/local/desired-watch/batch for several missing keys; commitRevision=original when cleanup is requested",
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch wait current/NB/09223 --timeout 90s --remove-added"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INVALID_LOCAL_STATE",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STORAGE_FULL",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STALE_GENERATION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STALE_REVISION",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "AUTHORITY_FULL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "LIMIT_EXCEEDED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MUTATION_ID_CONFLICT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SECTIONS_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "NOT_WATCHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "NOT_IN_WATCH_LIST",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "terms pull",
+        "phase": "P3",
+        "summary": "Request course data for a manual term in the local window.",
+        "description": [],
+        "usage": "RBCSP.exe terms pull <TERM> [options]",
+        "arguments": [
+          {
+            "name": "TERM",
+            "positional": true,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+          }
+        ],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Term, disposition and targetCount. Full includes the response contract version.",
+        "mapsTo": [
+          "POST /api/v1/local/terms/pull"
+        ],
+        "examples": [
+          "RBCSP.exe terms pull summer-2026"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_OUT_OF_RANGE",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "TERM_NOT_PUBLISHED",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          }
+        ]
+      },
+      {
+        "path": "history",
+        "phase": "P3",
+        "summary": "Read the first page of episode history.",
+        "description": [],
+        "usage": "RBCSP.exe history [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Episode summaries, total, limit and offset. Full includes all stored episode fields.",
+        "mapsTo": [
+          "GET /api/v1/local/history"
+        ],
+        "examples": [
+          "RBCSP.exe history"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          }
+        ]
+      },
+      {
+        "path": "filters validate",
+        "phase": "P3",
+        "summary": "Validate dynamic filters for a course search.",
+        "description": [],
+        "usage": "RBCSP.exe filters validate --term TERM [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C01",
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C02",
+            "description": "A campus to search: NB, NK or CM, in any case. Without --campus the instance searches every campus it offers for the term."
+          },
+          {
+            "name": "--subject",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C03",
+            "description": "A subject code such as 198, as RBCSP.exe catalog subjects lists them."
+          },
+          {
+            "name": "--keyword",
+            "positional": false,
+            "kind": "text",
+            "valueName": "WORD",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C04",
+            "description": "A keyword: a whole word from the keyword list of the term and campus, as RBCSP.exe filters options keyword lists it, or a course code such as 01:198:111; the case of the letters A to Z does not matter. The instance refuses any other word, a part of a listed word included, with INVALID_FILTER_OPTION. A course must contain every keyword given; a value with spaces is one keyword per word, and 32 keywords at most."
+          },
+          {
+            "name": "--course-number-band",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C05",
+            "description": "The hundreds of the course number, a multiple of 100: 300 for courses numbered 300 to 399."
+          },
+          {
+            "name": "--level",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LEVEL",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C06",
+            "description": "A course level, as RBCSP.exe filters options course-level lists the levels, in any case."
+          },
+          {
+            "name": "--credits",
+            "positional": false,
+            "kind": "credit-range",
+            "valueName": "MIN..MAX",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C07",
+            "description": "Credits from MIN to MAX, both included: 3..4, ..3 or 3..; a bound may have two decimals, such as 1.5."
+          },
+          {
+            "name": "--core",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C08",
+            "description": "A core curriculum code, as RBCSP.exe catalog core-codes lists them, in any case. --core-mode says whether a course needs any of them or all."
+          },
+          {
+            "name": "--core-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|all",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "all"
+            ],
+            "valueAliases": {
+              "any": [],
+              "all": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Whether a course needs any of the --core codes or all of them."
+          },
+          {
+            "name": "--prerequisite",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|has|none-reported",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "has",
+              "none-reported"
+            ],
+            "valueAliases": {
+              "any": [],
+              "has": [],
+              "none-reported": [
+                "NONE_REPORTED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-C09",
+            "description": "has keeps the courses that state a prerequisite, none-reported those that state none, and any does not filter. A course whose prerequisite is not known is left out unless --include-incomplete prerequisite is given."
+          },
+          {
+            "name": "--index",
+            "positional": false,
+            "kind": "text",
+            "valueName": "INDEX",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S01",
+            "description": "A section index: five digits, such as 09223."
+          },
+          {
+            "name": "--open-status",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "open|closed|unknown",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "open",
+              "closed",
+              "unknown"
+            ],
+            "valueAliases": {
+              "open": [],
+              "closed": [],
+              "unknown": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S03",
+            "description": "Keep the sections whose open status is one of these values. Only fresh, certain evidence decides: a section whose evidence is past its freshUntil, UNKNOWN or uncertain stays in the results with match UNCERTAIN and FLT-S03 in uncertainFilters, unless unknown is among the values, which is the value of exactly those sections and makes them match. So a section kept for open has open seats by the instance's evidence only when its match.outcome is MATCH."
+          },
+          {
+            "name": "--modality",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "in-person|online|hybrid",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "in-person",
+              "online",
+              "hybrid"
+            ],
+            "valueAliases": {
+              "in-person": [
+                "ON_CAMPUS_OR_IN_PERSON"
+              ],
+              "online": [],
+              "hybrid": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04a",
+            "description": "How a section is taught. A section whose modality is not known is left out unless --include-incomplete modality is given."
+          },
+          {
+            "name": "--sync",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "sync|async|mixed",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "sync",
+              "async",
+              "mixed"
+            ],
+            "valueAliases": {
+              "sync": [],
+              "async": [],
+              "mixed": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S04b",
+            "description": "Whether a section meets at set times (sync), never at set times (async), or both (mixed). A section whose synchronicity is not known is left out unless --include-incomplete synchronicity is given."
+          },
+          {
+            "name": "--instructor",
+            "positional": false,
+            "kind": "text",
+            "valueName": "NAME",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S05",
+            "description": "An instructor's name as RBCSP.exe filters options instructor lists it."
+          },
+          {
+            "name": "--available",
+            "positional": false,
+            "kind": "window",
+            "valueName": "DAY@HH:MM-HH:MM",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S06",
+            "description": "A time the student is free, such as TUE@12:00-18:00; DAY is MON to SUN and 24:00 may end a day. Every meeting with a day and times must fit inside one window on each of its days, start and end included, or the section is left out. Windows are not joined: 09:00-10:00 and 10:00-11:00 do not hold a meeting from 09:30 to 10:30. When all such meetings fit and another meeting has no usable times (TBA), the section stays in the results with match UNCERTAIN. A section with no meetings matches when it is asynchronous and otherwise stays with match UNCERTAIN; an asynchronous meeting always fits, and one marked optional is ignored. At most 64 windows."
+          },
+          {
+            "name": "--location",
+            "positional": false,
+            "kind": "text",
+            "valueName": "LOCATION",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S07",
+            "description": "A meeting location, as RBCSP.exe filters options meeting-location lists them, in any case. Every meeting a student travels to must be at one of the locations given, or the section is left out; online and remote meetings do not count, and one marked optional is ignored. A section with no meeting elsewhere stays in the results with match UNCERTAIN when a meeting has no location data, or it is not known whether it is attended in person. A section with no meetings matches when it is taught online and otherwise stays with match UNCERTAIN."
+          },
+          {
+            "name": "--location-mode",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "MODE",
+            "required": false,
+            "repeatable": false,
+            "default": "any-meeting",
+            "values": [
+              "any-meeting",
+              "all-required-meetings"
+            ],
+            "valueAliases": {
+              "any-meeting": [
+                "ANY_MEETING"
+              ],
+              "all-required-meetings": [
+                "ALL_REQUIRED_MEETINGS"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Sets meetingLocations.mode in the request. The current local query engine matches locations across all required in-person meetings for both modes. Explicit any-meeting with --location returns LOCATION_MODE_EVALUATED_AS_ALL_REQUIRED."
+          },
+          {
+            "name": "--exam",
+            "positional": false,
+            "kind": "text",
+            "valueName": "CODE",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S09",
+            "description": "An exam code, as RBCSP.exe filters options exam-code lists them, in any case."
+          },
+          {
+            "name": "--permission",
+            "positional": false,
+            "kind": "enum",
+            "valueName": "any|required|not-required",
+            "required": false,
+            "repeatable": false,
+            "default": "any",
+            "values": [
+              "any",
+              "required",
+              "not-required"
+            ],
+            "valueAliases": {
+              "any": [],
+              "required": [],
+              "not-required": [
+                "NOT_REQUIRED"
+              ]
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": "FLT-S10",
+            "description": "required keeps the sections that need a special permission number to add, not-required those that do not, and any does not filter."
+          },
+          {
+            "name": "--include-incomplete",
+            "positional": false,
+            "kind": "enum-list",
+            "valueName": "FILTERS",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": [
+              "prerequisite",
+              "modality",
+              "synchronicity"
+            ],
+            "valueAliases": {
+              "prerequisite": [],
+              "modality": [],
+              "synchronicity": []
+            },
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Keep, with match UNCERTAIN, the results whose prerequisite, modality or synchronicity is not known instead of leaving them out, for the filters named, separated by commas."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "The validation result, including rejected dynamic values.",
+        "mapsTo": [
+          "POST /api/v1/query/validate-dynamic-filters"
+        ],
+        "examples": [
+          "RBCSP.exe filters validate --term current --campus NB --subject 198"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER_OPTION",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "filters schema",
+        "phase": "P3",
+        "summary": "Read the definitions of the 18 query filter fields.",
+        "description": [],
+        "usage": "RBCSP.exe filters schema [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "The filter schema returned by the instance.",
+        "mapsTo": [
+          "GET /api/v1/query/filter-schema"
+        ],
+        "examples": [
+          "RBCSP.exe filters schema"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER_OPTION",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "open target",
+        "phase": "P3",
+        "summary": "Read refresh, scheduler, breaker and freshness data for one target.",
+        "description": [],
+        "usage": "RBCSP.exe open target --term TERM --campus CAMPUS [options]",
+        "arguments": [
+          {
+            "name": "--term",
+            "positional": false,
+            "kind": "term",
+            "valueName": "TERM",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+          },
+          {
+            "name": "--campus",
+            "positional": false,
+            "kind": "campus",
+            "valueName": "CAMPUS",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "One product campus."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "The OpenRefreshStatusV1 for the term and campus.",
+        "mapsTo": [
+          "POST /api/v1/open/status"
+        ],
+        "examples": [
+          "RBCSP.exe open target --term current --campus NB"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INVALID_FILTER_OPTION",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "TERM_NOT_OFFERED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "TERM_NOT_PULLED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "CATALOG_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "SEARCH_DATA_NOT_READY",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "DISCOVERY_NOT_READY",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "UPSTREAM_UNAVAILABLE",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch events",
+        "phase": "P3",
+        "summary": "Stream watch events until the deadline.",
+        "description": [],
+        "usage": "RBCSP.exe watch events [options]",
+        "arguments": [
+          {
+            "name": "--section",
+            "positional": false,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": false,
+            "repeatable": true,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Only emit events for these section keys. Accepts multiple keys."
+          },
+          {
+            "name": "--max-reconnects",
+            "positional": false,
+            "kind": "integer",
+            "valueName": "N",
+            "required": false,
+            "repeatable": false,
+            "default": "3",
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Maximum number of reconnection attempts."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json-lines",
+        "output": "One compact JSON line per event, followed by the result envelope with counts and reconnects.",
+        "mapsTo": [
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch events --section current/NB/09223 --timeout 30s"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch ack",
+        "constraints": [
+          "Use --all alone or supply KEY and --episode UUID together. --watch-id applies only to the single-episode form."
+        ],
+        "phase": "P3",
+        "summary": "Acknowledge a continuous episode or all active episodes.",
+        "description": [],
+        "usage": "RBCSP.exe watch ack [KEY] [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--all",
+            "positional": false,
+            "kind": "flag",
+            "valueName": null,
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Acknowledge all active continuous episodes."
+          },
+          {
+            "name": "--episode",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Episode identifier from watch events."
+          },
+          {
+            "name": "--watch-id",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Active watch identifier. Defaults to the current materialized watch."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Private receipt and events produced by this command.",
+        "mapsTo": [
+          "GET /api/v1/local/desired-watch",
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch ack --all"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RECEIPTS_UNSUPPORTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "WATCH_NOT_ACTIVE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "EPISODE_ACTION_REJECTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WATCH_TARGET_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch dismiss",
+        "phase": "P3",
+        "summary": "Dismiss a specific alert.",
+        "description": [],
+        "usage": "RBCSP.exe watch dismiss <KEY> --alert UUID --episode UUID [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--alert",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Alert identifier from watch events."
+          },
+          {
+            "name": "--episode",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Episode identifier from watch events."
+          },
+          {
+            "name": "--watch-id",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Active watch identifier. Defaults to the current materialized watch."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Private receipt and events produced by this command.",
+        "mapsTo": [
+          "GET /api/v1/local/desired-watch",
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch dismiss current/NB/09223 --episode 12345678-1234-4123-8123-123456789abc --alert 22345678-1234-4123-8123-123456789abc"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RECEIPTS_UNSUPPORTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "WATCH_NOT_ACTIVE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "EPISODE_ACTION_REJECTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WATCH_TARGET_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch resume",
+        "phase": "P3",
+        "summary": "Resume a timed-out continuous episode.",
+        "description": [],
+        "usage": "RBCSP.exe watch resume <KEY> --episode UUID [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--episode",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Episode identifier from watch events."
+          },
+          {
+            "name": "--watch-id",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Active watch identifier. Defaults to the current materialized watch."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Private receipt and events produced by this command.",
+        "mapsTo": [
+          "GET /api/v1/local/desired-watch",
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch resume current/NB/09223 --episode 12345678-1234-4123-8123-123456789abc"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RECEIPTS_UNSUPPORTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "WATCH_NOT_ACTIVE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "EPISODE_ACTION_REJECTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WATCH_TARGET_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "watch reset-audible",
+        "phase": "P3",
+        "summary": "Reset the audible count of an active watch.",
+        "description": [],
+        "usage": "RBCSP.exe watch reset-audible <KEY> [options]",
+        "arguments": [
+          {
+            "name": "KEY",
+            "positional": true,
+            "kind": "section-key",
+            "valueName": "KEY",
+            "required": true,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM takes every form --term takes and CAMPUS is read in upper case."
+          },
+          {
+            "name": "--watch-id",
+            "positional": false,
+            "kind": "uuid",
+            "valueName": "UUID",
+            "required": false,
+            "repeatable": false,
+            "default": null,
+            "values": null,
+            "valueAliases": null,
+            "min": null,
+            "max": null,
+            "filterFieldId": null,
+            "description": "Active watch identifier. Defaults to the current materialized watch."
+          }
+        ],
+        "globalOptions": [
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Private receipt and events produced by this command.",
+        "mapsTo": [
+          "GET /api/v1/local/desired-watch",
+          "WebSocket /api/v1/watch"
+        ],
+        "examples": [
+          "RBCSP.exe watch reset-audible current/NB/09223"
+        ],
+        "errorCodes": [
+          {
+            "code": "INSTANCE_PACKAGE_UNVERIFIED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "RECEIPTS_UNSUPPORTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "WATCH_NOT_ACTIVE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "EPISODE_ACTION_REJECTED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WATCH_TARGET_NOT_FOUND",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "WAIT_INTERRUPTED",
+            "codeSet": "CLI"
+          }
+        ]
+      },
+      {
+        "path": "settings get",
+        "phase": "P3",
+        "summary": "Read local settings.",
+        "description": [],
+        "usage": "RBCSP.exe settings get [options]",
+        "arguments": [],
+        "globalOptions": [
+          "--view",
+          "--timeout",
+          "--no-start",
+          "--start-timeout",
+          "--wait-ready",
+          "--max-bytes",
+          "--pretty",
+          "--utf8",
+          "--verbose"
+        ],
+        "outputFormat": "json",
+        "output": "Current settings including refresh intervals and sound policy. Full includes the stored revision.",
+        "mapsTo": [
+          "GET /api/v1/local/settings"
+        ],
+        "examples": [
+          "RBCSP.exe settings get"
+        ],
+        "errorCodes": [
+          {
+            "code": "USAGE_ERROR",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_NOT_RUNNING",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_FAILED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_START_TIMEOUT",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_UNREACHABLE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INSTANCE_EXITED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "MALFORMED_REQUEST",
+            "codeSet": "SHARED"
+          },
+          {
+            "code": "RESPONSE_MALFORMED",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "OUTPUT_TOO_LARGE",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "INTERNAL",
+            "codeSet": "CLI"
+          },
+          {
+            "code": "STORAGE_BUSY",
+            "codeSet": "LOCAL"
+          },
+          {
+            "code": "INTERNAL_ERROR",
+            "codeSet": "LOCAL"
+          }
+        ]
       }
     ],
     "exitCodes": [
@@ -2688,7 +5150,7 @@
       {
         "code": 6,
         "name": "TEMPORARILY_UNAVAILABLE",
-        "nextAction": "Wait retryAfterSeconds, then repeat the same command.",
+        "nextAction": "Wait retryAfterSeconds when supplied. Otherwise retry later.",
         "httpStatuses": [
           429,
           503
@@ -2697,14 +5159,52 @@
       {
         "code": 7,
         "name": "WAIT_TIMEOUT",
-        "nextAction": "Decide whether to keep waiting. Reserved for the watch commands of a later phase.",
+        "nextAction": "Inspect the last observations and repeat the wait if needed.",
         "httpStatuses": []
       },
       {
         "code": 8,
         "name": "WAIT_INTERRUPTED",
-        "nextAction": "Repeat the wait. Reserved for the watch commands of a later phase.",
+        "nextAction": "Inspect the interruption reason before reconnecting.",
         "httpStatuses": []
+      }
+    ],
+    "desiredWatchOutcomes": [
+      {
+        "outcome": "COMMITTED",
+        "httpStatus": 200,
+        "exitCode": 0,
+        "nextAction": "Use the committed state."
+      },
+      {
+        "outcome": "STALE_GENERATION",
+        "httpStatus": 409,
+        "exitCode": 6,
+        "nextAction": "Read the authority again before retrying."
+      },
+      {
+        "outcome": "STALE_REVISION",
+        "httpStatus": 409,
+        "exitCode": 6,
+        "nextAction": "Read the row again before retrying."
+      },
+      {
+        "outcome": "AUTHORITY_FULL",
+        "httpStatus": 503,
+        "exitCode": 6,
+        "nextAction": "Retry the same mutation ID."
+      },
+      {
+        "outcome": "LIMIT_EXCEEDED",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "nextAction": "Reduce the watch list."
+      },
+      {
+        "outcome": "MUTATION_ID_CONFLICT",
+        "httpStatus": 409,
+        "exitCode": 4,
+        "nextAction": "Read the authority before another mutation."
       }
     ],
     "errorCodes": [
@@ -2715,7 +5215,7 @@
         "httpStatus": 400,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The instance refused the request itself; with httpStatus 403 or 421 the instance changed while the command ran and repeating it can succeed; otherwise compare RBCSP.exe version with RBCSP.exe instance status and run RBCSP.exe instance stop when the releases differ."
+        "hint": "HTTP 400 is exit 4 and requires correcting the request. HTTP 403 or 421 persisting after rediscovery is exit 3 and can be retried."
       },
       {
         "code": "UNSUPPORTED_PROTOCOL_VERSION",
@@ -2760,7 +5260,7 @@
         "httpStatus": 400,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The request was refused as given: the term must be one RBCSP.exe service status lists in termWindow.visibleTerms with publication PUBLISHED, the campus NB, NK or CM and one Rutgers lists for that term, and every filter value in a form RBCSP.exe help <command> describes; correct it and repeat the command."
+        "hint": "Check the visible term and its offered campuses in RBCSP.exe service status, and check filter values with RBCSP.exe filters validate."
       },
       {
         "code": "INVALID_FILTER_OPTION",
@@ -2850,7 +5350,7 @@
         "httpStatus": 400,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The instance refused the request body; compare RBCSP.exe version with RBCSP.exe instance status and run RBCSP.exe instance stop when the releases differ."
+        "hint": "HTTP 400 is exit 4 and requires correcting the request. HTTP 403 or 421 persisting after rediscovery is exit 3 and can be retried."
       },
       {
         "code": "UNSUPPORTED_PROTOCOL_VERSION",
@@ -3003,7 +5503,7 @@
         "httpStatus": 422,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The term is outside the terms this instance offers; choose a term from its term window."
+        "hint": "Choose a manual term in the local window. The current and next terms are managed automatically and require no manual pull."
       },
       {
         "code": "TERM_NOT_PUBLISHED",
@@ -3012,7 +5512,7 @@
         "httpStatus": 422,
         "exitCode": 4,
         "retryable": false,
-        "hint": "Rutgers has not published that term yet; choose another term."
+        "hint": "Rutgers may not have published the term, or the saved discovery list may be stale. Check service status and refresh discovery."
       },
       {
         "code": "STORAGE_BUSY",
@@ -3058,6 +5558,24 @@
         "exitCode": 3,
         "retryable": false,
         "hint": "No instance is running and --no-start was given; run RBCSP.exe instance start, or repeat the command without --no-start."
+      },
+      {
+        "code": "INSTANCE_PACKAGE_UNVERIFIED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 3,
+        "retryable": false,
+        "hint": "Close the older instance from its own console and start the executable in this package."
+      },
+      {
+        "code": "RECEIPTS_UNSUPPORTED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Run RBCSP.exe instance stop and start the updated instance before issuing episode commands."
       },
       {
         "code": "INSTANCE_START_FAILED",
@@ -3129,7 +5647,7 @@
         "httpStatus": null,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The instance's listing of terms and campuses has no campus for the term: it is outside the term window, or Rutgers has not published it. Repeat the command with a term RBCSP.exe service status lists in termWindow.visibleTerms with publication PUBLISHED."
+        "hint": "Use RBCSP.exe service status to choose a visible term and an offered campus. Ready targets can be queried while publication is UNKNOWN."
       },
       {
         "code": "TERM_NOT_PULLED",
@@ -3138,7 +5656,7 @@
         "httpStatus": null,
         "exitCode": 4,
         "retryable": false,
-        "hint": "The term in details is one the instance prepares only once it is pulled (autoManaged false in RBCSP.exe service status), and nothing is downloading its data, so waiting does not help. Ask the person to pull it with the Pull button of the term in the RBCSP page and repeat the command once service status reports its targets usable, or choose the current or the next term."
+        "hint": "Run RBCSP.exe terms pull <TERM> and repeat the query when service status reports the target usable."
       },
       {
         "code": "SECTIONS_NOT_FOUND",
@@ -3147,7 +5665,115 @@
         "httpStatus": null,
         "exitCode": 5,
         "retryable": false,
-        "hint": "No key given names a section in the course data of its term and campus; find the sections with RBCSP.exe sections search and repeat the command with their keys."
+        "hint": "Find the missing sections with RBCSP.exe sections search and repeat the command with their current keys."
+      },
+      {
+        "code": "NOT_WATCHABLE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Choose a watchable term from RBCSP.exe service status."
+      },
+      {
+        "code": "NOT_IN_WATCH_LIST",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Add the section with RBCSP.exe watch add or omit --no-add."
+      },
+      {
+        "code": "WATCH_NOT_ACTIVE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Read RBCSP.exe watch list for the current materialization stamp."
+      },
+      {
+        "code": "EPISODE_ACTION_REJECTED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Check the watch mode and current episode state with RBCSP.exe watch events."
+      },
+      {
+        "code": "WATCH_TARGET_NOT_FOUND",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 5,
+        "retryable": false,
+        "hint": "Read current watch, alert and episode identifiers with RBCSP.exe watch events."
+      },
+      {
+        "code": "STALE_GENERATION",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Read the current watch list and retry the requested change."
+      },
+      {
+        "code": "STALE_REVISION",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Read the current watch revision and retry the requested change."
+      },
+      {
+        "code": "AUTHORITY_FULL",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 6,
+        "retryable": true,
+        "hint": "Retry the request after the instance completes authority maintenance."
+      },
+      {
+        "code": "LIMIT_EXCEEDED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Remove unused watches before adding additional sections."
+      },
+      {
+        "code": "MUTATION_ID_CONFLICT",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Read the current watch list before submitting another mutation."
+      },
+      {
+        "code": "WAIT_TIMEOUT",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 7,
+        "retryable": false,
+        "hint": "Inspect the last observations before deciding how long to wait again."
+      },
+      {
+        "code": "WAIT_INTERRUPTED",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 8,
+        "retryable": true,
+        "hint": "Inspect the interruption reason and watch list before reconnecting."
       },
       {
         "code": "OUTPUT_TOO_LARGE",
