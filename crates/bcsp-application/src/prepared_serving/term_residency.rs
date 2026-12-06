@@ -9465,9 +9465,9 @@ mod tests {
             ),
             Err(PreparedServingError::SnapshotRebuilding)
         ));
-        let publications = f.registry.publishes.load(Ordering::Relaxed);
+        let publications = f.registry.publishes.load(Ordering::Acquire);
         tokio::time::sleep(Duration::from_millis(1150)).await;
-        assert_eq!(publications, f.registry.publishes.load(Ordering::Relaxed));
+        assert_eq!(publications, f.registry.publishes.load(Ordering::Acquire));
         drop(current);
         let ticket = worker.demand().begin_open_publication(bad.clone()).unwrap();
         record_target_open_failure(&mut f.routes.storage().lock().unwrap(), &bad);

@@ -3180,11 +3180,6 @@ impl PreparedServingRegistry {
         }
         advance_revision(&mut dirty.publication_id);
         *current = Some(Arc::clone(&snapshot));
-        if changed_foundation {
-            self.notify_admission_changed(&dirty);
-        }
-        drop(current);
-        drop(dirty);
         let peak = local_peak.unwrap_or_else(|| {
             live_resident_peak(
                 std::iter::once(snapshot.as_ref()).chain(live.iter().map(Arc::as_ref)),
@@ -3200,22 +3195,27 @@ impl PreparedServingRegistry {
             .max(peak);
         let publishes = self
             .publishes
-            .fetch_add(1, Ordering::Relaxed)
+            .fetch_add(1, Ordering::Release)
             .saturating_add(1);
         let replacements = if replacing {
             self.replacements
-                .fetch_add(1, Ordering::Relaxed)
+                .fetch_add(1, Ordering::Release)
                 .saturating_add(1)
         } else {
-            self.replacements.load(Ordering::Relaxed)
+            self.replacements.load(Ordering::Acquire)
         };
         let evictions = if replacing {
             self.evictions
-                .fetch_add(1, Ordering::Relaxed)
+                .fetch_add(1, Ordering::Release)
                 .saturating_add(1)
         } else {
-            self.evictions.load(Ordering::Relaxed)
+            self.evictions.load(Ordering::Acquire)
         };
+        if changed_foundation {
+            self.notify_admission_changed(&dirty);
+        }
+        drop(current);
+        drop(dirty);
         tracing::info!(
             target: "bcsp_prepared_serving",
             phase = "prepared_snapshot_publish",
