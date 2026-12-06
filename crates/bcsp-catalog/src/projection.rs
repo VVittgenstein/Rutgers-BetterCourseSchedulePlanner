@@ -1,22 +1,28 @@
+mod summary;
+
+pub use summary::{
+    TargetDiscoveryAccumulator, TargetDiscoveryContent, TargetDiscoverySummary,
+    project_occurrence_filter_values, project_section_filter_values, project_variant_filter_values,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcsp_contracts::{
     CATALOG_CONTRACT_VERSION, CatalogCommentV1, CatalogContentVersion, CatalogCoreCodeDictionaryV1,
-    CatalogCoreCodeOptionV1, CatalogDiagnosticCode, CatalogDiscoveryAvailability,
-    CatalogDiscoveryErrorClass, CatalogDiscoveryErrorV1, CatalogDiscoveryPointV1,
-    CatalogDiscoveryProvenanceV1, CatalogDiscoveryResponseV1, CatalogDiscoverySourceId,
-    CatalogDiscoverySourceKind, CatalogDiscoverySourceV1, CatalogDiscoveryStatusV1,
-    CatalogEntityCountsV1, CatalogFieldKnowledge, CatalogFieldPresence,
-    CatalogInstructorReliability, CatalogModality, CatalogOccurrenceEvidence,
-    CatalogOccurrenceKeyV1, CatalogOccurrenceKind, CatalogOpenStatusProvenance,
-    CatalogPayloadDigest, CatalogPrerequisiteState, CatalogProvenanceV1,
-    CatalogRefreshCheckpointPointV1, CatalogRefreshCheckpointV1, CatalogRefreshClassification,
-    CatalogRefreshErrorClass, CatalogRefreshObservationV1, CatalogRefreshPointV1,
-    CatalogRefreshStatusV1, CatalogRequiredness, CatalogSnapshotOpenStatusV1, CatalogSourceKind,
-    CatalogSubjectCode, CatalogSubjectProvenanceV1, CatalogSubjectV1, CatalogSynchronicity,
-    CatalogTargetV1, CatalogTimeKnowledgeV1, CatalogUnitMajorV1, CatalogUnknownReason,
-    NormalizedCatalogV1, NormalizedCourseGroupV1, NormalizedCourseVariantV1,
-    NormalizedOccurrenceV1, NormalizedSectionV1, TermCampusKey, TraceId,
+    CatalogDiagnosticCode, CatalogDiscoveryAvailability, CatalogDiscoveryErrorClass,
+    CatalogDiscoveryErrorV1, CatalogDiscoveryPointV1, CatalogDiscoveryProvenanceV1,
+    CatalogDiscoveryResponseV1, CatalogDiscoverySourceId, CatalogDiscoverySourceKind,
+    CatalogDiscoverySourceV1, CatalogDiscoveryStatusV1, CatalogEntityCountsV1,
+    CatalogFieldKnowledge, CatalogFieldPresence, CatalogInstructorReliability, CatalogModality,
+    CatalogOccurrenceEvidence, CatalogOccurrenceKeyV1, CatalogOccurrenceKind,
+    CatalogOpenStatusProvenance, CatalogPayloadDigest, CatalogPrerequisiteState,
+    CatalogProvenanceV1, CatalogRefreshCheckpointPointV1, CatalogRefreshCheckpointV1,
+    CatalogRefreshClassification, CatalogRefreshErrorClass, CatalogRefreshObservationV1,
+    CatalogRefreshPointV1, CatalogRefreshStatusV1, CatalogRequiredness,
+    CatalogSnapshotOpenStatusV1, CatalogSourceKind, CatalogSubjectCode, CatalogSubjectProvenanceV1,
+    CatalogSubjectV1, CatalogSynchronicity, CatalogTargetV1, CatalogTimeKnowledgeV1,
+    CatalogUnitMajorV1, CatalogUnknownReason, NormalizedCatalogV1, NormalizedCourseGroupV1,
+    NormalizedCourseVariantV1, NormalizedOccurrenceV1, NormalizedSectionV1, TermCampusKey, TraceId,
 };
 use bcsp_operational_storage::{
     CatalogCounts, DiscoveryAvailability, DiscoveryObservation, DiscoverySourceKind,
@@ -232,8 +238,8 @@ pub fn to_catalog_discovery_response_v1(
         );
     }
 
-    merge_catalog_subjects(&mut subjects, catalogs, &selectable_target_keys)?;
-    let core_code_dictionaries = derive_core_code_dictionaries(catalogs, &selectable_target_keys)?;
+    let core_code_dictionaries =
+        merge_catalog_summaries(&mut subjects, catalogs, &selectable_target_keys)?;
 
     validate_discovery_counts(published)?;
     Ok(CatalogDiscoveryResponseV1 {
@@ -247,58 +253,16 @@ pub fn to_catalog_discovery_response_v1(
     })
 }
 
-#[derive(Default)]
-struct CatalogSubjectLabelEvidence {
-    present: BTreeSet<String>,
-    saw_explicit_null: bool,
-    saw_absent: bool,
-    saw_malformed: bool,
-}
-
-impl CatalogSubjectLabelEvidence {
-    fn observe(&mut self, description: &Presence<String>) -> Result<(), ProjectionError> {
-        match description {
-            Presence::Value(value) => {
-                self.present.insert(value.clone());
-            }
-            Presence::Null => self.saw_explicit_null = true,
-            Presence::Missing => self.saw_absent = true,
-            Presence::Malformed(value) => {
-                validate_malformed_digest(value.canonical_sha256.as_str())?;
-                self.saw_malformed = true;
-            }
-        }
-        Ok(())
-    }
-
-    fn project(self) -> CatalogFieldKnowledge<String> {
-        if self.present.len() > 1 {
-            return CatalogFieldKnowledge::unknown(CatalogUnknownReason::ConflictingEvidence);
-        }
-        if let Some(value) = self.present.into_iter().next() {
-            return CatalogFieldKnowledge::present(value);
-        }
-        if self.saw_malformed {
-            CatalogFieldKnowledge::unknown(CatalogUnknownReason::Malformed)
-        } else if self.saw_explicit_null {
-            CatalogFieldKnowledge::explicit_null()
-        } else {
-            debug_assert!(self.saw_absent);
-            CatalogFieldKnowledge::absent()
-        }
-    }
-}
-
-fn merge_catalog_subjects(
+fn merge_catalog_summaries(
     subjects: &mut BTreeMap<(TermCampusKey, CatalogSubjectCode), CatalogSubjectV1>,
     catalogs: &[PublishedCatalogSnapshot],
     selectable_targets: &BTreeSet<TermCampusKey>,
-) -> Result<(), ProjectionError> {
+) -> Result<Vec<CatalogCoreCodeDictionaryV1>, ProjectionError> {
     let mut catalogs_by_target = BTreeMap::new();
     for catalog in catalogs {
         validate_catalog_publication(catalog)?;
         if catalogs_by_target
-            .insert(catalog.target.clone(), catalog)
+            .insert(&catalog.target, catalog)
             .is_some()
         {
             return Err(invalid(
@@ -308,232 +272,32 @@ fn merge_catalog_subjects(
         }
     }
 
-    for (target, catalog) in catalogs_by_target {
-        if !selectable_targets.contains(&target) {
-            continue;
-        }
-        let provenance = catalog_subject_provenance(catalog)?;
-        let mut derived = BTreeMap::<CatalogSubjectCode, CatalogSubjectLabelEvidence>::new();
-        for variant in &catalog.snapshot.course_variants {
-            if variant.key.group().target() != target {
-                return Err(invalid(
-                    "discovery.catalogSubjects",
-                    "Catalog variant target differs from its publication",
-                ));
-            }
-            let raw: RawCatalogCourse = decode_facts(
-                "discovery.catalogSubjects.canonicalFacts",
-                &variant.canonical_facts,
-            )?;
-            let code = match &raw.subject {
-                Presence::Value(value) => match CatalogSubjectCode::try_from(value.as_str()) {
-                    Ok(code) => {
-                        if variant.subject_code.as_deref() != Some(code.as_str()) {
-                            return Err(invalid(
-                                "discovery.catalogSubjects.code",
-                                "stored subject code differs from canonical Catalog facts",
-                            ));
-                        }
-                        code
-                    }
-                    Err(_) if variant.subject_code.is_none() => continue,
-                    Err(_) => {
-                        return Err(invalid(
-                            "discovery.catalogSubjects.code",
-                            "stored subject code is not a valid public subject identity",
-                        ));
-                    }
-                },
-                Presence::Malformed(value) => {
-                    validate_malformed_digest(value.canonical_sha256.as_str())?;
-                    if variant.subject_code.is_some() {
-                        return Err(invalid(
-                            "discovery.catalogSubjects.code",
-                            "stored subject code has no canonical Catalog value",
-                        ));
-                    }
-                    continue;
-                }
-                Presence::Missing | Presence::Null => {
-                    if variant.subject_code.is_some() {
-                        return Err(invalid(
-                            "discovery.catalogSubjects.code",
-                            "stored subject code has no canonical Catalog value",
-                        ));
-                    }
-                    continue;
-                }
-            };
-            derived
-                .entry(code)
-                .or_default()
-                .observe(&raw.subject_description)?;
-        }
-
-        for (code, label) in derived {
-            let key = (target.clone(), code.clone());
-            subjects.entry(key).or_insert_with(|| CatalogSubjectV1 {
-                target: target.clone(),
-                code,
-                label: label.project(),
-                provenance: provenance.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct CatalogCoreDescriptionEvidence {
-    present: BTreeSet<String>,
-    saw_explicit_null: bool,
-    saw_absent: bool,
-    saw_malformed: bool,
-}
-
-impl CatalogCoreDescriptionEvidence {
-    fn observe(&mut self, description: &CatalogFieldKnowledge<String>) {
-        match description {
-            CatalogFieldKnowledge::Known {
-                presence: CatalogFieldPresence::Present { value },
-            } => {
-                self.present.insert(value.clone());
-            }
-            CatalogFieldKnowledge::Known {
-                presence: CatalogFieldPresence::ExplicitNull,
-            } => self.saw_explicit_null = true,
-            CatalogFieldKnowledge::Known {
-                presence: CatalogFieldPresence::Absent,
-            } => self.saw_absent = true,
-            CatalogFieldKnowledge::Unknown { .. } => self.saw_malformed = true,
-        }
-    }
-
-    fn project(self) -> CatalogFieldKnowledge<String> {
-        if self.present.len() > 1 {
-            return CatalogFieldKnowledge::unknown(CatalogUnknownReason::ConflictingEvidence);
-        }
-        if let Some(value) = self.present.into_iter().next() {
-            return CatalogFieldKnowledge::present(value);
-        }
-        if self.saw_malformed {
-            CatalogFieldKnowledge::unknown(CatalogUnknownReason::Malformed)
-        } else if self.saw_explicit_null {
-            CatalogFieldKnowledge::explicit_null()
-        } else {
-            debug_assert!(self.saw_absent);
-            CatalogFieldKnowledge::absent()
-        }
-    }
-}
-
-fn derive_core_code_dictionaries(
-    catalogs: &[PublishedCatalogSnapshot],
-    selectable_targets: &BTreeSet<TermCampusKey>,
-) -> Result<Vec<CatalogCoreCodeDictionaryV1>, ProjectionError> {
-    let mut catalogs_by_target = BTreeMap::new();
-    for catalog in catalogs {
-        validate_catalog_publication(catalog)?;
-        if catalogs_by_target
-            .insert(catalog.target.clone(), catalog)
-            .is_some()
-        {
-            return Err(invalid(
-                "discovery.coreCodeDictionaries",
-                "duplicate Catalog publication target",
-            ));
-        }
-    }
-
     let mut dictionaries = Vec::new();
     for (target, catalog) in catalogs_by_target {
-        if !selectable_targets.contains(&target) {
+        if !selectable_targets.contains(target) {
             continue;
         }
-        let mut descriptions = BTreeMap::<String, CatalogCoreDescriptionEvidence>::new();
+        let version = content_version(
+            "discovery.catalogSubjects.contentVersion",
+            catalog.content_version,
+        )?;
+        let mut accumulator = TargetDiscoveryAccumulator::new(target.clone());
         for variant in &catalog.snapshot.course_variants {
-            if variant.key.group().target() != target {
-                return Err(invalid(
-                    "discovery.coreCodeDictionaries",
-                    "Catalog variant target differs from its publication",
-                ));
-            }
-            let raw: RawCatalogCourse = decode_facts(
-                "discovery.coreCodeDictionaries.canonicalFacts",
+            accumulator.observe(
+                &variant.key,
+                variant.subject_code.as_deref(),
                 &variant.canonical_facts,
             )?;
-            let Presence::Value(values) = &raw.core_codes else {
-                if let Presence::Malformed(malformed) = &raw.core_codes {
-                    validate_malformed_digest(malformed.canonical_sha256.as_str())?;
-                }
-                continue;
-            };
-            let Some(entries) = project_core_code_entries(values) else {
-                // A partially malformed Core array is not authoritative. This
-                // mirrors the normalized variant field, which remains UNKNOWN.
-                continue;
-            };
-            for entry in entries {
-                descriptions
-                    .entry(entry.code)
-                    .or_default()
-                    .observe(&entry.description);
-            }
         }
-
-        let CatalogSubjectProvenanceV1::Catalog {
-            content_version,
-            catalog: provenance,
-        } = catalog_subject_provenance(catalog)?
-        else {
-            unreachable!("Catalog publication always produces Catalog provenance")
-        };
-        dictionaries.push(CatalogCoreCodeDictionaryV1 {
-            target,
-            content_version,
-            provenance,
-            options: descriptions
-                .into_iter()
-                .map(|(code, description)| CatalogCoreCodeOptionV1 {
-                    code,
-                    description: description.project(),
-                })
-                .collect(),
-        });
+        let summary = accumulator.finish().bind(version, &catalog.publication)?;
+        for subject in summary.subjects {
+            subjects
+                .entry((target.clone(), subject.code.clone()))
+                .or_insert(subject);
+        }
+        dictionaries.push(summary.core_dictionary);
     }
     Ok(dictionaries)
-}
-
-fn catalog_subject_provenance(
-    published: &PublishedCatalogSnapshot,
-) -> Result<CatalogSubjectProvenanceV1, ProjectionError> {
-    let publication = &published.publication;
-    let observed_at = parse_timestamp(
-        "discovery.catalogSubjects.publication.completedAt",
-        publication.completed_at.as_deref().ok_or_else(|| {
-            invalid(
-                "discovery.catalogSubjects.publication.completedAt",
-                "published Catalog observation is incomplete",
-            )
-        })?,
-    )?;
-    let payload_digest = required_digest(
-        "discovery.catalogSubjects.publication.sourceContentSha256",
-        publication.source_content_sha256.as_deref(),
-    )?;
-    Ok(CatalogSubjectProvenanceV1::Catalog {
-        content_version: content_version(
-            "discovery.catalogSubjects.contentVersion",
-            published.content_version,
-        )?,
-        catalog: CatalogProvenanceV1 {
-            observation_id: publication.observation_id,
-            source: CatalogSourceKind::RutgersCatalog,
-            target: published.target.clone(),
-            observed_at,
-            payload_digest,
-        },
-    })
 }
 
 pub fn to_normalized_catalog_v1(
@@ -1344,7 +1108,30 @@ fn validate_catalog_publication(
     published: &PublishedCatalogSnapshot,
 ) -> Result<(), ProjectionError> {
     let publication = &published.publication;
-    if publication.target != published.target {
+    validate_publication_identity(publication, &published.target, published.content_version)?;
+    if publication.counts != published.snapshot.counts() {
+        return Err(invalid(
+            "catalog.publication.counts",
+            "publication counts differ from snapshot rows",
+        ));
+    }
+    required_digest(
+        "catalog.publication.sourceContentSha256",
+        publication.source_content_sha256.as_deref(),
+    )?;
+    for provenance in &published.snapshot.provenance {
+        digest("catalog.provenance.sourceSha256", &provenance.source_sha256)?;
+    }
+    to_catalog_refresh_observation_v1(publication)?;
+    Ok(())
+}
+
+fn validate_publication_identity(
+    publication: &RefreshObservation,
+    target: &TermCampusKey,
+    version: u64,
+) -> Result<(), ProjectionError> {
+    if &publication.target != target {
         return Err(invalid(
             "catalog.publication.target",
             "publication target differs from snapshot target",
@@ -1361,26 +1148,12 @@ fn validate_catalog_publication(
             "snapshot is not backed by a publishing observation",
         ));
     }
-    if publication.resulting_content_version != Some(published.content_version) {
+    if publication.resulting_content_version != Some(version) {
         return Err(invalid(
             "catalog.publication.contentVersion",
             "publication version differs from snapshot version",
         ));
     }
-    if publication.counts != published.snapshot.counts() {
-        return Err(invalid(
-            "catalog.publication.counts",
-            "publication counts differ from snapshot rows",
-        ));
-    }
-    required_digest(
-        "catalog.publication.sourceContentSha256",
-        publication.source_content_sha256.as_deref(),
-    )?;
-    for provenance in &published.snapshot.provenance {
-        digest("catalog.provenance.sourceSha256", &provenance.source_sha256)?;
-    }
-    to_catalog_refresh_observation_v1(publication)?;
     Ok(())
 }
 

@@ -1290,44 +1290,7 @@ impl OperationalStorage {
         &self,
         target: &TermCampusKey,
     ) -> StorageResult<CompleteTargetSnapshotState> {
-        let target_id = open_target_id(target);
-        let catalog_content_version = self
-            .connection
-            .prepare_cached(
-                "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-            )?
-            .query_row([&target_id], |row| row.get::<_, i64>(0))
-            .optional()?
-            .map(stored_u64)
-            .transpose()?
-            .unwrap_or(0);
-        let open = self
-            .connection
-            .prepare_cached(
-                "SELECT current_catalog_content_version, lkg_attempt_id
-                 FROM open_batch_state WHERE target_id = ?1",
-            )?
-            .query_row([&target_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .optional()?;
-        let (open_catalog_content_version, open_lkg_attempt_id) = match open {
-            Some((version, attempt_id)) => (
-                stored_u64(version)?,
-                parse_optional_trace("open_batch_state", "lkg_attempt_id", attempt_id)?,
-            ),
-            None => (0, None),
-        };
-        let ready = catalog_content_version > 0
-            && open_lkg_attempt_id.is_some()
-            && open_catalog_content_version == catalog_content_version;
-        Ok(CompleteTargetSnapshotState {
-            target: target.clone(),
-            catalog_content_version,
-            open_catalog_content_version,
-            open_lkg_attempt_id,
-            ready,
-        })
+        load_complete_target_snapshot_state(&self.connection, target)
     }
 
     pub fn finish_open_pull_failure(
@@ -2403,21 +2366,58 @@ fn open_state_sha256_v1(
     format!("{:x}", hasher.finalize())
 }
 
-fn load_current_catalog_version(
-    transaction: &Transaction<'_>,
-    target_id: &str,
-) -> StorageResult<u64> {
-    transaction
-        .query_row(
-            "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-            [target_id],
-            |row| row.get::<_, i64>(0),
-        )
+pub(super) fn load_complete_target_snapshot_state(
+    connection: &Connection,
+    target: &TermCampusKey,
+) -> StorageResult<CompleteTargetSnapshotState> {
+    let target_id = open_target_id(target);
+    let catalog_content_version = catalog_version(connection, &target_id)?;
+    let open = connection
+        .prepare_cached(
+            "SELECT current_catalog_content_version, lkg_attempt_id
+             FROM open_batch_state WHERE target_id = ?1",
+        )?
+        .query_row([&target_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    let (open_catalog_content_version, open_lkg_attempt_id) = match open {
+        Some((version, attempt_id)) => (
+            stored_u64(version)?,
+            parse_optional_trace("open_batch_state", "lkg_attempt_id", attempt_id)?,
+        ),
+        None => (0, None),
+    };
+    let ready = catalog_content_version > 0
+        && open_lkg_attempt_id.is_some()
+        && open_catalog_content_version == catalog_content_version;
+    Ok(CompleteTargetSnapshotState {
+        target: target.clone(),
+        catalog_content_version,
+        open_catalog_content_version,
+        open_lkg_attempt_id,
+        ready,
+    })
+}
+
+fn catalog_version(connection: &Connection, target_id: &str) -> StorageResult<u64> {
+    Ok(connection
+        .prepare_cached("SELECT current_content_version FROM catalog_targets WHERE target_id = ?1")?
+        .query_row([target_id], |row| row.get::<_, i64>(0))
         .optional()?
         .map(stored_u64)
         .transpose()?
-        .filter(|version| *version > 0)
-        .ok_or(StorageError::CatalogTargetNotPublished)
+        .unwrap_or(0))
+}
+
+pub(super) fn load_current_catalog_version(
+    connection: &Connection,
+    target_id: &str,
+) -> StorageResult<u64> {
+    match catalog_version(connection, target_id)? {
+        0 => Err(StorageError::CatalogTargetNotPublished),
+        version => Ok(version),
+    }
 }
 
 fn load_attempt_catalog_indices(

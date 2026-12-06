@@ -12,8 +12,9 @@ import type {
   ProductApiPort,
   ProductRuntimePort,
   ServiceStatusV2,
+  TermCampusKey,
 } from '../src/ui/shared/product';
-import { useShellDataState } from '../src/ui/shared/shell';
+import { SERVICE_STATUS_POLLING, useServiceStatus, useShellDataState } from '../src/ui/shared/shell';
 
 const OBSERVED_AT = '2026-07-15T00:00:00Z';
 
@@ -135,15 +136,17 @@ function unused(): never {
   throw new Error('unexpected ProductApiPort call');
 }
 
-function runtimeWith(product: Pick<ProductApiPort, 'filterSchema' | 'catalogDiscovery'>) {
+function runtimeWith(
+  product: Pick<ProductApiPort, 'filterSchema' | 'catalogDiscovery'> & Partial<Pick<ProductApiPort, 'serviceStatus'>>,
+) {
   const api: ProductApiPort = {
+    serviceStatus: unused,
     ...product,
     filterOptions: unused,
     validateDynamicFilters: unused,
     courseDetail: unused,
     openSectionStatus: unused,
     openStatus: unused,
-    serviceStatus: unused,
     searchCourses: unused,
 
     sectionDetail: unused,
@@ -170,6 +173,191 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+const LOCAL_TERMS = [
+  ['12026', 'Spring 2026', -2], ['72026', 'Summer 2026', -1], ['92026', 'Fall 2026', 0],
+  ['02027', 'Winter 2027', 1], ['12027', 'Spring 2027', 2],
+] as const;
+const LOCAL_VERSIONS = { '92026': 3, '02027': 5, '12027': 8 };
+
+function localWindow(
+  versions: Readonly<Record<string, number>> = LOCAL_VERSIONS,
+  poll = 0,
+): { status: ServiceStatusV2; discovery: CatalogDiscoveryResponseV1 } {
+  const observedAt = '2026-12-01T12:00:00Z';
+  const known = (value: string) => ({ knowledge: 'KNOWN', presence: { presence: 'PRESENT', value } } as const);
+  const selector = {
+    sourceKind: 'SELECTOR' as const, sourceId: 'RUTGERS_SELECTOR', observedAt,
+    observationId: '10000000-0000-4000-8000-000000000001', payloadDigest: 'a'.repeat(64),
+  };
+  const { observationId, ...source } = selector;
+  const point = { observationId, observedAt, contentVersion: 1 };
+  const byTarget = (a: { target: TermCampusKey }, b: { target: TermCampusKey }) =>
+    a.target.term.localeCompare(b.target.term) || a.target.campus.localeCompare(b.target.campus);
+  const targets = LOCAL_TERMS.map(([term, label]) => ({
+    key: { term, campus: 'NB' }, termLabel: known(label), campusLabel: known('New Brunswick'), provenance: selector,
+  }));
+  const dictionaries = targets.flatMap(({ key: target }) => {
+    const contentVersion = versions[target.term];
+    if (contentVersion === undefined) return [];
+    return [{
+      target, contentVersion,
+      provenance: {
+        source: 'RUTGERS_CATALOG' as const, target, observedAt,
+        observationId: `20000000-0000-4000-8000-${target.term}${String(contentVersion).padStart(7, '0')}`,
+        payloadDigest: contentVersion.toString(16).padStart(64, '0'),
+      },
+      options: target.term === '02027' ? [] : target.term === '12027' && contentVersion === 9
+        ? [{ code: 'NS', description: known('Natural Sciences') }]
+        : [{ code: 'CC', description: known('Contemporary Challenges') }],
+    }];
+  });
+  const discovery: CatalogDiscoveryResponseV1 = {
+    contractVersion: 1, observedAt,
+    status: { availability: 'CURRENT', isStale: false, error: null, lastSuccess: point, latestAttempt: point },
+    sources: [{ ...source, sourceVersion: known('v1') }],
+    targets,
+    subjects: [
+      ...targets.map(({ key: target }) => ({
+        target, code: '640', label: known('Mathematics'),
+        provenance: { kind: 'DISCOVERY' as const, discovery: selector },
+      })),
+      ...dictionaries.map(({ target, contentVersion, provenance }) => ({
+        target, code: '198', label: known('Computer Science'),
+        provenance: { kind: 'CATALOG' as const, contentVersion, catalog: provenance },
+      })),
+    ].sort((a, b) => byTarget(a, b) || a.code.localeCompare(b.code)),
+    coreCodeDictionaries: dictionaries.sort(byTarget),
+  };
+  const statusTargets = LOCAL_TERMS.flatMap(([term]) => ['CM', 'NB', 'NK'].map((campus): ServiceStatusV2['targets'][number] => {
+    const catalogContentVersion = campus === 'NB' ? versions[term] ?? null : null;
+    const usable = catalogContentVersion !== null;
+    return {
+      target: { term, campus }, primary: campus === 'NB', usable, catalogContentVersion,
+      snapshotAvailability: usable ? 'READY' : 'NO_COMPLETE_SNAPSHOT', workState: 'IDLE', stage: null,
+      lastCompleteAt: usable ? observedAt : null, nextRetryAt: null, error: null,
+    };
+  })).sort(byTarget);
+  const automaticTermSummaries = ['92026', '02027'].map((term) => {
+    const rows = statusTargets.filter(({ target }) => target.term === term);
+    return { term, readyTargetCount: rows.filter(({ usable }) => usable).length, totalTargetCount: rows.length };
+  });
+  const allReady = automaticTermSummaries.every((row) => row.readyTargetCount === row.totalTargetCount);
+  const anyReady = automaticTermSummaries.some((row) => row.readyTargetCount > 0);
+  const status: ServiceStatusV2 = {
+    contractVersion: 2, runtime: 'LOCAL', level: allReady ? 'READY' : anyReady ? 'PARTIALLY_READY' : 'INITIALIZING',
+    discovery: discovery.status, targets: statusTargets, automaticTermSummaries,
+    observedAt: new Date(Date.parse(observedAt) + poll * SERVICE_STATUS_POLLING.idleMilliseconds).toISOString(),
+    termWindow: {
+      currentTerm: '92026', nextTerm: '02027',
+      visibleTerms: LOCAL_TERMS.map(([term, , relativeOffset]) => {
+        const autoManaged = relativeOffset === 0 || relativeOffset === 1;
+        return { term, relativeOffset, autoManaged, publication: 'PUBLISHED', manualPullAllowed: !autoManaged, watchable: autoManaged };
+      }),
+    },
+    operations: [], issues: [],
+  };
+  return { discovery, status };
+}
+
+function renderLocalShell(runtime: ProductRuntimePort) {
+  return renderHook(({ term }) => {
+    const service = useServiceStatus(runtime, undefined, { term, campuses: ['NB'] });
+    const { state } = useShellDataState(runtime, service.revision, service.snapshot);
+    return { service, state };
+  }, { initialProps: { term: '92026' } });
+}
+
+describe('Local window discovery', () => {
+  it('reuses discovery across scoped polls and refreshes once per manual Catalog publication', async () => {
+    vi.useFakeTimers();
+    let poll = 0;
+    let published = localWindow();
+    const firstPoll = deferred<ServiceStatusV2>();
+    const serviceStatus = vi.fn<ProductApiPort['serviceStatus']>(async () => published.status)
+      .mockReturnValueOnce(firstPoll.promise);
+    const catalogDiscovery = vi.fn<ProductApiPort['catalogDiscovery']>(async () => published.discovery);
+    const filterSchema = vi.fn(async () => FILTER_SCHEMA);
+    const { result, rerender } = renderLocalShell(runtimeWith({ serviceStatus, catalogDiscovery, filterSchema }));
+    const expectDiscovery = (calls: number) => {
+      expect(result.current.state).toMatchObject({ status: 'READY', discovery: published.discovery });
+      expect(catalogDiscovery).toHaveBeenCalledTimes(calls);
+      expect(catalogDiscovery).toHaveBeenLastCalledWith({ contractVersion: 1 }, expect.any(AbortSignal));
+      expect(filterSchema).toHaveBeenCalledTimes(1);
+    };
+
+    await act(async () => {});
+    expect(result.current.service.revision).toBe('unobserved');
+    expect(serviceStatus).toHaveBeenCalledWith(expect.any(AbortSignal), { term: '92026', campuses: ['NB'] });
+    expectDiscovery(1);
+    await act(async () => firstPoll.resolve(published.status));
+    const initialRevision = result.current.service.revision;
+    expect(initialRevision).not.toBe('unobserved');
+    expectDiscovery(1);
+
+    for (const term of ['02027', '12027', '92026']) {
+      published = localWindow(LOCAL_VERSIONS, ++poll);
+      await act(async () => rerender({ term }));
+      expect(serviceStatus).toHaveBeenLastCalledWith(expect.any(AbortSignal), { term, campuses: ['NB'] });
+      expect(result.current.service.snapshot).toEqual(published.status);
+      expect(result.current.service.revision).toBe(initialRevision);
+      expectDiscovery(1);
+    }
+
+    // Both manual publications arrive while Fall stays selected.
+    const summerPulled = { ...LOCAL_VERSIONS, '72026': 1 };
+    for (const [versions, calls, springCore] of [[summerPulled, 2, 'CC'], [{ ...summerPulled, '12027': 9 }, 3, 'NS']] as const) {
+      const previousRevision = result.current.service.revision;
+      published = localWindow(versions, ++poll);
+      await act(async () => { await vi.advanceTimersByTimeAsync(SERVICE_STATUS_POLLING.idleMilliseconds); });
+      expect(result.current.service.snapshot).toEqual(published.status);
+      expect(result.current.service.revision).not.toBe(previousRevision);
+      expectDiscovery(calls);
+      const { state } = result.current;
+      if (state.status !== 'READY') throw new Error('Expected a ready shell after the manual publication');
+      const spring = state.discovery.coreCodeDictionaries.find(({ target }) => target.term === '12027' && target.campus === 'NB');
+      expect(spring?.options.map(({ code }) => code)).toEqual([springCore]);
+    }
+  });
+
+  it('hydrates once when a ready manual term has only selector subjects', async () => {
+    vi.useFakeTimers();
+    const published = localWindow();
+    const selectorOnlySpring = {
+      ...published.discovery,
+      subjects: published.discovery.subjects.filter(({ target, provenance }) =>
+        target.term !== '12027' || provenance.kind === 'DISCOVERY'),
+    };
+    const firstPoll = deferred<ServiceStatusV2>();
+    const serviceStatus = vi.fn<ProductApiPort['serviceStatus']>().mockReturnValueOnce(firstPoll.promise);
+    const catalogDiscovery = vi.fn<ProductApiPort['catalogDiscovery']>().mockResolvedValue(selectorOnlySpring);
+    const filterSchema = vi.fn(async () => FILTER_SCHEMA);
+    const { result } = renderLocalShell(runtimeWith({ catalogDiscovery, filterSchema, serviceStatus }));
+    await act(async () => {});
+    const expected = {
+      status: 'READY', discoveryState: 'CURRENT', discovery: selectorOnlySpring,
+      filterSchema: FILTER_SCHEMA, filterCount: FILTER_SCHEMA.fields.length,
+    };
+    expect(result.current.state).toEqual(expected);
+    expect(catalogDiscovery).toHaveBeenCalledTimes(1);
+
+    await act(async () => firstPoll.resolve(published.status));
+    expect(result.current.state).toEqual(expected);
+    expect(catalogDiscovery).toHaveBeenCalledTimes(2);
+    const revision = result.current.service.revision;
+    for (const poll of [1, 2]) {
+      const nextPoll = localWindow(LOCAL_VERSIONS, poll).status;
+      serviceStatus.mockResolvedValueOnce(nextPoll);
+      await act(async () => { await vi.advanceTimersByTimeAsync(SERVICE_STATUS_POLLING.idleMilliseconds); });
+      expect(result.current.service.snapshot).toEqual(nextPoll);
+      expect(result.current.service.revision).toBe(revision);
+      expect(catalogDiscovery).toHaveBeenCalledTimes(2);
+      expect(result.current.state).toEqual(expected);
+    }
+    expect(serviceStatus).toHaveBeenCalledTimes(3);
+    expect(filterSchema).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('shell data state', () => {

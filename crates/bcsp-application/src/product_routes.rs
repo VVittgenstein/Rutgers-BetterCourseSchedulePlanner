@@ -170,13 +170,16 @@ where
         open_runtime: Arc<OpenRuntimeSnapshotRegistry>,
         service_status: Arc<ServiceStatusRegistry>,
     ) -> Self {
+        let prepared_serving = Arc::new(PreparedServingRegistry::for_runtime(
+            service_status.runtime(),
+        ));
         let routes = Self {
             storage,
             runtime,
             open_runtime,
             service_status,
             target_refresh_demand: None,
-            prepared_serving: Arc::new(PreparedServingRegistry::default()),
+            prepared_serving,
             admission_wait: PREPARED_REQUEST_ADMISSION_WAIT,
         };
         routes.rebuild_prepared_serving_lkg();
@@ -202,6 +205,11 @@ where
     }
 
     pub fn with_service_status(mut self, service_status: Arc<ServiceStatusRegistry>) -> Self {
+        if self.service_status.runtime() != service_status.runtime() {
+            self.prepared_serving = Arc::new(PreparedServingRegistry::for_runtime(
+                service_status.runtime(),
+            ));
+        }
         self.service_status = service_status;
         self.rebuild_prepared_serving_lkg();
         self
@@ -266,10 +274,7 @@ where
         } else {
             PreparedRead::Catalog
         };
-        self.with_prepared(Some(&targets), read, |snapshot| {
-            self.validate_prepared_targets(snapshot, &targets)?;
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            self.require_prepared_targets_ready(snapshot, &targets)?;
+        self.with_query_targets(&targets, read, |snapshot| {
             PreparedQueryService::from_binding(snapshot)
                 .filter_options(&targets, &request)
                 .map_err(query_route_failure)
@@ -286,6 +291,7 @@ where
         }
         self.with_search_targets(
             "validate_dynamic_filters",
+            !crate::prepared_serving::has_dynamic_values(request.filters.values()),
             request.filters.values(),
             if request.filters.values().text().is_some() {
                 PreparedRead::KeywordDictionary
@@ -293,9 +299,6 @@ where
                 PreparedRead::Catalog
             },
             |snapshot, targets| {
-                self.validate_prepared_targets(snapshot, targets)?;
-                self.request_prepared_target_refresh(snapshot, targets)?;
-                self.require_prepared_targets_ready(snapshot, targets)?;
                 PreparedQueryService::from_binding(snapshot)
                     .dynamic_filter_validation(targets, request.filters.values())
                     .map_err(query_route_failure)
@@ -378,6 +381,7 @@ where
         }
         self.with_search_targets(
             "course_search",
+            false,
             request.filters.values(),
             if request.filters.values().text().is_some() {
                 PreparedRead::KeywordSearch
@@ -385,15 +389,6 @@ where
                 PreparedRead::CatalogAndOpen
             },
             |snapshot, targets| {
-                let stage_started = Instant::now();
-                self.validate_prepared_targets(snapshot, targets)?;
-                trace_route_stage("target_validation", "course_search", stage_started);
-                let stage_started = Instant::now();
-                self.request_prepared_target_refresh(snapshot, targets)?;
-                trace_route_stage("refresh_request", "course_search", stage_started);
-                let stage_started = Instant::now();
-                self.require_prepared_targets_ready(snapshot, targets)?;
-                trace_route_stage("ready_check", "course_search", stage_started);
                 let stage_started = Instant::now();
                 let result = PreparedQueryService::from_binding(snapshot)
                     .course_search(targets, &request, self.runtime.now())
@@ -414,6 +409,7 @@ where
         }
         self.with_search_targets(
             "section_search",
+            false,
             request.filters.values(),
             if request.filters.values().text().is_some() {
                 PreparedRead::KeywordSearch
@@ -421,9 +417,6 @@ where
                 PreparedRead::CatalogAndOpen
             },
             |snapshot, targets| {
-                self.validate_prepared_targets(snapshot, targets)?;
-                self.request_prepared_target_refresh(snapshot, targets)?;
-                self.require_prepared_targets_ready(snapshot, targets)?;
                 PreparedQueryService::from_binding(snapshot)
                     .section_search(targets, &request, self.runtime.now())
                     .map_err(query_route_failure)
@@ -441,10 +434,7 @@ where
         }
         let target = request.key.target();
         let targets = vec![target];
-        self.with_prepared(Some(&targets), PreparedRead::CatalogAndOpen, |snapshot| {
-            self.validate_prepared_targets(snapshot, &targets)?;
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            self.require_prepared_targets_ready(snapshot, &targets)?;
+        self.with_query_targets(&targets, PreparedRead::CatalogAndOpen, |snapshot| {
             PreparedQueryService::from_binding(snapshot)
                 .course_detail(&targets, &request, self.runtime.now())
                 .map_err(query_route_failure)
@@ -461,10 +451,7 @@ where
         }
         let target = request.key.target();
         let targets = vec![target];
-        self.with_prepared(Some(&targets), PreparedRead::CatalogAndOpen, |snapshot| {
-            self.validate_prepared_targets(snapshot, &targets)?;
-            self.request_prepared_target_refresh(snapshot, &targets)?;
-            self.require_prepared_targets_ready(snapshot, &targets)?;
+        self.with_query_targets(&targets, PreparedRead::CatalogAndOpen, |snapshot| {
             PreparedQueryService::from_binding(snapshot)
                 .section_detail(&targets, &request, self.runtime.now())
                 .map_err(query_route_failure)
@@ -563,6 +550,7 @@ where
     fn with_search_targets<T: Serialize>(
         &self,
         route: &'static str,
+        directory_only: bool,
         filters: &NormalizedFilterValuesV1,
         read: PreparedRead,
         operation: impl FnOnce(
@@ -570,7 +558,6 @@ where
             &[TermCampusKey],
         ) -> Result<T, ProductRouteFailure>,
     ) -> ExtensionResponse {
-        let started = Instant::now();
         let explicit = !filters.campuses().is_empty();
         let requested = if explicit {
             filters
@@ -582,32 +569,189 @@ where
         } else {
             product_target_keys(filters.term())
         };
-        let scope_elapsed = started.elapsed();
-        self.with_prepared(Some(&requested), read, |snapshot| {
-            let started = Instant::now();
-            let implicit;
-            let selected = if explicit {
-                &requested
-            } else {
-                implicit = snapshot
-                    .discovery().targets.iter()
-                    .map(|target| &target.key)
-                    .filter(|target| target.term() == filters.term() && is_product_campus(target.campus().as_str()))
-                    .cloned()
-                    .collect();
-                &implicit
-            };
-            if selected.is_empty() {
-                return Err(ProductRouteFailure::CatalogUnavailable);
+        self.serve_query(
+            &requested,
+            read,
+            directory_only,
+            |snapshot| {
+                let started = Instant::now();
+                let selected = if explicit {
+                    requested.clone()
+                } else {
+                    snapshot
+                        .discovery()
+                        .targets
+                        .iter()
+                        .map(|t| &t.key)
+                        .filter(|t| {
+                            t.term() == filters.term() && is_product_campus(t.campus().as_str())
+                        })
+                        .cloned()
+                        .chain(
+                            snapshot
+                                .recovery_targets
+                                .iter()
+                                .filter(|k| {
+                                    k.term() == filters.term()
+                                        && snapshot.is_discovered(k)
+                                        && snapshot.query_ready(k)
+                                        && !snapshot
+                                            .discovery()
+                                            .targets
+                                            .iter()
+                                            .any(|t| &t.key == *k)
+                                })
+                                .cloned(),
+                        )
+                        .collect()
+                };
+                trace_route_stage("target_selection", route, started);
+                if selected.is_empty() {
+                    Err(ProductRouteFailure::CatalogUnavailable)
+                } else {
+                    Ok(selected)
+                }
+            },
+            operation,
+        )
+    }
+
+    fn with_query_targets<T: Serialize>(
+        &self,
+        targets: &[TermCampusKey],
+        read: PreparedRead,
+        operation: impl FnOnce(&PreparedServingBinding) -> Result<T, ProductRouteFailure>,
+    ) -> ExtensionResponse {
+        self.serve_query(
+            targets,
+            read,
+            false,
+            |_| Ok(targets.to_vec()),
+            |binding, _| operation(binding),
+        )
+    }
+
+    fn serve_query<T: Serialize>(
+        &self,
+        requested: &[TermCampusKey],
+        read: PreparedRead,
+        directory_only: bool,
+        select: impl Fn(&PreparedServingBinding) -> Result<Vec<TermCampusKey>, ProductRouteFailure>,
+        operation: impl FnOnce(
+            &PreparedServingBinding,
+            &[TermCampusKey],
+        ) -> Result<T, ProductRouteFailure>,
+    ) -> ExtensionResponse {
+        let result = (|| {
+            let mut recovered_directory = false;
+            loop {
+                let local = self.service_status.runtime() == ServiceRuntimeV1::Local;
+                let registry = &self.prepared_serving;
+                if local {
+                    registry
+                        .resume_query_directory(
+                            &self.storage,
+                            &self.runtime,
+                            &self.open_runtime,
+                            requested,
+                            read,
+                        )
+                        .map_err(prepared_route_failure)?;
+                }
+                let bind = |scope: &[TermCampusKey], class| {
+                    registry
+                        .query_directory(
+                            Some(scope),
+                            class,
+                            self.admission_wait,
+                            requested
+                                .first()
+                                .filter(|_| local && !directory_only)
+                                .map(TermCampusKey::term),
+                        )
+                        .map_err(prepared_route_failure)
+                };
+                let mut directory = if local {
+                    bind(&[], PreparedRead::Catalog)?
+                } else {
+                    bind(requested, read)?
+                };
+                if local
+                    && !recovered_directory
+                    && registry
+                        .query_recovery_needed(&directory, requested, read)
+                        .map_err(prepared_route_failure)?
+                {
+                    drop(directory);
+                    registry
+                        .refresh_query_directory(
+                            &self.storage,
+                            &self.runtime,
+                            &self.open_runtime,
+                            requested,
+                            read,
+                        )
+                        .map_err(prepared_route_failure)?;
+                    recovered_directory = true;
+                    continue;
+                }
+                let targets = select(&directory)?;
+                if local {
+                    drop(directory);
+                    directory = bind(
+                        &targets,
+                        if directory_only {
+                            PreparedRead::Directory
+                        } else {
+                            PreparedRead::Catalog
+                        },
+                    )?;
+                    if select(&directory)? != targets {
+                        continue;
+                    }
+                }
+                self.validate_prepared_targets(&directory, &targets)?;
+                self.request_prepared_target_refresh(&directory, &targets)?;
+                self.require_prepared_targets_ready(&directory, &targets)?;
+                if !local || directory_only {
+                    return operation(&directory, &targets);
+                }
+                let previous = directory.publication_id;
+                if read != PreparedRead::Catalog {
+                    drop(directory);
+                    directory = bind(&targets, read)?;
+                    if previous != directory.publication_id {
+                        continue;
+                    }
+                }
+                let Some(binding) = registry
+                    .bind_requested(
+                        &self.storage,
+                        &self.runtime,
+                        &self.open_runtime,
+                        directory,
+                        &targets,
+                        read,
+                        self.admission_wait,
+                    )
+                    .map_err(prepared_route_failure)?
+                else {
+                    continue;
+                };
+                if previous != binding.publication_id {
+                    if select(&binding)? != targets {
+                        continue;
+                    }
+                    self.validate_prepared_targets(&binding, &targets)?;
+                    self.require_prepared_targets_ready(&binding, &targets)?;
+                }
+                return operation(&binding, &targets);
             }
-            tracing::debug!(
-                target: "bcsp_performance",
-                phase = "target_selection",
-                route,
-                elapsed_us = u64::try_from((scope_elapsed + started.elapsed()).as_micros()).unwrap_or(u64::MAX),
-            );
-            operation(snapshot, selected)
-        })
+        })();
+        match result {
+            Ok(value) => success_response(value),
+            Err(error) => product_failure_response(error),
+        }
     }
 
     fn request_prepared_target_refresh(
@@ -646,12 +790,12 @@ where
 
     fn require_prepared_targets_ready(
         &self,
-        snapshot: &PreparedServingSnapshot,
+        snapshot: &PreparedServingBinding,
         targets: &[TermCampusKey],
     ) -> Result<(), ProductRouteFailure> {
         let unavailable = targets
             .iter()
-            .filter(|target| !snapshot.is_ready(target))
+            .filter(|target| !snapshot.query_ready(target))
             .cloned()
             .collect::<Vec<_>>();
         if unavailable.is_empty() {
@@ -663,7 +807,7 @@ where
 
     fn validate_prepared_targets(
         &self,
-        snapshot: &PreparedServingSnapshot,
+        snapshot: &PreparedServingBinding,
         targets: &[TermCampusKey],
     ) -> Result<(), ProductRouteFailure> {
         if targets.is_empty() {
@@ -683,7 +827,7 @@ where
         if targets.iter().all(|target| {
             visible_terms.contains(target.term())
                 && is_product_campus(target.campus().as_str())
-                && (snapshot.is_discovered(target) || snapshot.is_ready(target))
+                && (snapshot.is_discovered(target) || snapshot.query_ready(target))
         }) {
             Ok(())
         } else {
@@ -851,6 +995,17 @@ where
     where
         T: Serialize,
     {
+        if self.service_status.runtime() == ServiceRuntimeV1::Local
+            && let Err(e) = self.prepared_serving.resume_query_directory(
+                &self.storage,
+                &self.runtime,
+                &self.open_runtime,
+                targets.unwrap_or_default(),
+                read,
+            )
+        {
+            return product_failure_response(prepared_route_failure(e));
+        }
         // Bind exactly once before target selection or demand bookkeeping.
         // No storage lock is held here, so waiting out a committed
         // publication barrier cannot block the rebuild that clears it.

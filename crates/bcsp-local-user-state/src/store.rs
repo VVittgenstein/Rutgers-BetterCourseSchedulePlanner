@@ -989,18 +989,30 @@ impl PersonalStateStore {
         Ok(value)
     }
 
+    /// Reads a standalone snapshot in its own read transaction.
     pub fn snapshot(&self, page: PageRequest) -> PersonalStateResult<PersonalStateSnapshot> {
-        self.consistent_read(|store| {
-            Ok(PersonalStateSnapshot {
-                state_revision: store.user_state_revision()?,
-                settings: store.settings()?,
-                current_filters: store.current_filters()?,
-                saved_views: store.saved_views()?,
-                selected_sections: store.selected_sections()?,
-                desired_watches: store.desired_watches()?,
-                episode_history: store.episode_history(&HistoryFilter::default(), page)?,
-                active_watch_count: 0,
-            })
+        self.consistent_read(|store| store.snapshot_in_read(page))
+    }
+
+    /// Reads personal state within the caller's transaction.
+    ///
+    /// Inside [`Self::consistent_read`], combine this with
+    /// [`Self::current_filters_raw_snapshot`] and [`Self::saved_view_raw_snapshot`]
+    /// to read revisions and raw JSON from the same SQLite snapshot without a
+    /// nested `BEGIN`. Use [`Self::snapshot`] for standalone reads.
+    pub fn snapshot_in_read(
+        &self,
+        page: PageRequest,
+    ) -> PersonalStateResult<PersonalStateSnapshot> {
+        Ok(PersonalStateSnapshot {
+            state_revision: self.user_state_revision()?,
+            settings: self.settings()?,
+            current_filters: self.current_filters()?,
+            saved_views: self.saved_views()?,
+            selected_sections: self.selected_sections()?,
+            desired_watches: self.desired_watches()?,
+            episode_history: self.episode_history(&HistoryFilter::default(), page)?,
+            active_watch_count: 0,
         })
     }
 
@@ -1957,4 +1969,223 @@ fn u64_to_i64(value: u64) -> PersonalStateResult<i64> {
 
 fn nonnegative_i64_to_u64(value: i64) -> PersonalStateResult<u64> {
     u64::try_from(value).map_err(|_| PersonalStateError::StoredIntegerOutOfRange)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use bcsp_contracts::{FilterRequestV1, NormalizedFilterValuesV1};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{CurrentFilters, CurrentFiltersRevision, FilterAssociation, LocaleOverride};
+
+    fn trace(id: u16) -> TraceId {
+        format!("00000000-0000-4000-8000-{id:012x}")
+            .parse()
+            .unwrap()
+    }
+
+    fn filters_for(term: &str) -> FilterRequestV1 {
+        FilterRequestV1::new(NormalizedFilterValuesV1::for_term(term.try_into().unwrap()))
+    }
+
+    fn record_episode(
+        store: &mut PersonalStateStore,
+        section: &SectionKey,
+        time_ms: u16,
+    ) -> PersonalStateResult<()> {
+        let observed_at = UnixMillis::try_from(i64::from(time_ms))?;
+        store.upsert_episode_summary(&EpisodeSummaryInput {
+            identity: EpisodeHistoryIdentity::new(section.clone(), trace(1), trace(time_ms).into()),
+            state: OpenEpisodeState::Unacknowledged,
+            mode: WatchNotificationMode::OneShot,
+            first_observed_at: observed_at,
+            last_observed_at: observed_at,
+            acknowledged_at: None,
+            timed_out_at: None,
+            closed_at: None,
+            disposition: None,
+            audible_count: 0,
+            observation_count: NonZeroU64::MIN,
+            last_observation_id: trace(time_ms + 1),
+        })
+    }
+
+    #[test]
+    fn populated_snapshot_matches_snapshot_in_read() -> PersonalStateResult<()> {
+        let directory = TempDir::new().unwrap();
+        let mut store = PersonalStateStore::open(directory.path().join("personal.sqlite"))?;
+        let revision = store.user_state_revision()?;
+        let settings = store.compare_and_swap_settings(
+            revision,
+            SettingsRevision::ZERO,
+            &LocalSettings {
+                locale_override: LocaleOverride::ZhCn,
+                ..LocalSettings::default()
+            },
+        )?;
+        let view = store.create_saved_view(
+            revision,
+            CurrentFiltersRevision::ZERO,
+            "Fall",
+            &filters_for("92026"),
+            UnixMillis::try_from(1_000)?,
+        )?;
+        let selected = SectionKey::try_new("92026", "NB", "12345")?;
+        store.add_selected_section(revision, selected.clone())?;
+        let watch = DesiredWatch {
+            section: SectionKey::try_new("92026", "NB", "23456")?,
+            policy: WatchPolicyV1::default(),
+        };
+        let outcome = store.commit_desired_watch_mutation(&DesiredWatchCommand {
+            section: watch.section.clone(),
+            policy: Some(watch.policy.clone()),
+            based_on_revision: 0,
+            authority_generation: 1,
+            mutation_id: trace(2),
+        })?;
+        assert!(matches!(outcome, DesiredWatchMutationOutcome::Committed(_)));
+        for time_ms in [1_000, 2_000, 3_000, 4_000] {
+            record_episode(&mut store, &selected, time_ms)?;
+        }
+
+        let page = PageRequest::try_new(2, 1)?;
+        let snapshot = store.snapshot(page)?;
+        assert_eq!(store.transaction_state()?, PersonalTransactionState::None);
+        assert_eq!(snapshot.state_revision, revision);
+        assert_eq!(snapshot.settings, settings);
+        assert_eq!(snapshot.current_filters, view.current_filters);
+        assert_eq!(snapshot.saved_views, [view.definition]);
+        assert_eq!(snapshot.selected_sections, [selected]);
+        assert_eq!(snapshot.desired_watches, [watch]);
+        assert_eq!(snapshot.active_watch_count, 0);
+        let history = &snapshot.episode_history;
+        assert_eq!(history.total, 4);
+        assert_eq!(history.offset, page.offset);
+        assert_eq!(history.limit, page.limit);
+        assert_eq!(history.items.len(), 1);
+        assert_eq!(history.items[0].last_observed_at.get(), 2_000);
+
+        let composed = store.consistent_read(|store| store.snapshot_in_read(page))?;
+        assert_eq!(composed, snapshot);
+        assert_eq!(store.transaction_state()?, PersonalTransactionState::None);
+
+        let nested = store.consistent_read(|store| {
+            store.user_state_revision()?;
+            store.snapshot(page)
+        });
+        assert!(
+            matches!(nested, Err(PersonalStateError::Sqlite(_))),
+            "{nested:?}"
+        );
+        assert_eq!(store.transaction_state()?, PersonalTransactionState::None);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_and_raw_filters_share_the_pre_reset_wal_snapshot() -> PersonalStateResult<()> {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("personal.sqlite");
+        let mut writer = PersonalStateStore::open(&path)?;
+        let reader = PersonalStateStore::open(&path)?;
+        let revision = writer.user_state_revision()?;
+        let view_id = trace(3);
+        // Sparse V2 records decode to current filter requests. The raw reads
+        // must return the original envelopes, including their distinct terms.
+        let legacy = |term: &str| {
+            json!({
+                "codecVersion": 1,
+                "schemaVersion": 2,
+                "fields": {"FLT-C01": term}
+            })
+        };
+        let current_raw = legacy("12027");
+        let view_raw = legacy("92026");
+        writer.connection.execute(
+            "INSERT INTO personal_current_filters_v1
+                 (singleton_id, revision, has_value, association_json, schema_version, snapshot_json)
+             VALUES (1, 7, 1, ?1, 2, ?2)",
+            params![
+                serde_json::to_string(&FilterAssociation::Custom)?,
+                current_raw.to_string()
+            ],
+        )?;
+        writer.connection.execute(
+            "INSERT INTO personal_saved_views_v1
+                 (view_id, name, name_key, schema_version, revision, snapshot_json,
+                  created_at_ms, updated_at_ms)
+             VALUES (?1, 'Fall', 'fall', 2, 3, ?2, 1000, 1000)",
+            params![view_id.to_string(), view_raw.to_string()],
+        )?;
+
+        let reset = reader.consistent_read(|store| {
+            let snapshot = store.snapshot_in_read(PageRequest::DEFAULT)?;
+            assert_eq!(store.transaction_state()?, PersonalTransactionState::Read);
+            assert_eq!(snapshot.state_revision, revision);
+            let current = &snapshot.current_filters;
+            assert_eq!(current.state_revision, revision);
+            assert_eq!(current.revision.get(), 7);
+            assert_eq!(
+                current.value,
+                Some(CurrentFilters::new(
+                    FilterAssociation::Custom,
+                    filters_for("12027")
+                ))
+            );
+            let [view] = snapshot.saved_views.as_slice() else {
+                panic!("expected one saved view")
+            };
+            assert_eq!(view.id, view_id);
+            assert_eq!(view.revision.get(), 3);
+            assert_eq!(view.schema_version, 2);
+            assert_eq!(view.content.filters(), Some(&filters_for("92026")));
+
+            let reset = writer.clear_personal_data(revision)?;
+            assert_eq!(
+                store.current_filters_raw_snapshot()?,
+                Some((current.revision, 2, current_raw))
+            );
+            assert_eq!(
+                store.saved_view_raw_snapshot(view_id)?,
+                Some((view.revision, view_raw))
+            );
+            Ok(reset)
+        })?;
+        assert_eq!(reader.transaction_state()?, PersonalTransactionState::None);
+        let after = reader.snapshot(PageRequest::DEFAULT)?;
+        assert_eq!(after.state_revision, reset.state_revision);
+        assert_eq!(after.state_revision.get(), revision.get() + 1);
+        assert_eq!(after.current_filters.state_revision, after.state_revision);
+        assert_eq!(after.current_filters.revision, CurrentFiltersRevision::ZERO);
+        assert!(after.current_filters.value.is_none());
+        assert!(after.saved_views.is_empty());
+        assert_eq!(reader.current_filters_raw_snapshot()?, None);
+        assert_eq!(reader.saved_view_raw_snapshot(view_id)?, None);
+
+        let checkpoint = writer.checkpoint_wal(WalCheckpointMode::Passive)?;
+        assert_eq!(checkpoint.busy, 0, "{checkpoint:?}");
+        assert!(checkpoint.log_frames > 0, "{checkpoint:?}");
+        assert!(checkpoint.is_complete(), "{checkpoint:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_in_read_releases_the_transaction_on_invalid_page() -> PersonalStateResult<()> {
+        let directory = TempDir::new().unwrap();
+        let store = PersonalStateStore::open(directory.path().join("personal.sqlite"))?;
+        let invalid = PageRequest {
+            offset: 0,
+            limit: 0,
+        };
+        let result = store.consistent_read(|store| store.snapshot_in_read(invalid));
+        assert!(
+            matches!(result, Err(PersonalStateError::InvalidPageLimit)),
+            "{result:?}"
+        );
+        assert_eq!(store.transaction_state()?, PersonalTransactionState::None);
+        Ok(())
+    }
 }

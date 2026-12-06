@@ -15,6 +15,8 @@
 #[path = "support/cli_peer.rs"]
 mod cli_peer;
 mod support;
+#[path = "../../bcsp-application/tests/support/term_window_fixture.rs"]
+mod term_window_fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -33,7 +35,8 @@ use bcsp_contracts::{
     ApiErrorCode, CampusCode, CourseDetailRequestV1, CourseGroupKey, CourseQueryRequestV1,
     CourseSortFieldV1, CourseSortV1, FilterRequestV1, FilterValuesInputV1, HttpRequestEnvelope,
     NormalizedFilterValuesV1, PageRequestV1, SectionDetailRequestV1, SectionKey,
-    SectionQueryRequestV1, SectionSortFieldV1, SectionSortV1, SortDirectionV1, TermId,
+    SectionQueryRequestV1, SectionSortFieldV1, SectionSortV1, SortDirectionV1, TermCampusKey,
+    TermId,
 };
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowScope};
 use bcsp_local_runtime::{
@@ -700,9 +703,20 @@ impl Served {
         courses: &[serde_json::Value],
         clock: fn() -> OffsetDateTime,
     ) -> Self {
+        Self::with_seed(label, clock, |seeding| {
+            support::seed_query_scope_with(seeding, ready, discovered, courses);
+        })
+        .await
+    }
+
+    async fn with_seed(
+        label: &str,
+        clock: fn() -> OffsetDateTime,
+        seed: impl FnOnce(&PreparedLocalRuntime),
+    ) -> Self {
         let package = Package::new(label);
         let seeding = PreparedLocalRuntime::open_with_clock(package.paths.clone(), clock).unwrap();
-        support::seed_query_scope_with(&seeding, ready, discovered, courses);
+        seed(&seeding);
         drop(seeding);
         Self::published(package, clock).await
     }
@@ -779,6 +793,14 @@ impl Served {
             }
             false
         })
+    }
+
+    async fn run(&self, line: &[&str]) -> Ran {
+        let mut line = line.to_vec();
+        line.push("--no-start");
+        let ran = run_blocking(&self.package.cli(), &line).await;
+        assert!(!ran.stdout.contains(&self.nonce) && !ran.stderr.contains(&self.nonce));
+        ran
     }
 
     async fn shutdown(self) {
@@ -1175,13 +1197,7 @@ impl Seeded {
     /// The command line, with `--no-start`: no query here starts an
     /// instance.
     async fn run(&self, line: &[&str]) -> Ran {
-        let mut line = line.to_vec();
-        line.push("--no-start");
-        let ran = run_blocking(&self.served.package.cli(), &line).await;
-        assert!(
-            !ran.stdout.contains(&self.served.nonce) && !ran.stderr.contains(&self.served.nonce)
-        );
-        ran
+        self.served.run(line).await
     }
 
     /// The key of section `index` of the current term on the fixture campus.
@@ -1483,6 +1499,235 @@ async fn service_status_and_the_dictionaries_come_from_the_instance() {
     assert_eq!(levels["data"]["field"], "COURSE_LEVEL");
     assert!(levels["data"]["items"].is_array(), "{levels}");
     seeded.shutdown().await;
+}
+
+fn seed_cli_terms(prepared: &PreparedLocalRuntime, ready: &[TermCampusKey]) {
+    let discovered: Vec<_> = ready
+        .iter()
+        .map(|target| target.term().as_str())
+        .chain(["72026"])
+        .collect();
+    support::seed_query_scope(prepared, &[], &discovered);
+
+    let now = prepared.core().now();
+    let database = prepared.operational().database();
+    let mut database = database.lock().unwrap();
+    let db = database.operational_mut();
+    for target in ready {
+        // Only spring 2027 offers the honors level, so its unfiltered options identify the term.
+        let seminar = term_window_fixture::ExtraCourseSpec {
+            subject: term_window_fixture::SHARED_SUBJECT,
+            number: 499,
+            section_index: 10499,
+            title: "Seminar",
+            level: if target.term().as_str() == "12027" {
+                "H"
+            } else {
+                "U"
+            },
+            core_code: term_window_fixture::SHARED_CORE_CODE,
+        };
+        term_window_fixture::publish_target_catalog(db, now, target, 0, &[seminar]);
+        term_window_fixture::publish_target_open_lkg(db, now, target, None);
+    }
+}
+
+fn assert_cli_target_usable(status: &serde_json::Value, target: serde_json::Value, usable: bool) {
+    let row = status["data"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"] == target)
+        .unwrap_or_else(|| panic!("missing {target} in {status}"));
+    assert_eq!(row["usable"], usable, "{row}");
+}
+
+async fn assert_cli_status_and_dictionaries(served: &Served, scopes: &[(&str, &TermCampusKey)]) {
+    for &(argument, target) in scopes {
+        let term = target.term().as_str();
+        let status = succeeded(&served.run(&["service", "status", "--term", argument]).await);
+        assert_cli_target_usable(&status, json!(format!("{term}/NB")), true);
+        let full = succeeded(
+            &served
+                .run(&[
+                    "service", "status", "--term", term, "--campus", "NB", "--view", "full",
+                ])
+                .await,
+        );
+        assert_cli_target_usable(&full, json!(target), true);
+
+        // The same queries exclude the shared subject and core code in every term.
+        let expected = term_window_fixture::target_descriptor(target);
+        let subjects = succeeded(
+            &served
+                .run(&[
+                    "catalog", "subjects", "--term", argument, "--query", "studies",
+                ])
+                .await,
+        );
+        assert_eq!(subjects["data"]["term"], term);
+        assert_eq!(
+            item_texts(&subjects, "code"),
+            [expected.beta.subject.as_str()],
+            "{term}"
+        );
+        assert_eq!(item_texts(&subjects, "label"), ["Catalog Studies"]);
+        let cores = succeeded(
+            &served
+                .run(&[
+                    "catalog",
+                    "core-codes",
+                    "--term",
+                    argument,
+                    "--campus",
+                    "NB",
+                    "--query",
+                    "NB",
+                ])
+                .await,
+        );
+        assert_eq!(cores["data"]["term"], term);
+        assert_eq!(
+            item_texts(&cores, "code"),
+            [expected.core_code.as_str()],
+            "{term}"
+        );
+        assert_eq!(
+            item_texts(&cores, "description"),
+            [expected.core_code.as_str()]
+        );
+    }
+}
+
+async fn assert_cli_term_courses(served: &Served, argument: &str, target: &TermCampusKey) {
+    let courses = succeeded(
+        &served
+            .run(&["courses", "search", "--term", argument, "--campus", "NB"])
+            .await,
+    );
+    let descriptor = term_window_fixture::target_descriptor(target);
+    let mut expected = [
+        descriptor.alpha.group.course_string().as_str(),
+        descriptor.beta.group.course_string().as_str(),
+        descriptor.heavy.group.course_string().as_str(),
+        "01:198:499",
+    ]
+    .map(|code| format!("{}/NB/{code}", target.term()));
+    let mut actual = item_texts(&courses, "course");
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected);
+}
+
+async fn assert_cli_term_keyword(served: &Served, term: &TermId) {
+    let options = succeeded(
+        &served
+            .run(&[
+                "filters",
+                "options",
+                "keyword",
+                "--term",
+                term.as_str(),
+                "--campus",
+                "NB",
+                "--query",
+                "termkw",
+            ])
+            .await,
+    );
+    assert_eq!(
+        item_texts(&options, "value"),
+        [term_window_fixture::term_keyword(term)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_queries_load_one_term_and_status_and_dictionaries_preserve_it() {
+    let ready = ["92026", "02027", "12027", "12026"]
+        .map(|term| TermCampusKey::try_new(term, "NB").unwrap());
+    let [current, next, spring_2027, spring_2026] = &ready;
+    let scopes = [
+        ("current", current),
+        ("next", next),
+        ("12027", spring_2027),
+        ("12026", spring_2026),
+    ];
+    let served = Served::with_seed(
+        "term-residency",
+        term_window_fixture::fixture_now,
+        |prepared| {
+            seed_cli_terms(prepared, &ready);
+        },
+    )
+    .await;
+
+    // Drop each binding before the next CLI command so a check cannot pin the outgoing term.
+    let assert_residency = |resident: Option<&TermId>, builds| {
+        let registry = served.running.prepared().prepared_serving_registry();
+        let metrics = registry.residency_metrics().unwrap();
+        assert_eq!(metrics.term_builds_started, builds, "{resident:?}");
+        assert_eq!(metrics.term_builds_published, builds, "{resident:?}");
+        assert_eq!(metrics.budget_rejections, 0, "{resident:?}");
+        let binding = registry.snapshot().unwrap();
+        let generation = binding.generation();
+        assert_eq!(generation.resident_term(), resident);
+        for target in &ready {
+            assert!(generation.is_ready(target), "{target:?}");
+            assert_eq!(
+                generation.is_resident(target),
+                resident == Some(target.term()),
+                "{target:?}"
+            );
+        }
+    };
+    assert_residency(None, 0);
+    let global = succeeded(&served.run(&["service", "status"]).await);
+    assert_eq!(
+        global["data"]["termWindow"]["currentTerm"],
+        current.term().as_str()
+    );
+    assert_eq!(
+        global["data"]["termWindow"]["nextTerm"],
+        next.term().as_str()
+    );
+    for target in &ready {
+        assert_cli_target_usable(&global, json!(format!("{}/NB", target.term())), true);
+    }
+    assert_cli_target_usable(&global, json!("72026/NB"), false);
+    assert_cli_status_and_dictionaries(&served, &scopes).await;
+    assert_residency(None, 0);
+
+    assert_cli_term_courses(&served, "current", current).await;
+    assert_residency(Some(current.term()), 1);
+    assert_cli_status_and_dictionaries(&served, &scopes).await;
+    assert_residency(Some(current.term()), 1);
+
+    assert_cli_term_keyword(&served, spring_2027.term()).await;
+    assert_residency(Some(spring_2027.term()), 2);
+    assert_cli_term_courses(&served, "12027", spring_2027).await;
+    let levels = succeeded(
+        &served
+            .run(&[
+                "filters",
+                "options",
+                "course-level",
+                "--term",
+                "12027",
+                "--campus",
+                "NB",
+            ])
+            .await,
+    );
+    assert_eq!(item_texts(&levels, "value"), ["G", "H", "U"]);
+    assert_residency(Some(spring_2027.term()), 2);
+    assert_cli_status_and_dictionaries(&served, &scopes).await;
+    assert_residency(Some(spring_2027.term()), 2);
+
+    assert_cli_term_courses(&served, "next", next).await;
+    assert_residency(Some(next.term()), 3);
+    assert_cli_term_keyword(&served, spring_2026.term()).await;
+    assert_residency(Some(spring_2026.term()), 4);
+    served.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

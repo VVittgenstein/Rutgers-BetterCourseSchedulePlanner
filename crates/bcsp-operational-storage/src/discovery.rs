@@ -158,14 +158,7 @@ impl OperationalStorage {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let state = load_discovery_state(&transaction)?;
-        let snapshot = load_published_discovery_snapshot(&transaction, &state)?;
-        let sources = snapshot.sources.clone();
-        let published = PublishedDiscoverySnapshot {
-            state,
-            sources,
-            snapshot,
-        };
+        let published = read_published_discovery(&transaction)?;
         transaction.commit()?;
         Ok(published)
     }
@@ -212,6 +205,18 @@ impl OperationalStorage {
             diagnostic_token: None,
         });
     }
+}
+
+pub(super) fn read_published_discovery(
+    connection: &Connection,
+) -> StorageResult<PublishedDiscoverySnapshot> {
+    let state = load_discovery_state(connection)?;
+    let snapshot = load_published_discovery_snapshot(connection, &state)?;
+    Ok(PublishedDiscoverySnapshot {
+        state,
+        sources: snapshot.sources.clone(),
+        snapshot,
+    })
 }
 
 fn load_discovery_observation(

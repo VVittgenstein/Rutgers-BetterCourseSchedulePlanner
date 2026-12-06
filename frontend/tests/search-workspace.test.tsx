@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Profiler } from 'react';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
@@ -13,6 +14,7 @@ import type {
   CourseQueryRequestV1,
   CourseQueryResponseV1,
   FilterStateV1,
+  FilterOptionsFieldV3,
   FilterOptionsResponseV2,
   FilterSchemaV1,
   ProductApiPort,
@@ -27,7 +29,7 @@ import {
   useSearchSession,
 } from '../src/ui/shared/search';
 import { AppRouterProvider, useAppRouter } from '../src/ui/shared/routing';
-import type { ShellDataState } from '../src/ui/shared/shell';
+import { useServiceStatus, useShellDataState, type ShellDataState } from '../src/ui/shared/shell';
 
 const SCHEMA = JSON.parse(readFileSync(
   resolve(process.cwd(), '../crates/bcsp-contracts/tests/golden/filter-schema-v1.json'),
@@ -35,27 +37,28 @@ const SCHEMA = JSON.parse(readFileSync(
 )) as FilterSchemaV1;
 const TERM = '72026';
 const NEXT_TERM = '92026';
-const known = (value: string) => ({
+const known = <T,>(value: T) => ({
   knowledge: 'KNOWN',
   presence: { presence: 'PRESENT', value },
 } as const);
 
-function discovery(): CatalogDiscoveryResponseV1 {
+function discovery(observedAt = '2026-07-15T00:00:00Z', sourceId = 'RUTGERS_SELECTOR'): CatalogDiscoveryResponseV1 {
   const point = {
     contentVersion: 1,
     observationId: '20000000-0000-4000-8000-000000000001',
-    observedAt: '2026-07-15T00:00:00Z',
+    observedAt,
   } as const;
-  const provenance = {
-    ...point,
+  const source = {
+    observedAt,
     payloadDigest: 'a'.repeat(64),
-    sourceId: 'synthetic-selector',
+    sourceId,
     sourceKind: 'SELECTOR',
   } as const;
+  const provenance = { ...source, observationId: point.observationId };
   return {
     contractVersion: 1,
     observedAt: point.observedAt,
-    sources: [],
+    sources: [{ ...source, sourceVersion: known('v1') }],
     status: {
       availability: 'CURRENT', error: null, isStale: false,
       lastSuccess: point, latestAttempt: point,
@@ -159,12 +162,15 @@ interface StoredWorkspaceProps {
   readonly initialFilters?: FilterStateV1 | undefined;
   readonly onFiltersChange?: ((filters: FilterStateV1) => void) | undefined;
   readonly runtime: ProductRuntimePort;
+  readonly shellData?: typeof shellState;
   readonly status?: ServiceStatusV2 | null;
 }
 
 /** Renders the workspace the way LocalApplication does: with stored filters and
  * a session probe so restore and diagnosis effects can be observed. */
-function storedWorkspace({ initialFilters, onFiltersChange, runtime, status = serviceStatus(true) }: StoredWorkspaceProps) {
+function storedWorkspace({
+  initialFilters, onFiltersChange, runtime, shellData = shellState, status = serviceStatus(true),
+}: StoredWorkspaceProps) {
   return (
     <BcspI18nProvider initialLocale="en-US">
       <AppRouterProvider initialPath="/">
@@ -174,7 +180,7 @@ function storedWorkspace({ initialFilters, onFiltersChange, runtime, status = se
             onFiltersChange={onFiltersChange}
             runtime={runtime}
             serviceStatus={status}
-            shellState={shellState}
+            shellState={shellData}
           />
           <SearchSessionProbe />
         </SearchSessionProvider>
@@ -254,6 +260,370 @@ function readSearchSessionProbe() {
 }
 
 afterEach(cleanup);
+
+function localSearchWindow(winterStatusVersions = { NB: 5, NK: 6 }) {
+  const selector = discovery('2026-12-01T12:00:00Z', 'RUTGERS_SELECTOR');
+  const selectorTarget = selector.targets[0]!;
+  const baseStatus = serviceStatus(true);
+  const ready = [
+    { term: '92026', campus: 'NB', termLabel: 'Fall 2026', statusVersion: 3, dictionaryVersion: 3,
+      subject: ['198', 'Computer Science'], core: ['AHo', 'Arts and Humanities'] },
+    { term: '02027', campus: 'NB', termLabel: 'Winter 2027', statusVersion: winterStatusVersions.NB, dictionaryVersion: 5,
+      subject: ['640', 'Mathematics'], core: ['QQ', 'Quantitative Reasoning'] },
+    { term: '02027', campus: 'NK', termLabel: 'Winter 2027', statusVersion: winterStatusVersions.NK, dictionaryVersion: 6,
+      subject: ['730', 'Philosophy'], core: ['WCr', 'Writing and Communication'] },
+    { term: '12027', campus: 'NB', termLabel: 'Spring 2027', statusVersion: 3, dictionaryVersion: 3,
+      subject: ['750', 'Physics'], core: ['NS', 'Natural Sciences'] },
+  ] as const;
+  const publications = ready.map((row, index) => {
+    const target = { campus: row.campus, term: row.term };
+    const catalog = {
+      source: 'RUTGERS_CATALOG' as const, target, observedAt: selector.observedAt,
+      observationId: `30000000-0000-4000-8000-00000000000${index + 1}`,
+      payloadDigest: String(index + 1).repeat(64),
+    };
+    return { ...row, catalog, target };
+  }).sort((a, b) =>
+    a.term.localeCompare(b.term) || a.campus.localeCompare(b.campus) || a.subject[0].localeCompare(b.subject[0]));
+  const published: CatalogDiscoveryResponseV1 = {
+    ...selector,
+    targets: publications.map(({ target, termLabel }) => ({
+      ...selectorTarget, key: target, termLabel: known(termLabel),
+      campusLabel: known(target.campus === 'NB' ? 'New Brunswick' : 'Newark'),
+    })),
+    subjects: publications.map(({ target, subject: [code, label], catalog, dictionaryVersion }) => ({
+      target, code, label: known(label), provenance: { kind: 'CATALOG', catalog, contentVersion: dictionaryVersion },
+    })),
+    coreCodeDictionaries: publications.map(({ target, catalog, dictionaryVersion, core: [code, description] }) => ({
+      target, contentVersion: dictionaryVersion, provenance: catalog, options: [{ code, description: known(description) }],
+    })),
+  };
+  const termsByOffset = { '-2': '12026', '-1': '72026', 0: '92026', 1: '02027', 2: '12027' };
+  const termWindow: ServiceStatusV2['termWindow'] = {
+    currentTerm: '92026', nextTerm: '02027',
+    visibleTerms: baseStatus.termWindow.visibleTerms.map((entry) => {
+      const term = termsByOffset[entry.relativeOffset];
+      return { ...entry, term, publication: publications.some((row) => row.term === term) ? 'PUBLISHED' : 'UNPUBLISHED' };
+    }),
+  };
+  const targets = termWindow.visibleTerms.toSorted((a, b) => a.term.localeCompare(b.term)).flatMap(({ term }) =>
+    ['CM', 'NB', 'NK'].map((campus): ServiceStatusV2['targets'][number] => {
+      const catalogContentVersion = publications.find((row) => row.term === term && row.campus === campus)?.statusVersion ?? null;
+      const usable = catalogContentVersion !== null;
+      return {
+        target: { term, campus }, primary: campus === 'NB', usable, catalogContentVersion,
+        snapshotAvailability: usable ? 'READY' : 'NO_COMPLETE_SNAPSHOT', workState: 'IDLE', stage: null,
+        lastCompleteAt: usable ? selector.observedAt : null, nextRetryAt: null, error: null,
+      };
+    }));
+  const automaticTermSummaries = [termWindow.currentTerm, termWindow.nextTerm].map((term) => {
+    const rows = targets.filter(({ target }) => target.term === term);
+    return { term, readyTargetCount: rows.filter(({ usable }) => usable).length, totalTargetCount: rows.length };
+  });
+  const allReady = automaticTermSummaries.every((row) => row.readyTargetCount === row.totalTargetCount);
+  const anyReady = automaticTermSummaries.some((row) => row.readyTargetCount > 0);
+  const status: ServiceStatusV2 = {
+    ...baseStatus, observedAt: selector.observedAt, discovery: published.status, targets, automaticTermSummaries, termWindow,
+    level: allReady ? 'READY' : anyReady ? 'PARTIALLY_READY' : 'INITIALIZING',
+  };
+  return { shellData: { ...shellState, discovery: published }, status };
+}
+
+function LocalWorkspaceWithShell({ runtime }: { runtime: ProductRuntimePort }) {
+  const session = useSearchSession();
+  const service = useServiceStatus(runtime, undefined, session.state.appliedScope ?? undefined);
+  const { state } = useShellDataState(runtime, service.revision, service.snapshot);
+  if (state.status !== 'READY') return null;
+  return <SearchWorkspace runtime={runtime} serviceStatus={service.snapshot} shellState={state} />;
+}
+
+function applyLocalTerm(termLabel: RegExp, ...campuses: ('NB' | 'NK')[]) {
+  const scope = within(screen.getByRole('region', { name: 'Term, campus, apply, and search controls' }));
+  fireEvent.click(scope.getByRole('radio', { name: termLabel }));
+  for (const campus of campuses) fireEvent.click(scope.getByRole('checkbox', { name: new RegExp('^' + campus) }));
+  fireEvent.click(scope.getByRole('button', { name: 'Apply' }));
+}
+
+const immediateFields = ['COURSE_NUMBER_BAND', 'COURSE_LEVEL', 'MEETING_LOCATION', 'EXAM_CODE'] as const;
+const searchableFields = ['KEYWORD', 'INSTRUCTOR'] as const;
+
+function winterOptions(
+  field: FilterOptionsFieldV3,
+  { nb = 7, nk = 6, term = '02027' }: { nb?: number; nk?: number; term?: string } = {},
+): FilterOptionsResponseV2 {
+  const options = {
+    COURSE_NUMBER_BAND: { value: '200', label: '200' },
+    COURSE_LEVEL: { value: 'U', label: 'Undergraduate' },
+    MEETING_LOCATION: { value: 'NWK', label: 'NWK · Newark campus' },
+    EXAM_CODE: { value: 'A', label: 'A · Common exam' },
+    KEYWORD: { value: 'ethics', label: 'ethics' },
+    INSTRUCTOR: { value: 'Dana Reed', label: 'Dana Reed' },
+  };
+  return {
+    contractVersion: 3, field, options: [options[field]], truncated: false,
+    targetVersions: [
+      { target: { term, campus: 'NB' }, contentVersion: nb },
+      { target: { term, campus: 'NK' }, contentVersion: nk },
+    ],
+  };
+}
+
+function winterCourseResult(): CourseQueryResponseV1 {
+  const group = { term: '02027', campus: 'NK', courseString: '21:730:201' };
+  const key = { group, fingerprint: 'v1:' + 'a'.repeat(64) };
+  const explanation = { outcome: 'MATCH', reasons: [] } as const;
+  const missing = { knowledge: 'UNKNOWN', reason: 'NOT_OBSERVED' } as const;
+  return {
+    contractVersion: 3, page: { ...emptyCourses.page, total: 1, totalPages: 1 },
+    items: [{
+      group: { key: group, variantKeys: [key] }, explanation,
+      variants: [{
+        explanation, filterMatches: [], textMatch: { exactCourseIdentifier: false, matchedTokens: ['ethics'] }, sections: [],
+        variant: {
+          key, title: known('Winter Ethics Seminar'), subjectCode: known('730'), subjectDescription: known('Philosophy'),
+          courseNumber: known('201'), level: known('U'), coreCodes: known(['WCr']), campusLocations: known(['NK']),
+          schoolCode: known('21'), credits: known('3'), sectionKeys: [], prerequisiteState: 'UNKNOWN',
+          expandedTitle: missing, description: missing, notes: missing, subjectGroupNotes: missing, subjectNotes: missing,
+          unitNotes: missing, synopsisUrl: missing, prerequisiteNotes: missing, supplementCode: missing,
+          offeringUnit: missing, offeringUnitTitle: missing,
+        },
+      }],
+    }],
+  };
+}
+
+async function advanceTimers(milliseconds: number) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(milliseconds); });
+}
+
+async function expectFilterOptionsBurst(
+  filterOptions: Mock<ProductApiPort['filterOptions']>,
+  term: string,
+  campuses: readonly string[],
+) {
+  const expectFields = (fields: readonly FilterOptionsFieldV3[]) => {
+    const requests = filterOptions.mock.calls.map(([request]) => request).sort((a, b) => a.field.localeCompare(b.field));
+    expect(requests).toStrictEqual([...fields].sort().map((field) => ({
+      contractVersion: 3, term, campuses, field, ...(field === 'COURSE_NUMBER_BAND' ? {} : { limit: 50 }),
+    })));
+  };
+  expectFields([]);
+  await advanceTimers(0);
+  expectFields(immediateFields);
+  await advanceTimers(179);
+  expectFields(immediateFields);
+  await advanceTimers(1);
+  expectFields([...immediateFields, ...searchableFields]);
+}
+
+describe('Local multi-term search', () => {
+  it('shows the exact subjects and Core codes immediately on each of three applied terms', async () => {
+    vi.useFakeTimers();
+    try {
+      const { shellData, status } = localSearchWindow();
+      vi.setSystemTime(new Date(status.observedAt));
+      const serviceStatus = vi.fn<ProductApiPort['serviceStatus']>(async () => ({
+        ...status, observedAt: new Date().toISOString(),
+      }));
+      const filterSchema = vi.fn<ProductApiPort['filterSchema']>().mockResolvedValue(SCHEMA);
+      const catalogDiscovery = vi.fn<ProductApiPort['catalogDiscovery']>().mockResolvedValue(shellData.discovery);
+      // Leave remote options pending so only the unscoped discovery can supply these lists.
+      const runtime = productRuntime({ catalogDiscovery, filterSchema, serviceStatus, filterOptions: () => new Promise(() => {}) });
+      let showedCoreLoading = false;
+      const observeCommit = () => {
+        if (screen.queryByText('The Core dictionary is still loading for one or more selected targets.')) showedCoreLoading = true;
+      };
+      render(
+        <BcspI18nProvider initialLocale="en-US">
+          <AppRouterProvider initialPath="/">
+            <SearchSessionProvider>
+              <Profiler id="workspace" onRender={observeCommit}><LocalWorkspaceWithShell runtime={runtime} /></Profiler>
+            </SearchSessionProvider>
+          </AppRouterProvider>
+        </BcspI18nProvider>,
+      );
+      await act(async () => {});
+      expect(catalogDiscovery).toHaveBeenCalledTimes(1);
+      expect(catalogDiscovery).toHaveBeenCalledWith({ contractVersion: 1 }, expect.any(AbortSignal));
+      const expectChoices = (group: string, names: string[]) => {
+        const list = within(screen.getByRole('group', { name: group }));
+        expect(list.getAllByRole('checkbox')).toHaveLength(names.length);
+        for (const name of names) expect(list.getByRole('checkbox', { name })).toBeTruthy();
+      };
+      const expectPublished = async (subjects: string[], coreCodes: string[]) => {
+        expectChoices('Published subjects', subjects);
+        expectChoices('Published Core codes', coreCodes);
+        await advanceTimers(180);
+        expect(showedCoreLoading).toBe(false);
+        expect(catalogDiscovery).toHaveBeenCalledTimes(1);
+      };
+
+      applyLocalTerm(/Fall 2026/u, 'NB');
+      await expectPublished(['198 · Computer Science'], ['AHo · Arts and Humanities']);
+      applyLocalTerm(/Winter 2027/u, 'NK');
+      await expectPublished(['730 · Philosophy'], ['WCr · Writing and Communication']);
+      fireEvent.click(screen.getByRole('checkbox', { name: /^NB/u }));
+      fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+      await expectPublished(['640 · Mathematics', '730 · Philosophy'], ['QQ · Quantitative Reasoning', 'WCr · Writing and Communication']);
+      applyLocalTerm(/Spring 2027/u, 'NB');
+      await expectPublished(['750 · Physics'], ['NS · Natural Sciences']);
+      expect(serviceStatus.mock.calls.map(([, scope]) => scope && { term: scope.term, campuses: [...scope.campuses].sort() })).toEqual([
+        undefined,
+        { term: '92026', campuses: ['NB'] },
+        { term: '02027', campuses: ['NK'] },
+        { term: '02027', campuses: ['NB', 'NK'] },
+        { term: '12027', campuses: ['NB'] },
+      ]);
+      expect(filterSchema).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels Fall options, dispatches the Winter burst at 0 and 180 ms, and searches both campuses', async () => {
+    vi.useFakeTimers();
+    try {
+      let finishFall!: () => void;
+      const fallPending = new Promise<void>((resolve) => { finishFall = resolve; });
+      const filterOptions = vi.fn<ProductApiPort['filterOptions']>(async ({ term, field }) => {
+        if (term === '92026') {
+          await fallPending;
+          return { contractVersion: 3, field, options: [], truncated: false,
+            targetVersions: [{ target: { term, campus: 'NB' }, contentVersion: 3 }] };
+        }
+        return winterOptions(field);
+      });
+      const searchCourses = vi.fn<ProductApiPort['searchCourses']>().mockResolvedValue(winterCourseResult());
+      const catalogDiscovery = vi.fn<ProductApiPort['catalogDiscovery']>();
+      const runtime = productRuntime({ catalogDiscovery, filterOptions, searchCourses });
+      render(storedWorkspace({ ...localSearchWindow({ NB: 7, NK: 4 }), runtime }));
+
+      applyLocalTerm(/Fall 2026/u, 'NB');
+      await advanceTimers(0);
+      const fallCalls = filterOptions.mock.calls.slice();
+      expect(fallCalls.map(([{ field }]) => field).sort()).toEqual([...immediateFields].sort());
+      for (const [request, signal] of fallCalls) {
+        expect(request.term).toBe('92026');
+        expect(signal?.aborted).toBe(false);
+      }
+      filterOptions.mockClear();
+      applyLocalTerm(/Winter 2027/u, 'NK', 'NB');
+      for (const [, signal] of fallCalls) expect(signal?.aborted).toBe(true);
+
+      await expectFilterOptionsBurst(filterOptions, '02027', ['NB', 'NK']);
+      await act(async () => finishFall());
+
+      for (const name of ['200-level', 'U · Undergraduate', 'NWK · Newark campus', 'A · Common exam']) {
+        expect(screen.getByRole('checkbox', { name })).toBeTruthy();
+      }
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Instructor' }));
+      expect(screen.getByRole('option', { name: 'Dana Reed' })).toBeTruthy();
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Keyword match' }));
+      fireEvent.click(screen.getByRole('option', { name: 'ethics' }));
+      for (const name of ['200-level', '730 · Philosophy', 'WCr · Writing and Communication']) {
+        fireEvent.click(screen.getByRole('checkbox', { name }));
+      }
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Search' })); });
+      expect(searchCourses).toHaveBeenCalledTimes(1);
+      expect(searchCourses.mock.calls[0]?.[0].filters).toMatchObject({
+        contractVersion: 3, values: { term: '02027', campuses: ['NB', 'NK'], courseNumberBands: [200],
+          keywords: ['ethics'], subjects: ['730'], core: { codes: ['WCR'] } },
+      });
+      expect(screen.getByRole('heading', { name: 'Winter Ethics Seminar' })).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(catalogDiscovery).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('dispatches Spring options and search when Fall and Spring share the same campus and version', async () => {
+    vi.useFakeTimers();
+    try {
+      const filterOptions = vi.fn<ProductApiPort['filterOptions']>(async ({ term, field }) => {
+        const keyword = term === '12027' ? 'optics' : 'algorithms';
+        return {
+          contractVersion: 3, field, truncated: false,
+          options: field === 'KEYWORD' ? [{ value: keyword, label: keyword }] : [],
+          targetVersions: [{ target: { term, campus: 'NB' }, contentVersion: 3 }],
+        };
+      });
+      const searchCourses = vi.fn<ProductApiPort['searchCourses']>().mockResolvedValue(emptyCourses);
+      const runtime = productRuntime({ filterOptions, searchCourses });
+      render(storedWorkspace({ ...localSearchWindow(), runtime }));
+      applyLocalTerm(/Fall 2026/u, 'NB');
+      await expectFilterOptionsBurst(filterOptions, '92026', ['NB']);
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Keyword match' }));
+      expect(screen.getByRole('option', { name: 'algorithms' })).toBeTruthy();
+
+      filterOptions.mockClear();
+      applyLocalTerm(/Spring 2027/u, 'NB');
+      await expectFilterOptionsBurst(filterOptions, '12027', ['NB']);
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Keyword match' }));
+      expect(screen.queryByRole('option', { name: 'algorithms' })).toBeNull();
+      expect(screen.getByRole('option', { name: 'optics' })).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Search' })); });
+      expect(searchCourses).toHaveBeenCalledTimes(1);
+      expect(searchCourses.mock.calls[0]?.[0].filters).toMatchObject({
+        contractVersion: 3, values: { term: '12027', campuses: ['NB'] },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects lower versions, higher versions and wrong terms, then retries only failed fields on the next observation', async () => {
+    vi.useFakeTimers();
+    try {
+      const { shellData, status } = localSearchWindow({ NB: 7, NK: 4 });
+      let servingCurrentVersions = false;
+      const filterOptions = vi.fn<ProductApiPort['filterOptions']>(async ({ field }) => {
+        if (servingCurrentVersions) return winterOptions(field);
+        switch (field) {
+          case 'EXAM_CODE': return winterOptions(field, { nb: 5 });
+          case 'KEYWORD': return winterOptions(field, { nk: 4 });
+          case 'COURSE_LEVEL': return winterOptions(field, { nb: 8 });
+          case 'MEETING_LOCATION': return winterOptions(field, { term: '92026' });
+          default: return winterOptions(field);
+        }
+      });
+      const runtime = productRuntime({ filterOptions });
+      const view = render(storedWorkspace({ runtime, shellData, status }));
+      applyLocalTerm(/Winter 2027/u, 'NK', 'NB');
+      await advanceTimers(180);
+      expect(screen.getByRole('checkbox', { name: '200-level' })).toBeTruthy();
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Instructor' }));
+      expect(screen.getByRole('option', { name: 'Dana Reed' })).toBeTruthy();
+      fireEvent.focus(screen.getByRole('combobox', { name: 'Keyword match' }));
+      const failure = 'Published options could not be loaded. Try again shortly.';
+      const rejectedCheckboxes = ['A · Common exam', 'U · Undergraduate', 'NWK · Newark campus'];
+      const expectRejected = () => {
+        expect(screen.getAllByText(failure)).toHaveLength(4);
+        for (const name of rejectedCheckboxes) expect(screen.queryByRole('checkbox', { name })).toBeNull();
+        expect(screen.queryByRole('option', { name: 'ethics' })).toBeNull();
+        expect(filterOptions).toHaveBeenCalledTimes(6);
+      };
+      expectRejected();
+
+      servingCurrentVersions = true;
+      await advanceTimers(5_000);
+      expectRejected();
+      await act(async () => view.rerender(storedWorkspace({
+        runtime, shellData, status: { ...status, observedAt: '2026-12-01T12:00:05Z' },
+      })));
+      expect(filterOptions.mock.calls.slice(6).map(([{ field }]) => field).sort()).toEqual([
+        'COURSE_LEVEL', 'EXAM_CODE', 'KEYWORD', 'MEETING_LOCATION',
+      ]);
+      expect(screen.queryByText(failure)).toBeNull();
+      for (const name of rejectedCheckboxes) expect(screen.getByRole('checkbox', { name })).toBeTruthy();
+      expect(screen.getByRole('option', { name: 'ethics' })).toBeTruthy();
+      await advanceTimers(180);
+      expect(filterOptions).toHaveBeenCalledTimes(10);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('RC3 unified Course workspace controller', () => {
   it('keeps scope controls available while disabling 03–18 until a selected target is READY', () => {

@@ -45,6 +45,7 @@ mod migration;
 mod migration_bundle;
 mod model;
 mod open;
+mod projection_read;
 mod storage;
 
 pub use discovery::discovery_content_sha256_v1;
@@ -75,6 +76,7 @@ pub use open::{
     OpenRequestLane, OpenRetentionReport, OpenScheduleState, OpenSectionCurrent, OpenSectionEvent,
     OpenSectionState, derive_open_refresh_observation_id, derive_open_section_observation_id,
 };
+pub use projection_read::{CatalogFactKind, CatalogRead, CatalogReadState};
 pub use storage::{
     OperationalStorage, OperationalStorageInterruptHandle, WAL_JOURNAL_SIZE_LIMIT_BYTES,
     catalog_content_sha256_v1,

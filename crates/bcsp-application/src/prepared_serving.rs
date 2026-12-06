@@ -1,3 +1,10 @@
+mod term_residency;
+mod window_summary;
+
+pub use term_residency::PreparedResidencyMetrics;
+use term_residency::*;
+use window_summary::PreparedWindowIndex;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::Deref;
@@ -10,13 +17,14 @@ use bcsp_contracts::{
     CatalogContentVersion, CatalogDiscoveryResponseV1, CatalogSubjectProvenanceV1, FilterFieldId,
     FilterOptionV2, FilterOptionsFieldV2, FilterSearchTextV1, InvalidDynamicFilterValueV3,
     LiveOpenEvidenceV1, LiveOpenStateV1, MatchReasonCode, NormalizedCatalogV1,
-    NormalizedFilterValuesV1, ServiceRuntimeV1, TermCampusKey,
+    NormalizedFilterValuesV1, ServiceRuntimeV1, TermCampusKey, TermId,
 };
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowError, RutgersTermWindowScope};
 use bcsp_open::{OpenFreshnessError, OpenProjectionError};
 use bcsp_operational_storage::{
-    CourseFtsScan, CourseFtsSignatures, CourseTextSearchTokens, CourseVariantSearchHit,
-    DiscoveryState, OperationalStorage, PublishedCatalogSnapshot, StorageError,
+    CatalogReadState, CourseFtsScan, CourseFtsSignatures, CourseTextSearchTokens,
+    CourseVariantSearchHit, DiscoveryState, OperationalStorage, PublishedCatalogSnapshot,
+    StorageError,
 };
 use bcsp_operational_storage::{
     OpenAttemptCounters, OpenAttemptRecord, OpenBatchObservation, OpenBatchState,
@@ -398,6 +406,8 @@ impl PreparedServingRebuildRuntime {
             let mut open_targets: BTreeMap<TermCampusKey, BTreeSet<u64>> = BTreeMap::new();
             let mut retry_full = BTreeSet::new();
             let mut retry_open = BTreeMap::new();
+            let mut capacity_full = BTreeSet::new();
+            let mut capacity_open = BTreeMap::new();
             let mut separate_open = BTreeMap::<TermCampusKey, BTreeSet<u64>>::new();
             let mut retry_at = None;
             'worker: loop {
@@ -405,6 +415,8 @@ impl PreparedServingRebuildRuntime {
                     if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
                         break 'worker;
                     }
+                    full_epochs.append(&mut capacity_full);
+                    requeue_open_tickets(&mut open_targets, std::mem::take(&mut capacity_open));
                 }
                 if worker_cancellation.requested() {
                     break;
@@ -440,6 +452,8 @@ impl PreparedServingRebuildRuntime {
                     if merge_rebuild_request(request, &mut full_epochs, &mut open_targets) {
                         break;
                     }
+                    full_epochs.append(&mut capacity_full);
+                    requeue_open_tickets(&mut open_targets, std::mem::take(&mut capacity_open));
                     continue;
                 }
                 let executed_full_epochs = std::mem::take(&mut full_epochs);
@@ -454,13 +468,15 @@ impl PreparedServingRebuildRuntime {
                 } else {
                     std::mem::take(&mut open_targets)
                 };
-                if !execute_full {
+                let requested_term = registry.policy == PreparedResidencyPolicy::RequestedTerm;
+                if !execute_full && !requested_term {
                     registry.retire_inactive_open(&mut executed_open_epochs, generation);
                     if executed_open_epochs.is_empty() {
                         continue;
                     }
                 }
                 let build_epochs = executed_full_epochs.clone();
+                let open_epochs = executed_open_epochs.clone();
                 let targets = executed_open_epochs.keys().cloned().collect::<Vec<_>>();
                 let build_storage = storage.clone();
                 let policy = policy.clone();
@@ -470,7 +486,28 @@ impl PreparedServingRebuildRuntime {
                 let build_clock = clock.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let runtime = SharedRuntimeContext::new(counter_audience, build_clock, policy);
-                    if execute_full {
+                    if requested_term {
+                        let action = if execute_full {
+                            LocalRefresh::Full
+                        } else {
+                            LocalRefresh::Open(&targets, Some(&open_epochs))
+                        };
+                        LocalBuilder {
+                            registry: &build_registry,
+                            runtime: &runtime,
+                            open_runtime: &open_runtime,
+                            cancellation: Some(&build_cancellation),
+                            isolate: true,
+                        }
+                        .refresh(
+                            &build_storage,
+                            action,
+                            Some(WorkerBuild {
+                                generation,
+                                full_epochs: execute_full.then_some(&build_epochs),
+                            }),
+                        )
+                    } else if execute_full {
                         rebuild_prepared_serving_from_access_with_cancellation(
                             &build_storage,
                             &runtime,
@@ -514,17 +551,50 @@ impl PreparedServingRebuildRuntime {
                             );
                         }
                     }
+                    Ok(_) if requested_term => {
+                        full_epochs.append(&mut capacity_full);
+                        requeue_open_tickets(&mut open_targets, std::mem::take(&mut capacity_open));
+                    }
                     Ok(_) => {
                         for (target, epochs) in &executed_open_epochs {
                             registry.clear_open_tickets(target, epochs, Some(generation));
                         }
                     }
                     Err(PreparedServingError::RebuildCancelled) => break,
+                    Err(PreparedServingError::ResidentBudgetExceeded {
+                        estimated_bytes, ..
+                    }) if requested_term
+                        && registry.dirty_state().is_ok_and(|d| {
+                            registry
+                                .allocations
+                                .rejected_ranking(d.ranking_revision, estimated_bytes)
+                        }) =>
+                    {
+                        // Directory publication may already have retired the Catalog/Open receipts.
+                        // Park only the still-pending epochs until the source can change.
+                        if let Ok(dirty) = registry.dirty_state() {
+                            capacity_full.extend(
+                                executed_full_epochs
+                                    .into_iter()
+                                    .filter(|id| dirty.full_epochs.contains_key(id)),
+                            );
+                            executed_open_epochs.retain(|k, ids| {
+                                ids.retain(|id| {
+                                    dirty
+                                        .open_epochs
+                                        .get(k)
+                                        .is_some_and(|active| active.contains_key(id))
+                                });
+                                !ids.is_empty()
+                            });
+                        }
+                        requeue_open_tickets(&mut capacity_open, executed_open_epochs);
+                    }
                     Err(
                         ref error @ (PreparedServingError::TargetNotPrepared(_)
                         | PreparedServingError::SnapshotUnavailable
                         | PreparedServingError::PreparedDictionaryUnavailable),
-                    ) if !execute_full => {
+                    ) if !execute_full && !requested_term => {
                         // Promote the missing target and requeue the other Open tickets.
                         let promoted = if let PreparedServingError::TargetNotPrepared(target) =
                             error
@@ -585,6 +655,18 @@ impl PreparedServingRebuildRuntime {
                             requeue_open_tickets(&mut retry_open, executed_open_epochs);
                         }
                     }
+                }
+                if requested_term
+                    && !retry_full.is_empty()
+                    && let Ok(dirty) = registry.dirty_state()
+                    && let Ok(s) = registry.snapshot_for_rebuild()
+                {
+                    retry_full.retain(|id| {
+                        dirty
+                            .full_epochs
+                            .get(id)
+                            .is_some_and(|t| !t.parked(&s, &dirty))
+                    });
                 }
                 if !retry_full.is_empty() || !retry_open.is_empty() {
                     retry_at.get_or_insert_with(|| {
@@ -717,7 +799,14 @@ impl PreparedOpenOverlay {
 /// Catalog projection, Open projection, option-dictionary source data and the
 /// FTS5 index are built before this value is published. A request clones one
 /// `Arc` and cannot observe a mixed generation if refresh publishes later.
-pub struct PreparedServingSnapshot {
+pub struct PreparedServingSnapshot(SnapshotData);
+
+enum SnapshotData {
+    Eager(PreparedEagerSnapshot),
+    Local(Arc<PreparedLocalSnapshot>),
+}
+
+struct PreparedEagerSnapshot {
     foundation: Arc<PreparedCatalogFoundation>,
     open: BTreeMap<TermCampusKey, PreparedOpenOverlay>,
     resident_estimated_bytes: u64,
@@ -727,11 +816,18 @@ pub struct PreparedServingSnapshot {
 /// observed at the same registry linearization point.
 #[derive(Clone)]
 pub struct PreparedServingBinding {
+    pub(crate) publication_id: u64,
+    pub(crate) recovery_targets: BTreeSet<TermCampusKey>,
     snapshot: Arc<PreparedServingSnapshot>,
     forced_open_unavailable: BTreeSet<TermCampusKey>,
 }
 
 impl PreparedServingBinding {
+    pub(crate) fn query_ready(&self, key: &TermCampusKey) -> bool {
+        self.is_ready(key)
+            || (self.recovery_targets.contains(key)
+                && self.source().targets.get(key).is_some_and(|g| g.ready))
+    }
     pub fn generation(&self) -> &Arc<PreparedServingSnapshot> {
         &self.snapshot
     }
@@ -771,10 +867,31 @@ struct PreparedTargetCatalog {
 }
 
 impl PreparedTargetCatalog {
-    fn with_publication(
+    fn matches_publication(&self, state: &CatalogReadState) -> Result<bool, PreparedServingError> {
+        let Some(publication) = state
+            .catalog
+            .as_ref()
+            .and_then(|c| c.last_published.as_ref())
+        else {
+            return Ok(false);
+        };
+        let observed = bcsp_catalog::to_catalog_refresh_observation_v1(publication)?;
+        let catalog = &self.catalog;
+        Ok(observed.target == catalog.target
+            && observed.content_version == Some(catalog.content_version)
+            && observed.observation_id == catalog.provenance.observation_id
+            && observed.finished_at == catalog.provenance.observed_at
+            && observed.payload_digest.as_ref() == Some(&catalog.provenance.payload_digest)
+            && observed.counts.course_groups == catalog.course_groups.len() as u64
+            && observed.counts.course_variants == catalog.course_variants.len() as u64
+            && observed.counts.sections == catalog.sections.len() as u64
+            && observed.counts.occurrences == catalog.occurrences.len() as u64)
+    }
+
+    fn publication_update(
         &self,
         generation: &FoundationTargetGeneration,
-    ) -> Result<(Arc<NormalizedCatalogV1>, u64), PreparedServingError> {
+    ) -> Result<Option<(bcsp_contracts::CatalogProvenanceV1, u64)>, PreparedServingError> {
         let missing = || StorageError::MissingPublishedObservation {
             scope: "prepared Catalog publication",
         };
@@ -792,21 +909,33 @@ impl PreparedTargetCatalog {
             }
             .into());
         }
-        let payload_digest = publication.payload_digest.ok_or_else(missing)?;
-        let previous = &self.catalog.provenance;
-        if previous.observation_id == publication.observation_id
-            && previous.observed_at == publication.finished_at
-            && previous.payload_digest == payload_digest
+        let digest = publication.payload_digest.ok_or_else(missing)?;
+        let old = &self.catalog.provenance;
+        if old.observation_id == publication.observation_id
+            && old.observed_at == publication.finished_at
+            && old.payload_digest == digest
         {
-            return Ok((self.catalog.clone(), self.catalog_json_bytes));
+            return Ok(None);
         }
-        let mut catalog = self.catalog.as_ref().clone();
-        let old_bytes = serialized_bytes(&catalog.provenance)?;
-        catalog.provenance.observation_id = publication.observation_id;
-        catalog.provenance.observed_at = publication.finished_at;
-        catalog.provenance.payload_digest = payload_digest;
-        let bytes = self.catalog_json_bytes - old_bytes + serialized_bytes(&catalog.provenance)?;
-        Ok((Arc::new(catalog), bytes))
+        let mut new = old.clone();
+        new.observation_id = publication.observation_id;
+        new.observed_at = publication.finished_at;
+        new.payload_digest = digest;
+        let bytes = self.catalog_json_bytes - serialized_bytes(old)? + serialized_bytes(&new)?;
+        Ok(Some((new, bytes)))
+    }
+
+    fn with_publication(
+        &self,
+        generation: &FoundationTargetGeneration,
+    ) -> Result<(Arc<NormalizedCatalogV1>, u64), PreparedServingError> {
+        if let Some((provenance, bytes)) = self.publication_update(generation)? {
+            let mut catalog = self.catalog.as_ref().clone();
+            catalog.provenance = provenance;
+            Ok((Arc::new(catalog), bytes))
+        } else {
+            Ok((self.catalog.clone(), self.catalog_json_bytes))
+        }
     }
 
     fn build(
@@ -856,6 +985,28 @@ struct FoundationCatalogGeneration {
 }
 
 impl FoundationCatalogGeneration {
+    fn from_catalog(
+        catalog: Option<&bcsp_operational_storage::TargetState>,
+        derivation_version: Option<u32>,
+        ready: bool,
+    ) -> Self {
+        Self {
+            catalog_content_version: catalog.map_or(0, |c| c.current_content_version),
+            derivation_version,
+            accepted_semantic_sha256: catalog.and_then(|c| c.accepted_semantic_sha256.clone()),
+            section_count: catalog.map_or(0, |c| c.counts.sections),
+            last_published: catalog.and_then(|c| c.last_published_observation_id),
+            ready,
+        }
+    }
+    // Open can enable readiness without changing the sealed Catalog partition.
+    fn same_catalog_source(&self, other: &Self) -> bool {
+        self.catalog_content_version == other.catalog_content_version
+            && self.derivation_version == other.derivation_version
+            && self.accepted_semantic_sha256 == other.accepted_semantic_sha256
+            && self.section_count == other.section_count
+            && self.last_published == other.last_published
+    }
     fn same_content(&self, other: &Self) -> bool {
         self.ready == other.ready
             && self.catalog_content_version == other.catalog_content_version
@@ -873,7 +1024,7 @@ struct FoundationTargetGeneration {
     open_lkg_attempt: Option<bcsp_contracts::TraceId>,
 }
 
-fn live_resident_peak<'a>(snapshots: impl Iterator<Item = &'a PreparedServingSnapshot>) -> u64 {
+fn eager_resident_peak<'a>(snapshots: impl Iterator<Item = &'a PreparedEagerSnapshot>) -> u64 {
     let mut foundations = BTreeSet::new();
     let mut catalogs = BTreeSet::new();
     let mut dictionaries = BTreeSet::new();
@@ -938,21 +1089,30 @@ impl PreparedServingSnapshot {
     }
 
     pub fn discovery(&self) -> &CatalogDiscoveryResponseV1 {
-        &self.foundation.discovery
+        match &self.0 {
+            SnapshotData::Eager(s) => &s.foundation.discovery,
+            SnapshotData::Local(s) => &s.window.discovery,
+        }
     }
 
     pub fn discovery_at(&self, observed_at: time::OffsetDateTime) -> CatalogDiscoveryResponseV1 {
-        let mut discovery = self.foundation.discovery.clone();
+        let mut discovery = self.discovery().clone();
         discovery.observed_at = observed_at;
         discovery
     }
 
     pub fn is_discovered(&self, target: &TermCampusKey) -> bool {
-        self.foundation.discovered_targets.contains(target)
+        match &self.0 {
+            SnapshotData::Eager(s) => s.foundation.discovered_targets.contains(target),
+            SnapshotData::Local(s) => s.window.discovered_targets.contains(target),
+        }
     }
 
     pub fn is_ready(&self, target: &TermCampusKey) -> bool {
-        self.foundation.catalogs.contains_key(target)
+        match &self.0 {
+            SnapshotData::Eager(s) => s.foundation.catalogs.contains_key(target),
+            SnapshotData::Local(s) => s.window.is_ready(target),
+        }
     }
 
     pub fn catalogs<'snapshot>(
@@ -962,9 +1122,7 @@ impl PreparedServingSnapshot {
         targets
             .iter()
             .map(|target| {
-                self.foundation
-                    .catalogs
-                    .get(target)
+                self.entry(target)
                     .map(|entry| entry.catalog.as_ref())
                     .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
             })
@@ -975,11 +1133,19 @@ impl PreparedServingSnapshot {
         &self,
         target: &TermCampusKey,
     ) -> Result<&PreparedCatalogCorpus, PreparedServingError> {
-        self.foundation
-            .query_corpora
-            .get(target.term().as_str())
-            .map(Arc::as_ref)
-            .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
+        match &self.0 {
+            SnapshotData::Eager(s) => s
+                .foundation
+                .query_corpora
+                .get(target.term().as_str())
+                .map(Arc::as_ref),
+            SnapshotData::Local(s) => s
+                .resident
+                .as_ref()
+                .filter(|r| &r.term == target.term())
+                .and_then(|r| r.foundation.corpus.as_deref()),
+        }
+        .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
     }
 
     pub(crate) fn query_open_overlays<'snapshot>(
@@ -989,8 +1155,7 @@ impl PreparedServingSnapshot {
         targets
             .iter()
             .map(|target| {
-                self.open
-                    .get(target)
+                self.overlay(target)
                     .and_then(|overlay| overlay.execution.as_deref())
                     .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
             })
@@ -1005,8 +1170,7 @@ impl PreparedServingSnapshot {
         let mut evidence = Vec::new();
         for target in targets {
             let overlay = self
-                .open
-                .get(target)
+                .overlay(target)
                 .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
             evidence.extend(
                 overlay
@@ -1025,15 +1189,36 @@ impl PreparedServingSnapshot {
         &self,
         targets: &[TermCampusKey],
     ) -> Result<Vec<PreparedCatalogVectorEntry>, PreparedServingError> {
-        self.catalogs(targets).map(|catalogs| {
-            catalogs
-                .into_iter()
-                .map(|catalog| PreparedCatalogVectorEntry {
-                    target: catalog.target.clone(),
-                    content_version: catalog.content_version,
+        self.admitted_catalog_vector(targets, None)
+    }
+
+    pub(crate) fn admitted_catalog_vector(
+        &self,
+        targets: &[TermCampusKey],
+        directory_targets: Option<&BTreeSet<TermCampusKey>>,
+    ) -> Result<Vec<PreparedCatalogVectorEntry>, PreparedServingError> {
+        targets
+            .iter()
+            .map(|target| {
+                let version = match &self.0 {
+                    SnapshotData::Local(s)
+                        if s.window.is_ready(target)
+                            || (s.directory_verified_capacity(target)
+                                && directory_targets.is_some_and(|keys| keys.contains(target))) =>
+                    {
+                        s.window.version(target)
+                    }
+                    _ => self
+                        .entry(target)
+                        .map(|entry| entry.catalog.content_version),
+                }
+                .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
+                Ok(PreparedCatalogVectorEntry {
+                    target: target.clone(),
+                    content_version: version,
                 })
-                .collect()
-        })
+            })
+            .collect()
     }
 
     pub fn open_vector(
@@ -1044,8 +1229,7 @@ impl PreparedServingSnapshot {
             .iter()
             .map(|target| {
                 let overlay = self
-                    .open
-                    .get(target)
+                    .overlay(target)
                     .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
                 Ok(PreparedOpenVectorEntry {
                     target: target.clone(),
@@ -1057,12 +1241,29 @@ impl PreparedServingSnapshot {
             .collect()
     }
 
+    fn require_complete_ranking(&self, read: PreparedRead) -> Result<(), PreparedServingError> {
+        if read == PreparedRead::KeywordSearch
+            && self.local().is_some_and(|s| s.window.incomplete_ranking)
+        {
+            return Err(PreparedServingError::PreparedFtsUnavailable);
+        }
+        Ok(())
+    }
+
     pub fn text_hit_plan(
         &self,
         targets: &[TermCampusKey],
         query: &FilterSearchTextV1,
     ) -> Result<TextHitPlan, PreparedServingError> {
-        if !self.foundation.fts.healthy() || !self.foundation.unavailable_targets.is_empty() {
+        let unavailable = self.unavailable_targets();
+        if self.local().is_some_and(|s| s.window.incomplete_ranking)
+            || !self.fts_healthy()
+            || !unavailable.is_empty()
+                && self.local().is_none_or(|s| {
+                    !unavailable.is_subset(&s.window.capacity_targets)
+                        || targets.iter().any(|k| unavailable.contains(k))
+                })
+        {
             return Err(PreparedServingError::PreparedFtsUnavailable);
         }
         let tokens = CourseTextSearchTokens::try_new(query.tokens())?;
@@ -1075,8 +1276,7 @@ impl PreparedServingSnapshot {
                 content_version: catalog.content_version,
             });
             hits.extend(
-                self.foundation
-                    .fts
+                self.fts_index()?
                     .search(&catalog.target, catalog.content_version.get(), &tokens)?
                     .into_iter()
                     .map(|hit| TextHit {
@@ -1096,8 +1296,7 @@ impl PreparedServingSnapshot {
         limit: usize,
     ) -> Result<Vec<String>, PreparedServingError> {
         self.require_catalog_version(target, content_version)?;
-        self.foundation
-            .fts
+        self.fts_index()?
             .terms(target, content_version, query, limit)
     }
 
@@ -1108,9 +1307,7 @@ impl PreparedServingSnapshot {
         term: &str,
     ) -> Result<bool, PreparedServingError> {
         self.require_catalog_version(target, content_version)?;
-        self.foundation
-            .fts
-            .term_exists(target, content_version, term)
+        self.fts_index()?.term_exists(target, content_version, term)
     }
 
     pub fn prepared_filter_options(
@@ -1119,7 +1316,7 @@ impl PreparedServingSnapshot {
         field: FilterOptionsFieldV2,
         query: Option<&str>,
     ) -> Result<Vec<FilterOptionV2>, PreparedServingError> {
-        if field == FilterOptionsFieldV2::Keyword && !self.foundation.fts.healthy() {
+        if field == FilterOptionsFieldV2::Keyword && !self.fts_healthy() {
             return Err(PreparedServingError::PreparedFtsUnavailable);
         }
         let query = if matches!(
@@ -1135,9 +1332,7 @@ impl PreparedServingSnapshot {
         let mut merged = BTreeMap::new();
         for target in targets {
             let dictionary = self
-                .foundation
-                .catalogs
-                .get(target)
+                .entry(target)
                 .map(|entry| entry.dictionary.as_ref())
                 .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
             let options = dictionary
@@ -1177,80 +1372,17 @@ impl PreparedServingSnapshot {
         filters: &NormalizedFilterValuesV1,
     ) -> Result<Vec<InvalidDynamicFilterValueV3>, PreparedServingError> {
         for target in targets {
-            if !self.foundation.catalogs.contains_key(target) {
+            if !self.is_resident(target) {
                 return Err(PreparedServingError::TargetNotPrepared(target.clone()));
             }
         }
         let mut invalid = Vec::new();
-        if let Some(keywords) = filters.keywords() {
-            if !self.foundation.fts.healthy() {
-                return Err(PreparedServingError::PreparedFtsUnavailable);
-            }
-            for keyword in keywords.tokens() {
-                self.push_invalid_if_missing(
-                    targets,
-                    FilterFieldId::CourseText,
-                    keyword,
-                    &mut invalid,
-                );
-            }
+        if filters.keywords().is_some() && !self.fts_healthy() {
+            return Err(PreparedServingError::PreparedFtsUnavailable);
         }
-        for subject in filters.subjects() {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::CourseSubject,
-                subject.as_str(),
-                &mut invalid,
-            );
-        }
-        for level in filters.levels() {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::CourseLevel,
-                level.as_str(),
-                &mut invalid,
-            );
-        }
-        for band in filters.course_number_bands() {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::CourseNumberBand,
-                &band.to_string(),
-                &mut invalid,
-            );
-        }
-        for core in &filters.core().codes {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::CourseCoreCode,
-                core.as_str(),
-                &mut invalid,
-            );
-        }
-        for instructor in filters.instructors() {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::SectionInstructor,
-                instructor.as_str(),
-                &mut invalid,
-            );
-        }
-        for location in &filters.meeting_locations().locations {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::SectionMeetingLocation,
-                location.as_str(),
-                &mut invalid,
-            );
-        }
-        for exam in filters.exam_codes() {
-            self.push_invalid_if_missing(
-                targets,
-                FilterFieldId::SectionExam,
-                exam.as_str(),
-                &mut invalid,
-            );
-        }
+        visit_dynamic_filter_values(filters, |field, value| {
+            self.push_invalid_if_missing(targets, field, value, &mut invalid)
+        });
         invalid.sort();
         invalid.dedup();
         Ok(invalid)
@@ -1265,9 +1397,7 @@ impl PreparedServingSnapshot {
     ) {
         let normalized = normalize_dynamic_value(field, value);
         let found = targets.iter().any(|target| {
-            self.foundation
-                .catalogs
-                .get(target)
+            self.entry(target)
                 .map(|entry| entry.dictionary.as_ref())
                 .and_then(|dictionary| dictionary.dynamic_values.get(&field))
                 .is_some_and(|values| values.contains(&normalized))
@@ -1286,9 +1416,7 @@ impl PreparedServingSnapshot {
         content_version: u64,
     ) -> Result<(), PreparedServingError> {
         let catalog = self
-            .foundation
-            .catalogs
-            .get(target)
+            .entry(target)
             .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
         if catalog.catalog.content_version.get() == content_version {
             Ok(())
@@ -1304,9 +1432,17 @@ impl PreparedServingSnapshot {
         target: Option<&TermCampusKey>,
         cancellation: &PreparedRebuildCancellation,
     ) -> Result<bool, PreparedServingError> {
-        let source = &self.foundation.source_generation;
+        let SnapshotData::Eager(eager) = &self.0 else {
+            return self.local().expect("local snapshot").authoritative_matches(
+                storage,
+                now,
+                target,
+                cancellation,
+            );
+        };
+        let source = &eager.foundation.source_generation;
         if let Some(key) = target {
-            if self.foundation.unavailable_targets.contains(key) {
+            if eager.foundation.unavailable_targets.contains(key) {
                 return Ok(false);
             }
             let visible = RutgersTermWindow::at(now, source.scope)?
@@ -1317,7 +1453,7 @@ impl PreparedServingSnapshot {
                 || scan_fts(storage, Some(key), Some(cancellation), false, |_| Ok(()))?
                     .by_target
                     .get(key)
-                    != self.foundation.fts_signature.by_target.get(key)
+                    != eager.foundation.fts_signature.by_target.get(key)
             {
                 return Ok(false);
             }
@@ -1329,12 +1465,12 @@ impl PreparedServingSnapshot {
                 .collect();
             let published = storage.published_discovery_snapshot()?;
             to_catalog_discovery_response_v1(&published, &[], now)?;
-            if !self.foundation.fts.healthy()
-                || !self.foundation.unavailable_targets.is_empty()
+            if !eager.foundation.fts.healthy()
+                || !eager.foundation.unavailable_targets.is_empty()
                 || visible.iter().ne(source.targets.keys())
                 || published.state != source.discovery
                 || scan_fts(storage, None, Some(cancellation), false, |_| Ok(()))?
-                    != self.foundation.fts_signature
+                    != eager.foundation.fts_signature
             {
                 return Ok(false);
             }
@@ -1348,7 +1484,7 @@ impl PreparedServingSnapshot {
             }
             // A retained Catalog may have committed a new Open terminal. Its
             // ticket can clear only when the admitted evidence also matches.
-            if let Some(overlay) = self.open.get(key) {
+            if let Some(overlay) = eager.open.get(key) {
                 let state = storage.open_batch_state(key)?;
                 if !overlay.matches_batch(state.as_ref()) {
                     return Ok(false);
@@ -1374,6 +1510,17 @@ fn materialize_open_evidence_at(
     evidence
 }
 
+fn keyword_options(
+    terms: &BTreeSet<String>,
+    identifiers: &BTreeSet<String>,
+) -> BTreeMap<String, FilterOptionV2> {
+    let mut options = BTreeMap::new();
+    for value in terms.iter().chain(identifiers) {
+        insert_prepared_option(&mut options, value.clone(), value.clone());
+    }
+    options
+}
+
 fn build_prepared_dictionary(
     catalog: &NormalizedCatalogV1,
     keyword_fts_values: BTreeSet<String>,
@@ -1395,16 +1542,7 @@ fn build_prepared_dictionary(
     ] {
         check_prepared_rebuild_cancellation(cancellation)?;
         let mut values = if field == FilterOptionsFieldV2::Keyword {
-            let mut values = BTreeMap::new();
-            for term in &keyword_fts_values {
-                let term = term.clone();
-                insert_prepared_option(&mut values, term.clone(), term);
-            }
-            for identifier in &keyword_identifier_values {
-                let identifier = identifier.clone();
-                insert_prepared_option(&mut values, identifier.clone(), identifier);
-            }
-            values
+            keyword_options(&keyword_fts_values, &keyword_identifier_values)
         } else {
             crate::query_service::collect_catalog_options(&[catalog], field, None)
         }
@@ -1485,7 +1623,45 @@ fn insert_prepared_option(
     crate::query_service::insert_option(options, value, label);
 }
 
-fn normalize_dynamic_value(field: FilterFieldId, value: &str) -> String {
+pub(crate) fn has_dynamic_values(filters: &NormalizedFilterValuesV1) -> bool {
+    let mut found = filters.text().is_some();
+    visit_dynamic_filter_values(filters, |_, _| found = true);
+    found
+}
+
+pub(super) fn visit_dynamic_filter_values(
+    filters: &NormalizedFilterValuesV1,
+    mut visit: impl FnMut(FilterFieldId, &str),
+) {
+    if let Some(keywords) = filters.keywords() {
+        for token in keywords.tokens() {
+            visit(FilterFieldId::CourseText, token);
+        }
+    }
+    for subject in filters.subjects() {
+        visit(FilterFieldId::CourseSubject, subject.as_str());
+    }
+    for level in filters.levels() {
+        visit(FilterFieldId::CourseLevel, level.as_str());
+    }
+    for band in filters.course_number_bands() {
+        visit(FilterFieldId::CourseNumberBand, &band.to_string());
+    }
+    for core in &filters.core().codes {
+        visit(FilterFieldId::CourseCoreCode, core.as_str());
+    }
+    for instructor in filters.instructors() {
+        visit(FilterFieldId::SectionInstructor, instructor.as_str());
+    }
+    for location in &filters.meeting_locations().locations {
+        visit(FilterFieldId::SectionMeetingLocation, location.as_str());
+    }
+    for exam in filters.exam_codes() {
+        visit(FilterFieldId::SectionExam, exam.as_str());
+    }
+}
+
+pub(super) fn normalize_dynamic_value(field: FilterFieldId, value: &str) -> String {
     match field {
         // The authoritative subject validator compares canonical contract
         // values case-sensitively; subject codes are digits, so nothing is
@@ -1591,10 +1767,376 @@ fn prepared_dictionary_estimated_bytes(
     Ok(bytes)
 }
 
+/// Publication metadata for validating a pinned Catalog read across the term window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveReadStamp {
+    fallback_term: TermId,
+    active_term: TermId,
+    window_scope: RutgersTermWindowScope,
+    discovery_state: DiscoveryState,
+    fts_healthy: bool,
+    selection_epoch: u64,
+    selector_revision: u64,
+    fts_revision: u64,
+    targets: BTreeMap<TermCampusKey, ActiveTargetStamp>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActiveTargetStamp {
+    catalog_revision: u64,
+    open_revision: u64,
+    catalog: Option<FoundationCatalogGeneration>,
+    pub(super) prepared_ready: bool,
+    pub(super) unavailable: bool,
+    pub(super) fts_failed: bool,
+    open: Option<(CatalogContentVersion, u64, u64, Option<u64>)>,
+    open_lkg: Option<bcsp_contracts::TraceId>,
+}
+
+impl ActiveReadStamp {
+    pub(super) fn window_scope(&self) -> RutgersTermWindowScope {
+        self.window_scope
+    }
+    pub(super) fn discovery_state(&self) -> &DiscoveryState {
+        &self.discovery_state
+    }
+    pub(super) fn fts_healthy(&self) -> bool {
+        self.fts_healthy
+    }
+    pub(super) fn target(&self, key: &TermCampusKey) -> Option<&ActiveTargetStamp> {
+        self.targets.get(key)
+    }
+
+    fn capture(
+        dirty: &PreparedDirtyState,
+        snapshot: &PreparedServingSnapshot,
+        fallback: &TermId,
+        active: &TermId,
+        targets: Vec<TermCampusKey>,
+    ) -> Self {
+        let source = snapshot.source();
+        Self {
+            fallback_term: fallback.clone(),
+            active_term: active.clone(),
+            window_scope: source.scope,
+            discovery_state: source.discovery.clone(),
+            fts_healthy: snapshot.fts_healthy(),
+            selection_epoch: dirty.selection_epoch,
+            selector_revision: dirty.selector_revision,
+            fts_revision: dirty.fts_revision,
+            targets: targets
+                .into_iter()
+                .map(|key| {
+                    let target = ActiveTargetStamp::capture(dirty, snapshot, &key);
+                    (key, target)
+                })
+                .collect(),
+        }
+    }
+}
+
+fn term_ordinal(term: &TermId) -> Option<i32> {
+    let (season, year) = term.as_str().split_at(1);
+    let season = match season {
+        "0" => 0,
+        "1" => 1,
+        "7" => 2,
+        "9" => 3,
+        _ => return None,
+    };
+    if year.len() != 4 || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(4 * year.parse::<i32>().ok()? + season)
+}
+
+fn active_term<'a>(
+    dirty: &'a PreparedDirtyState,
+    snapshot: Option<&PreparedServingSnapshot>,
+    fallback: &'a TermId,
+) -> &'a TermId {
+    let (Some(selected), Some(snapshot)) = (&dirty.last_selected_term, snapshot) else {
+        return fallback;
+    };
+    let (Some(selected_ord), Some(fallback_ord)) = (term_ordinal(selected), term_ordinal(fallback))
+    else {
+        return fallback;
+    };
+    let Ok(window) =
+        RutgersTermWindow::at(snapshot.discovery().observed_at, snapshot.source().scope)
+    else {
+        return fallback;
+    };
+    // The visible entries carry the scope's allowed relative offsets. Apply those same
+    // offsets to the request's current term when the calendar has advanced since publication.
+    let visible = window.visible_terms();
+    if visible.iter().any(|entry| entry.term() == selected)
+        && visible
+            .iter()
+            .any(|entry| i32::from(entry.relative_offset()) == selected_ord - fallback_ord)
+    {
+        selected
+    } else {
+        fallback
+    }
+}
+
+fn active_admission_blocked(dirty: &PreparedDirtyState, targets: &[TermCampusKey]) -> bool {
+    dirty
+        .full_epochs
+        .values()
+        .any(|ticket| match &ticket.scope {
+            CatalogScope::Target(target) => targets.contains(target),
+            CatalogScope::HeavyTarget(_) => false,
+            CatalogScope::Discovery | CatalogScope::Fts => true,
+        })
+        || targets.iter().any(|target| {
+            dirty
+                .open_epochs
+                .get(target)
+                .is_some_and(|epochs| epochs.values().any(OpenPhase::committed))
+        })
+}
+
+impl PreparedServingRegistry {
+    /// Waits for the selected term's Catalog and Open publications under the registry lock.
+    /// The result owns only the metadata needed to validate a later transaction.
+    pub fn active_read_within(
+        &self,
+        fallback: &TermId,
+        timeout: Duration,
+    ) -> Result<ActiveReadStamp, PreparedServingError> {
+        self.wait_for_active_read(timeout, |dirty, current| {
+            let active = active_term(dirty, current, fallback);
+            let targets = product_target_keys(active);
+            if active_admission_blocked(dirty, &targets) {
+                return Err(PreparedServingError::SnapshotRebuilding);
+            }
+            let snapshot = current.ok_or(PreparedServingError::SnapshotUnavailable)?;
+            Ok(ActiveReadStamp::capture(
+                dirty, snapshot, fallback, active, targets,
+            ))
+        })
+    }
+
+    /// Requires a published snapshot and open discovery and FTS admission for a request with no term scope.
+    #[doc(hidden)]
+    pub fn global_active_read_within(&self, timeout: Duration) -> Result<(), PreparedServingError> {
+        self.wait_for_active_read(timeout, |dirty, current| {
+            if active_admission_blocked(dirty, &[]) {
+                return Err(PreparedServingError::SnapshotRebuilding);
+            }
+            current
+                .map(|_| ())
+                .ok_or(PreparedServingError::SnapshotUnavailable)
+        })
+    }
+
+    fn wait_for_active_read<T>(
+        &self,
+        timeout: Duration,
+        admit: impl Fn(
+            &PreparedDirtyState,
+            Option<&PreparedServingSnapshot>,
+        ) -> Result<T, PreparedServingError>,
+    ) -> Result<T, PreparedServingError> {
+        let mut dirty = self
+            .dirty
+            .lock()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        let wait_started = Instant::now();
+        loop {
+            let current = self
+                .current
+                .read()
+                .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+            let admitted = if dirty.directory_closed
+                || current
+                    .as_deref()
+                    .and_then(PreparedServingSnapshot::local)
+                    .is_some_and(|s| s.window.rebuilding_discovery)
+            {
+                Err(PreparedServingError::SnapshotRebuilding)
+            } else {
+                admit(&dirty, current.as_deref())
+            };
+            match admitted {
+                Err(PreparedServingError::SnapshotRebuilding) => {}
+                result => {
+                    self.trace_snapshot_access(
+                        result.is_ok(),
+                        elapsed_micros_u64(wait_started),
+                        false,
+                    );
+                    return result;
+                }
+            }
+            if current.is_none() && !dirty.directory_closed && !timeout.is_zero() {
+                self.trace_snapshot_access(false, 0, false);
+                return Err(PreparedServingError::SnapshotUnavailable);
+            }
+            drop(current);
+            let remaining = timeout.saturating_sub(wait_started.elapsed());
+            let closed = self.closed.load(Ordering::Acquire);
+            if remaining.is_zero() || closed {
+                self.trace_snapshot_access(
+                    false,
+                    elapsed_micros_u64(wait_started),
+                    !closed && !timeout.is_zero(),
+                );
+                return Err(PreparedServingError::SnapshotRebuilding);
+            }
+            dirty = self
+                .dirty_changed
+                .wait_timeout(dirty, remaining)
+                .map_err(|_| PreparedServingError::RegistryUnavailable)?
+                .0;
+        }
+    }
+
+    /// Checks the stamp after the operational transaction has pinned its database snapshot.
+    pub fn active_read_matches(
+        &self,
+        stamp: &ActiveReadStamp,
+    ) -> Result<bool, PreparedServingError> {
+        let dirty = self
+            .dirty
+            .lock()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        let current = self
+            .current
+            .read()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        let Some(snapshot) = current.as_deref() else {
+            return Ok(false);
+        };
+        let active = active_term(&dirty, Some(snapshot), &stamp.fallback_term);
+        let targets = product_target_keys(active);
+        Ok(!dirty.directory_closed
+            && !snapshot
+                .local()
+                .is_some_and(|s| s.window.rebuilding_discovery)
+            && active == &stamp.active_term
+            && !active_admission_blocked(&dirty, &targets)
+            && ActiveReadStamp::capture(&dirty, snapshot, &stamp.fallback_term, active, targets)
+                == *stamp)
+    }
+
+    /// Records expiry of a positive admission budget across transaction retries.
+    #[doc(hidden)]
+    pub fn record_active_read_timeout(&self, started: Instant) {
+        if !self.closed.load(Ordering::Acquire) {
+            let timeouts = self
+                .wait_timeouts
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::debug!(target: "bcsp_prepared_serving", phase = "active_read_timeout",
+                waited_us = elapsed_micros_u64(started), wait_timeouts = timeouts);
+        }
+    }
+}
+
+impl PreparedServingError {
+    pub fn is_storage_busy(&self) -> bool {
+        if let Self::SharedTermBuild(error) = self {
+            return error.is_storage_busy();
+        }
+        matches!(self, Self::Sqlite(error) | Self::Storage(StorageError::Sqlite(error))
+            if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
+
+    pub fn is_source_integrity_failure(&self) -> bool {
+        if let Self::SharedTermBuild(error) = self {
+            return error.is_source_integrity_failure();
+        }
+        is_target_data_error(self)
+            || match self {
+                Self::PreparedFtsUnavailable
+                | Self::Storage(
+                    StorageError::CatalogTargetNotPublished
+                    | StorageError::CatalogContentVersionMismatch { .. }
+                    | StorageError::Fts5Unavailable,
+                ) => true,
+                Self::Storage(StorageError::Sqlite(error)) => {
+                    matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseCorrupt
+                                | rusqlite::ErrorCode::NotADatabase
+                        )
+                    ) || matches!(error, rusqlite::Error::QueryReturnedNoRows)
+                        || matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "malformed JSON")
+                }
+                _ => false,
+            }
+    }
+}
+
+impl ActiveTargetStamp {
+    fn capture(
+        dirty: &PreparedDirtyState,
+        snapshot: &PreparedServingSnapshot,
+        key: &TermCampusKey,
+    ) -> Self {
+        let directory_ready = snapshot
+            .local()
+            .is_some_and(|s| s.directory_verified_capacity(key));
+        Self {
+            catalog_revision: dirty
+                .target_catalog_revisions
+                .get(key)
+                .copied()
+                .unwrap_or(0),
+            open_revision: dirty.target_open_revisions.get(key).copied().unwrap_or(0),
+            catalog: snapshot.source().targets.get(key).cloned(),
+            prepared_ready: directory_ready || snapshot.is_ready(key),
+            unavailable: !directory_ready && snapshot.unavailable_targets().contains(key),
+            fts_failed: snapshot.fts_failed_targets().contains(key),
+            open_lkg: snapshot
+                .local()
+                .and_then(|s| s.window.open.get(key))
+                .and_then(|s| s.lkg),
+            open: snapshot
+                .overlay(key)
+                .map(|open| {
+                    (
+                        open.catalog_content_version,
+                        open.observation_sequence,
+                        open.attempt_sequence,
+                        open.last_failure_attempt_sequence,
+                    )
+                })
+                .or_else(|| snapshot.local()?.window.open.get(key)?.active_stamp()),
+        }
+    }
+
+    pub(super) fn matches_ready_read(&self, state: &CatalogReadState) -> bool {
+        let catalog = state.catalog.as_ref();
+        state.complete.ready
+            && self.open.as_ref().is_none_or(|(version, ..)| {
+                version.get() == state.complete.open_catalog_content_version
+            })
+            && self.catalog.as_ref().is_some_and(|generation| {
+                generation.catalog_content_version == state.complete.catalog_content_version
+                    && generation.derivation_version == state.derivation_version
+                    && generation.accepted_semantic_sha256.as_deref()
+                        == catalog.and_then(|c| c.accepted_semantic_sha256.as_deref())
+                    && generation.last_published
+                        == catalog.and_then(|c| c.last_published_observation_id)
+                    && generation.section_count == catalog.map_or(0, |c| c.counts.sections)
+            })
+    }
+}
+
 /// One process-local publication cell. Build failures never replace the prior
 /// generation, which is the prepared LKG contract.
 #[derive(Default)]
 pub struct PreparedServingRegistry {
+    policy: PreparedResidencyPolicy,
+    allocations: Arc<LocalAllocations>,
+    builds_started: AtomicU64,
+    builds_published: AtomicU64,
+    directory_repair_pending: AtomicBool,
     current: RwLock<Option<Arc<PreparedServingSnapshot>>>,
     rebuild: Mutex<()>,
     dirty: Mutex<PreparedDirtyState>,
@@ -1617,16 +2159,56 @@ pub struct PreparedServingRegistry {
 
 #[derive(Default)]
 struct PreparedDirtyState {
+    publication_id: u64,
+    directory_closed: bool,
+    directory_retry: Option<DirectoryCarry>,
+    staged_revision: Option<u64>,
+    flights: std::collections::VecDeque<TermFlight>,
+    lease: Weak<TermLease>,
+    capacity: BTreeMap<TermId, CapacityRejection>,
+    resume_term: Option<TermId>,
+    resume_required: bool,
+    retired_estimate: Option<RetiredTermEstimate>,
+    resume_verified_revision: Option<u64>,
+    foreground_cancel: PreparedRebuildCancellation,
+    ranking_revision: u64,
+    refresh_open_metadata: BTreeSet<TermCampusKey>,
     worker: Option<mpsc::UnboundedSender<PreparedRebuildRequest>>,
     worker_generation: u64,
     commit_revision: u64,
     next_epoch: u64,
+    last_selected_term: Option<TermId>,
+    selection_epoch: u64,
+    selector_revision: u64,
+    fts_revision: u64,
+    target_catalog_revisions: BTreeMap<TermCampusKey, u64>,
+    target_open_revisions: BTreeMap<TermCampusKey, u64>,
     full_epochs: BTreeMap<u64, CatalogTicket>,
     open_epochs: BTreeMap<TermCampusKey, BTreeMap<u64, OpenPhase>>,
     live_snapshots: Vec<Weak<PreparedServingSnapshot>>,
 }
 
 impl PreparedDirtyState {
+    fn record_catalog_ticket(&mut self, scope: &CatalogScope) {
+        let revision = match scope {
+            CatalogScope::Discovery => &mut self.selector_revision,
+            CatalogScope::Fts => &mut self.fts_revision,
+            CatalogScope::Target(key) | CatalogScope::HeavyTarget(key) => self
+                .target_catalog_revisions
+                .entry(key.clone())
+                .or_default(),
+        };
+        advance_revision(revision);
+    }
+
+    fn record_open_commit(&mut self, target: &TermCampusKey) {
+        advance_revision(
+            self.target_open_revisions
+                .entry(target.clone())
+                .or_default(),
+        );
+    }
+
     fn enqueue(
         &self,
         original: &mpsc::UnboundedSender<PreparedRebuildRequest>,
@@ -1646,12 +2228,23 @@ impl PreparedDirtyState {
 enum CatalogScope {
     Discovery,
     Target(TermCampusKey),
+    HeavyTarget(TermCampusKey),
     Fts,
 }
 
 struct CatalogTicket {
+    automatic: bool,
+    recovery: bool,
     scope: CatalogScope,
     phase: DirtyPhase,
+}
+
+impl CatalogTicket {
+    fn parked(&self, snapshot: &PreparedServingSnapshot, dirty: &PreparedDirtyState) -> bool {
+        self.recovery
+            && matches!(&self.scope,CatalogScope::Target(key) | CatalogScope::HeavyTarget(key) if snapshot.local().is_some_and(|s|
+            s.window.verified_heavy_failure(key) || (s.window.heavy_failures.contains_key(key) && dirty.check_capacity(s,key.term()).is_err())))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1668,6 +2261,7 @@ impl OpenPhase {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PreparedRead {
+    Directory,
     Catalog,
     CatalogAndOpen,
     KeywordSearch,
@@ -1723,6 +2317,16 @@ impl PreparedServingRegistry {
         read: PreparedRead,
         timeout: Duration,
     ) -> Result<PreparedServingBinding, PreparedServingError> {
+        self.query_directory(targets, read, timeout, None)
+    }
+
+    pub(crate) fn query_directory(
+        &self,
+        targets: Option<&[TermCampusKey]>,
+        read: PreparedRead,
+        timeout: Duration,
+        repair_term: Option<&TermId>,
+    ) -> Result<PreparedServingBinding, PreparedServingError> {
         // Keep the admission guard through the Arc clone. This is the
         // linearization point shared with mark_full_dirty/mark_open_dirty;
         // checking dirty and then dropping it before reading current would
@@ -1737,18 +2341,45 @@ impl PreparedServingRegistry {
                 .current
                 .read()
                 .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-            if !admission_blocked(&dirty, current.as_deref(), targets, read) {
+            if let Some(snapshot) = current.as_deref() {
+                snapshot.require_complete_ranking(read)?;
+            }
+            if !admission_blocked_for(&dirty, current.as_deref(), targets, read, repair_term) {
                 let snapshot = current
                     .clone()
                     .ok_or(PreparedServingError::SnapshotUnavailable)?;
                 let forced_open_unavailable = dirty.open_epochs.keys().cloned().collect();
                 self.trace_snapshot_access(true, elapsed_micros_u64(wait_started), false);
                 return Ok(PreparedServingBinding {
+                    publication_id: dirty.publication_id,
+                    recovery_targets: if read == PreparedRead::Directory {
+                        snapshot
+                            .local()
+                            .map(|s| s.window.capacity_targets.clone())
+                            .unwrap_or_default()
+                    } else if dirty.worker.is_none() {
+                        dirty
+                            .full_epochs
+                            .values()
+                            .filter_map(|t| match &t.scope {
+                                CatalogScope::Target(k)
+                                    if t.automatic
+                                        && t.phase == DirtyPhase::Committed
+                                        && repair_term == Some(k.term()) =>
+                                {
+                                    Some(k.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        BTreeSet::new()
+                    },
                     snapshot,
                     forced_open_unavailable,
                 });
             }
-            if current.is_none() && !timeout.is_zero() {
+            if current.is_none() && !dirty.directory_closed && !timeout.is_zero() {
                 self.trace_snapshot_access(false, 0, false);
                 return Err(PreparedServingError::SnapshotUnavailable);
             }
@@ -1777,9 +2408,11 @@ impl PreparedServingRegistry {
     /// zero-wait callers. Idempotent.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.allocations.notify();
         // Take the dirty lock before notifying so a waiter that has checked
         // the flag but not yet parked cannot miss the wake-up.
         if let Ok(dirty) = self.dirty.lock() {
+            dirty.foreground_cancel.request();
             self.dirty_changed.notify_all();
             drop(dirty);
         }
@@ -1790,7 +2423,9 @@ impl PreparedServingRegistry {
             && generation == dirty.worker_generation
         {
             dirty.worker = None;
+            dirty.foreground_cancel.request();
             self.closed.store(true, Ordering::Release);
+            self.allocations.notify();
             self.notify_admission_changed(&dirty);
         }
     }
@@ -1806,8 +2441,11 @@ impl PreparedServingRegistry {
         if let Some(previous) = dirty.worker.replace(sender.clone()) {
             let _ = previous.send(PreparedRebuildRequest::Shutdown);
         }
+        let current = self.snapshot_for_rebuild().ok();
         for (&epoch, ticket) in &dirty.full_epochs {
-            if ticket.phase == DirtyPhase::Committed {
+            if ticket.phase == DirtyPhase::Committed
+                && !current.as_ref().is_some_and(|s| ticket.parked(s, &dirty))
+            {
                 let _ = sender.send(PreparedRebuildRequest::Full(epoch));
             }
         }
@@ -1818,7 +2456,10 @@ impl PreparedServingRegistry {
                 }
             }
         }
+        dirty.foreground_cancel.request();
+        dirty.foreground_cancel = PreparedRebuildCancellation::default();
         self.closed.store(false, Ordering::Release);
+        self.notify_admission_changed(&dirty);
         dirty.worker_generation
     }
 
@@ -1886,10 +2527,14 @@ impl PreparedServingRegistry {
             .lock()
             .map_err(|_| PreparedServingError::RegistryUnavailable)?;
         let epoch = next_dirty_epoch(&mut dirty);
+        let scope = target.map_or(CatalogScope::Discovery, CatalogScope::Target);
+        dirty.record_catalog_ticket(&scope);
         dirty.full_epochs.insert(
             epoch,
             CatalogTicket {
-                scope: target.map_or(CatalogScope::Discovery, CatalogScope::Target),
+                automatic: false,
+                recovery: false,
+                scope,
                 phase: DirtyPhase::Precommit,
             },
         );
@@ -1910,6 +2555,11 @@ impl PreparedServingRegistry {
             .get_mut(&epoch)
             .ok_or(PreparedServingError::PublicationBarrierUnavailable)?;
         ticket.phase = DirtyPhase::Committed;
+        let scope = ticket.scope.clone();
+        if self.policy == PreparedResidencyPolicy::RequestedTerm {
+            dirty.record_catalog_ticket(&scope);
+        }
+        advance_revision(&mut dirty.ranking_revision);
         dirty.commit_revision = dirty
             .commit_revision
             .checked_add(1)
@@ -1965,6 +2615,7 @@ impl PreparedServingRegistry {
         *phase = OpenPhase::Committed {
             may_enable_readiness,
         };
+        dirty.record_open_commit(target);
         dirty.commit_revision = dirty
             .commit_revision
             .checked_add(1)
@@ -1996,10 +2647,17 @@ impl PreparedServingRegistry {
             // A committed DB terminal with an ambiguous target needs a global rebuild.
             ticket.scope = CatalogScope::Discovery;
             ticket.phase = DirtyPhase::Committed;
+            advance_revision(&mut dirty.ranking_revision);
+            advance_revision(&mut dirty.selector_revision);
+            dirty.record_open_commit(target);
             return dirty.enqueue(sender, PreparedRebuildRequest::Full(full_epoch));
+        }
+        if ticket.scope == CatalogScope::Discovery {
+            advance_revision(&mut dirty.selector_revision);
         }
         dirty.full_epochs.remove(&full_epoch);
         let open_epoch = next_dirty_epoch(&mut dirty);
+        dirty.record_open_commit(target);
         dirty.open_epochs.entry(target.clone()).or_default().insert(
             open_epoch,
             OpenPhase::Committed {
@@ -2133,10 +2791,14 @@ impl PreparedServingRegistry {
                 }
             }
             for &epoch in epochs {
+                let scope = CatalogScope::Target(target.clone());
+                dirty.record_catalog_ticket(&scope);
                 dirty.full_epochs.insert(
                     epoch,
                     CatalogTicket {
-                        scope: CatalogScope::Target(target.clone()),
+                        automatic: false,
+                        recovery: false,
+                        scope,
                         phase: DirtyPhase::Committed,
                     },
                 );
@@ -2160,6 +2822,13 @@ impl PreparedServingRegistry {
         expected: Option<&Arc<PreparedServingSnapshot>>,
         snapshot: PreparedServingSnapshot,
     ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError> {
+        let _reservation = if snapshot.requested_term_policy()
+            || self.policy == PreparedResidencyPolicy::RequestedTerm
+        {
+            Some(self.allocations.try_writer()?)
+        } else {
+            None
+        };
         self.publish_checked(expected, snapshot, None, None)
     }
 
@@ -2178,75 +2847,183 @@ impl PreparedServingRegistry {
         revision: Option<u64>,
         worker: Option<WorkerBuild<'_>>,
     ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError> {
-        ensure_prepared_resident_budget(snapshot.resident_estimated_bytes)?;
-        let mut dirty = self
-            .dirty
-            .lock()
-            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-        if revision.is_some_and(|value| value != dirty.commit_revision) {
-            return Err(PreparedServingError::PublicationChanged);
-        }
-        if worker.is_some_and(|w| {
-            w.generation != dirty.worker_generation || self.closed.load(Ordering::Acquire)
-        }) {
-            return Err(PreparedServingError::SupersededBuild);
-        }
-        let publish_started = Instant::now();
-        let snapshot = Arc::new(snapshot);
-        let mut current = self
-            .current
-            .write()
-            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
-        let unchanged = match (&*current, expected) {
-            (None, None) => true,
-            (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
-            (None, Some(_)) | (Some(_), None) => false,
+        self.count_budget(self.install_snapshot(
+            expected,
+            snapshot,
+            revision,
+            worker,
+            LocalInstall::default(),
+        ))
+    }
+
+    fn install_recovery_gates(
+        &self,
+        dirty: &mut PreparedDirtyState,
+        snapshot: &PreparedServingSnapshot,
+    ) -> Result<(), PreparedServingError> {
+        let failed = snapshot.unavailable_targets();
+        let heavy_only = |key: &TermCampusKey| {
+            snapshot
+                .local()
+                .is_some_and(|s| s.directory_verified_capacity(key))
         };
-        if !unchanged {
-            return Err(PreparedServingError::SupersededBuild);
-        }
-        // Bind the verified selector, install every outstanding recovery gate
-        // and retire only receipts included in this build, all under dirty.
-        let failed = &snapshot.foundation.unavailable_targets;
         let scopes = failed
             .iter()
-            .cloned()
-            .map(CatalogScope::Target)
-            .chain((!snapshot.foundation.fts.healthy()).then_some(CatalogScope::Fts));
+            .map(|key| {
+                if heavy_only(key) {
+                    CatalogScope::HeavyTarget(key.clone())
+                } else {
+                    CatalogScope::Target(key.clone())
+                }
+            })
+            .chain((!snapshot.fts_healthy()).then_some(CatalogScope::Fts));
         for scope in scopes {
-            if dirty
-                .full_epochs
-                .values()
-                .any(|ticket| ticket.phase == DirtyPhase::Committed && ticket.scope == scope)
-            {
+            if dirty.full_epochs.values().any(|t| {
+                t.phase == DirtyPhase::Committed
+                    && t.scope == scope
+                    && (!snapshot.requested_term_policy() || t.automatic)
+            }) {
                 continue;
             }
-            let epoch = next_dirty_epoch(&mut dirty);
+            let parked = matches!(&scope, CatalogScope::HeavyTarget(_))
+                || matches!(&scope,CatalogScope::Target(key) if snapshot.local().is_some_and(|s|s.window.verified_heavy_failure(key)));
+            let epoch = next_dirty_epoch(dirty);
+            dirty.record_catalog_ticket(&scope);
             dirty.full_epochs.insert(
                 epoch,
                 CatalogTicket {
                     scope,
                     phase: DirtyPhase::Committed,
+                    automatic: true,
+                    recovery: true,
                 },
             );
-            dirty
-                .worker
-                .as_ref()
-                .ok_or(PreparedServingError::PublicationWorkerUnavailable)?
-                .send(PreparedRebuildRequest::Full(epoch))
-                .map_err(|_| PreparedServingError::PublicationWorkerUnavailable)?;
-        }
-        if let Some(executed) = worker.and_then(|w| w.full_epochs) {
-            dirty.full_epochs.retain(|id, ticket| {
-                !executed.contains(id)
-                    || ticket.phase == DirtyPhase::Precommit
-                    || match &ticket.scope {
-                        CatalogScope::Discovery => false,
-                        CatalogScope::Target(key) => failed.contains(key),
-                        CatalogScope::Fts => !snapshot.foundation.fts.healthy(),
+            if !parked {
+                if let Some(sender) = &dirty.worker {
+                    if sender.send(PreparedRebuildRequest::Full(epoch)).is_err()
+                        && !snapshot.requested_term_policy()
+                    {
+                        return Err(PreparedServingError::PublicationWorkerUnavailable);
                     }
-            });
+                } else if !snapshot.requested_term_policy() {
+                    return Err(PreparedServingError::PublicationWorkerUnavailable);
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn install_snapshot(
+        &self,
+        expected: Option<&Arc<PreparedServingSnapshot>>,
+        snapshot: impl Into<InstallSnapshot>,
+        revision: Option<u64>,
+        worker: Option<WorkerBuild<'_>>,
+        local: LocalInstall<'_>,
+    ) -> Result<Arc<PreparedServingSnapshot>, PreparedServingError> {
+        let mut candidate = snapshot.into();
+        let mut dirty = self.dirty_state()?;
+        if revision.is_some_and(|r| r != dirty.commit_revision)
+            || local.revision.is_some_and(|r| !r.matches(&dirty))
+            || local.open_revision.is_some_and(|r| !r.matches(&dirty))
+            || local.ranking.is_some_and(|r| r != dirty.ranking_revision)
+            || local.fts_health.is_some_and(|r| r != dirty.fts_revision)
+        {
+            return Err(PreparedServingError::PublicationChanged);
+        }
+        if worker.is_some_and(|w| w.generation != dirty.worker_generation)
+            || ((worker.is_some() || local.revision.is_some())
+                && self.closed.load(Ordering::Acquire))
+        {
+            return Err(PreparedServingError::SupersededBuild);
+        }
+        let publish_started = Instant::now();
+        let mut current = self
+            .current
+            .write()
+            .map_err(|_| PreparedServingError::RegistryUnavailable)?;
+        let unchanged = if let Some(id) = local.stage_expected {
+            current.is_some() && dirty.publication_id == id
+        } else {
+            match (&*current, expected) {
+                (None, None) => true,
+                (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
+                (None, Some(_)) | (Some(_), None) => false,
+            }
+        };
+        if !unchanged
+            || (dirty.directory_closed && current.is_none())
+            || local.admission.is_some_and(|(keys, read)| {
+                admission_blocked_for(
+                    &dirty,
+                    current.as_deref(),
+                    Some(keys),
+                    read,
+                    local.repair_term,
+                )
+            })
+        {
+            return Err(PreparedServingError::SupersededBuild);
+        }
+        if let Some(old) = current.as_deref().and_then(PreparedServingSnapshot::local)
+            && let Some(next) = candidate.local()
+            && let Some(corrected) =
+                PreparedLocalSnapshot::preserve_unverified(next, old, local.proof)?
+        {
+            candidate = InstallSnapshot::Local(corrected);
+        }
+        if let Some(r) = candidate.local().and_then(|s| s.resident.as_ref())
+            && dirty.lease.strong_count() > 0
+            && !dirty.lease.ptr_eq(&Arc::downgrade(&r.lease))
+        {
+            return Err(PreparedServingError::SupersededBuild);
+        }
+        let replacing = current.is_some();
+        let mut retired = None;
+        if let InstallSnapshot::Local(next) = &candidate {
+            ensure_prepared_resident_budget(next.resident_estimated_bytes)?;
+            if let Some(old) = current.as_ref()
+                && let Some(base) = old.local()
+                && !base.can_reduce_overlap(next)
+                && next
+                    .resident_estimated_bytes
+                    .saturating_add(PreparedLocalSnapshot::wrapper_bytes())
+                    > PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET
+            {
+                if !self.allocations.older(Some(base)).is_empty() {
+                    return Err(PreparedServingError::LiveGenerationOverlap);
+                }
+                // The old components are shared with the candidate. Move them to the stack so
+                // both old Arc wrappers actually cease to exist before allocating the new ones.
+                retired = Some(
+                    self.allocations
+                        .take_exclusive_local(&mut current, &mut dirty)?,
+                );
+            }
+        }
+        let snapshot = Arc::new(candidate.wrap());
+        ensure_prepared_resident_budget(snapshot.resident_estimated_bytes())?;
+        let changed_foundation = match (
+            current.as_deref().and_then(PreparedServingSnapshot::eager),
+            snapshot.eager(),
+        ) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(&old.foundation, &new.foundation),
+            _ => true,
+        };
+        let selector_changed = changed_foundation
+            && retired.is_none()
+            && current
+                .as_ref()
+                .is_none_or(|s| s.source().discovery != snapshot.source().discovery);
+        let health_changed = changed_foundation
+            && retired.is_none()
+            && current.as_ref().is_none_or(|s| {
+                s.fts_healthy() != snapshot.fts_healthy()
+                    || s.local().is_some_and(|s| s.window.incomplete_ranking)
+                        != snapshot
+                            .local()
+                            .is_some_and(|s| s.window.incomplete_ranking)
+            });
         let mut live = Vec::new();
         dirty.live_snapshots.retain(|weak| {
             if let Some(previous) = weak.upgrade() {
@@ -2256,20 +3033,168 @@ impl PreparedServingRegistry {
                 false
             }
         });
+        let local_peak = if self.policy == PreparedResidencyPolicy::RequestedTerm
+            || snapshot.requested_term_policy()
+        {
+            match self.allocations.reserve(
+                &snapshot,
+                current.as_deref(),
+                &live,
+                local.retry_overlap,
+            ) {
+                Ok(peak) => Some(peak),
+                Err(error) => {
+                    drop(snapshot);
+                    if let Some(old) = retired {
+                        let restored = Arc::new(PreparedServingSnapshot::local_snapshot(old));
+                        let reserved = self.allocations.reserve(&restored, None, &[], false);
+                        dirty.live_snapshots.push(Arc::downgrade(&restored));
+                        advance_revision(&mut dirty.publication_id);
+                        *current = Some(restored);
+                        reserved?;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        // Bind the verified selector, install every outstanding recovery gate
+        // and retire only receipts included in this build, all under dirty.
+        let failed = snapshot.unavailable_targets();
+        let executed = worker.and_then(|w| w.full_epochs);
+        let heavy_only = |key: &TermCampusKey| {
+            snapshot
+                .local()
+                .is_some_and(|s| s.directory_verified_capacity(key))
+        };
+        self.install_recovery_gates(&mut dirty, &snapshot)?;
+        let mut published_selector = false;
+        dirty.full_epochs.retain(|id, ticket| {
+            let covered = executed.is_some_and(|ids| ids.contains(id))
+                || (ticket.recovery && local.recoveries.is_some_and(|ids| ids.contains(id)));
+            if !covered
+                || ticket.phase == DirtyPhase::Precommit
+                || local.defer_term.is_some_and(|term| match &ticket.scope {
+                    CatalogScope::Discovery => true,
+                    CatalogScope::Target(key) | CatalogScope::HeavyTarget(key) => {
+                        key.term() == term
+                    }
+                    CatalogScope::Fts => false,
+                })
+            {
+                return true;
+            }
+            let keep = match &ticket.scope {
+                CatalogScope::Discovery => {
+                    published_selector = true;
+                    false
+                }
+                CatalogScope::Target(key) => failed.contains(key) && !heavy_only(key),
+                CatalogScope::HeavyTarget(key) => heavy_only(key),
+                CatalogScope::Fts => {
+                    !snapshot.fts_healthy()
+                        || snapshot.local().is_some_and(|s| {
+                            s.fts.is_none() && !local.proof.is_some_and(|p| p.ranking)
+                        })
+                }
+            };
+            if keep && snapshot.requested_term_policy() {
+                ticket.recovery = true;
+            }
+            keep
+        });
+        if let Some(observed) = local.observed_catalog {
+            observed.carry_pending(&mut dirty);
+        }
         dirty.live_snapshots.push(Arc::downgrade(&snapshot));
-        let replacing = current.is_some();
-        let changed_foundation = current
-            .as_ref()
-            .is_none_or(|old| !Arc::ptr_eq(&old.foundation, &snapshot.foundation));
+        if published_selector || selector_changed {
+            advance_revision(&mut dirty.selector_revision);
+        }
+        if health_changed {
+            advance_revision(&mut dirty.fts_revision);
+        }
+        if let Some(s) = snapshot.local() {
+            if current.as_ref().and_then(|old| old.resident_term()) != snapshot.resident_term() {
+                advance_revision(&mut dirty.selection_epoch);
+            }
+            dirty
+                .capacity
+                .retain(|term, _| s.window.source.targets.keys().any(|k| k.term() == term));
+            if let Some(term) = local.defer_term {
+                if let Some(estimate) = current
+                    .as_ref()
+                    .and_then(|s| s.local())
+                    .and_then(RetiredTermEstimate::capture)
+                {
+                    dirty.retired_estimate = Some(estimate);
+                }
+                dirty.resume_verified_revision =
+                    local.verified_directory.then_some(dirty.commit_revision);
+                dirty.resume_term = Some(term.clone());
+                dirty.resume_required = local.needs_restore;
+            } else if s.resident.is_some() || local.rejection.is_some() || local.finish_resume {
+                dirty.resume_term = None;
+                dirty.resume_required = false;
+                dirty.retired_estimate = None;
+                dirty.resume_verified_revision = None;
+            }
+            if let Some(r) = &s.resident {
+                dirty.lease = Arc::downgrade(&r.lease);
+                if local.built {
+                    self.builds_published.fetch_add(1, Ordering::Relaxed);
+                    dirty.capacity.remove(&r.term);
+                }
+            }
+            if let Some((term, bytes)) = local.rejection
+                && bytes > PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET
+            {
+                let stamp = CapacityStamp::capture(&dirty, s, term);
+                dirty.capacity.insert(
+                    term.clone(),
+                    CapacityRejection {
+                        stamp,
+                        bytes,
+                        probe: None,
+                    },
+                );
+            }
+            if let Some(proof) = local.proof {
+                proof.publish_probe_capacity(&mut dirty, s, &self.allocations);
+            }
+            if let Some(epochs) = local.open_epochs {
+                retire_open_epochs(&mut dirty, epochs, local.defer_term);
+            }
+        }
+        if local.verified_directory {
+            dirty.directory_closed = false;
+        }
+        if !dirty.directory_closed {
+            dirty.staged_revision = None;
+            self.directory_repair_pending.store(
+                snapshot
+                    .local()
+                    .is_some_and(|s| s.window.rebuilding_discovery),
+                Ordering::Release,
+            );
+        }
+        advance_revision(&mut dirty.publication_id);
         *current = Some(Arc::clone(&snapshot));
         if changed_foundation {
             self.notify_admission_changed(&dirty);
         }
         drop(current);
         drop(dirty);
-        let peak = live_resident_peak(
-            std::iter::once(snapshot.as_ref()).chain(live.iter().map(Arc::as_ref)),
-        );
+        let peak = local_peak.unwrap_or_else(|| {
+            live_resident_peak(
+                std::iter::once(snapshot.as_ref()).chain(live.iter().map(Arc::as_ref)),
+            )
+        });
+        if local_peak.is_none() {
+            self.allocations
+                .peak_bytes
+                .fetch_max(peak, Ordering::Relaxed);
+        }
         let high_watermark = PREPARED_RESIDENT_HIGH_WATERMARK
             .fetch_max(peak, Ordering::Relaxed)
             .max(peak);
@@ -2302,9 +3227,9 @@ impl PreparedServingRegistry {
             replacement_peak_estimated_bytes = peak,
             resident_high_watermark = high_watermark,
             capacity = 1_u8,
-            foundation_resident_estimated_bytes = snapshot.foundation.resident_estimated_bytes,
-            snapshot_resident_estimated_bytes = snapshot.resident_estimated_bytes,
-            fts_index_bytes = snapshot.foundation.fts.index_bytes,
+            foundation_resident_estimated_bytes = snapshot.foundation_bytes(),
+            snapshot_resident_estimated_bytes = snapshot.resident_estimated_bytes(),
+            fts_index_bytes = snapshot.fts_index().map_or(0, |f| f.index_bytes),
             sqlite_cache_budget_bytes = PREPARED_SQLITE_CACHE_BYTE_BUDGET,
             aggregate_resident_budget_bytes = PREPARED_AGGREGATE_RESIDENT_BYTE_BUDGET,
         );
@@ -2322,6 +3247,12 @@ struct OpenDirtyAdmission {
     epoch: u64,
 }
 
+fn advance_revision(revision: &mut u64) {
+    *revision = revision
+        .checked_add(1)
+        .expect("admission revision exhausted");
+}
+
 fn next_dirty_epoch(dirty: &mut PreparedDirtyState) -> u64 {
     dirty.next_epoch = dirty.next_epoch.saturating_add(1).max(1);
     dirty.next_epoch
@@ -2333,6 +3264,23 @@ fn admission_blocked(
     targets: Option<&[TermCampusKey]>,
     read: PreparedRead,
 ) -> bool {
+    admission_blocked_for(dirty, current, targets, read, None)
+}
+
+fn admission_blocked_for(
+    dirty: &PreparedDirtyState,
+    current: Option<&PreparedServingSnapshot>,
+    targets: Option<&[TermCampusKey]>,
+    read: PreparedRead,
+    repair_term: Option<&TermId>,
+) -> bool {
+    if dirty.directory_closed
+        || current
+            .and_then(PreparedServingSnapshot::local)
+            .is_some_and(|s| s.window.rebuilding_discovery)
+    {
+        return true;
+    }
     let includes = |target: &TermCampusKey| targets.is_none_or(|scope| scope.contains(target));
     let reads_open = matches!(
         read,
@@ -2341,8 +3289,24 @@ fn admission_blocked(
     dirty
         .full_epochs
         .values()
+        .filter(|t| {
+            !(dirty.worker.is_none()
+                && repair_term.is_some_and(|term| {
+                    t.automatic
+                        && t.phase == DirtyPhase::Committed
+                        && match &t.scope {
+                            CatalogScope::Target(k) => k.term() == term,
+                            CatalogScope::HeavyTarget(_) => false,
+                            CatalogScope::Fts => true,
+                            CatalogScope::Discovery => false,
+                        }
+                }))
+        })
         .any(|ticket| match &ticket.scope {
             CatalogScope::Discovery => true,
+            CatalogScope::HeavyTarget(key) => {
+                read != PreparedRead::Directory && targets.is_some_and(|scope| scope.contains(key))
+            }
             CatalogScope::Target(target) => {
                 includes(target)
                     || (read == PreparedRead::KeywordSearch
@@ -2364,7 +3328,8 @@ fn admission_blocked(
                     } => {
                         reads_open
                             || (*may_enable_readiness
-                                && current.is_none_or(|snapshot| !snapshot.is_ready(target)))
+                                && (current.is_none_or(|snapshot| !snapshot.is_ready(target))
+                                    || dirty.resume_term.as_ref() == Some(target.term())))
                     }
                 })
         })
@@ -2439,6 +3404,16 @@ where
     P: RefreshPolicyProvider,
 {
     check_prepared_rebuild_cancellation(cancellation)?;
+    if service_runtime == ServiceRuntimeV1::Local {
+        return LocalBuilder {
+            registry,
+            runtime,
+            open_runtime,
+            cancellation,
+            isolate: worker.is_some() || registry.policy == PreparedResidencyPolicy::RequestedTerm,
+        }
+        .refresh(storage_access, LocalRefresh::Full, worker);
+    }
     let revision = registry.commit_revision()?;
     let rebuild = registry.rebuild_guard()?;
     let expected = registry.snapshot_for_rebuild().ok();
@@ -2456,7 +3431,7 @@ where
             service_runtime,
             expected
                 .as_deref()
-                .map(|snapshot| snapshot.foundation.as_ref()),
+                .and_then(|snapshot| snapshot.eager().map(|s| s.foundation.as_ref())),
             cancellation,
             worker.is_some(),
         )?
@@ -2468,7 +3443,7 @@ where
             service_runtime,
             expected
                 .as_deref()
-                .map(|snapshot| snapshot.foundation.as_ref()),
+                .and_then(|snapshot| snapshot.eager().map(|s| s.foundation.as_ref())),
             cancellation,
             worker.is_some(),
         )?;
@@ -2545,6 +3520,25 @@ where
     P: RefreshPolicyProvider,
 {
     check_prepared_rebuild_cancellation(cancellation)?;
+    if registry.policy == PreparedResidencyPolicy::RequestedTerm
+        || registry.snapshot_for_rebuild()?.requested_term_policy()
+    {
+        return LocalBuilder {
+            registry,
+            runtime,
+            open_runtime,
+            cancellation,
+            isolate: generation.is_some(),
+        }
+        .refresh(
+            storage_access,
+            LocalRefresh::Open(targets, None),
+            generation.map(|generation| WorkerBuild {
+                generation,
+                full_epochs: None,
+            }),
+        );
+    }
     let rebuild = registry.rebuild_guard()?;
     let expected = registry.snapshot_for_rebuild()?;
     check_prepared_rebuild_cancellation(cancellation)?;
@@ -2603,6 +3597,14 @@ fn clear_unchanged_full_tickets<S: crate::ProductStorageAccess>(
         for epoch in epochs {
             if let Some(ticket) = dirty.full_epochs.get(epoch)
                 && ticket.phase == DirtyPhase::Committed
+                && !dirty
+                    .resume_term
+                    .as_ref()
+                    .is_some_and(|term| match &ticket.scope {
+                        CatalogScope::Discovery => true,
+                        CatalogScope::Target(k) | CatalogScope::HeavyTarget(k) => k.term() == term,
+                        CatalogScope::Fts => false,
+                    })
             {
                 tickets
                     .entry(ticket.scope.clone())
@@ -2617,8 +3619,17 @@ fn clear_unchanged_full_tickets<S: crate::ProductStorageAccess>(
         for (scope, ids) in tickets {
             let target = match &scope {
                 CatalogScope::Discovery => None,
+                CatalogScope::HeavyTarget(_) => continue,
                 CatalogScope::Target(key) => Some(key),
-                CatalogScope::Fts => continue,
+                CatalogScope::Fts => {
+                    if snapshot.local().is_some_and(|s| {
+                        s.ranking_matches(storage, Some(cancellation))
+                            .unwrap_or(false)
+                    }) {
+                        verified.extend(ids);
+                    }
+                    continue;
+                }
             };
             if snapshot
                 .authoritative_foundation_matches(storage, now, target, cancellation)
@@ -2658,7 +3669,13 @@ fn clear_unchanged_full_tickets<S: crate::ProductStorageAccess>(
         return Ok(BTreeSet::new());
     }
     for epoch in &verified {
-        dirty.full_epochs.remove(epoch);
+        if dirty
+            .full_epochs
+            .remove(epoch)
+            .is_some_and(|ticket| ticket.scope == CatalogScope::Discovery)
+        {
+            advance_revision(&mut dirty.selector_revision);
+        }
     }
     registry.notify_admission_changed(&dirty);
     Ok(verified)
@@ -2676,6 +3693,10 @@ where
     C: ApplicationClock,
     P: RefreshPolicyProvider,
 {
+    if service_runtime == ServiceRuntimeV1::Local {
+        return PreparedLocalSnapshot::directory(storage, runtime.now(), None, false, None)
+            .map(PreparedServingSnapshot::local_snapshot);
+    }
     build_prepared_serving_snapshot_inner(
         storage,
         runtime,
@@ -3077,22 +4098,24 @@ where
         registry_capacity = 1_u8,
     );
 
-    Ok(PreparedServingSnapshot {
-        foundation: Arc::new(PreparedCatalogFoundation {
-            discovery,
-            discovered_targets,
-            catalogs,
-            query_corpora,
-            source_generation,
-            resident_estimated_bytes: foundation_resident_estimated_bytes,
-            fts_signature,
-            fts_failed_targets,
-            unavailable_targets,
-            fts,
-        }),
-        open,
-        resident_estimated_bytes,
-    })
+    Ok(PreparedServingSnapshot::eager_snapshot(
+        PreparedEagerSnapshot {
+            foundation: Arc::new(PreparedCatalogFoundation {
+                discovery,
+                discovered_targets,
+                catalogs,
+                query_corpora,
+                source_generation,
+                resident_estimated_bytes: foundation_resident_estimated_bytes,
+                fts_signature,
+                fts_failed_targets,
+                unavailable_targets,
+                fts,
+            }),
+            open,
+            resident_estimated_bytes,
+        },
+    ))
 }
 
 fn target_storage_error(error: &StorageError) -> bool {
@@ -3228,6 +4251,27 @@ fn load_prepared_catalog(
     catalog.ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FTS_ROWS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FTS_PREFIX_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FTS_SIZING_OWNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FTS_DATABASES_OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {static FTS_SCAN_PASSES:std::cell::Cell<(u64,u64,u64)>=const {std::cell::Cell::new((0,0,0))};}
+#[cfg(test)]
+fn count_fts_pass(phase: &str) {
+    let (sizing, initial, verified) = FTS_SCAN_PASSES.get();
+    match phase {
+        "prepared_fts_size_scan" => FTS_SCAN_PASSES.set((sizing + 1, initial, verified)),
+        "prepared_fts_initial_scan" => FTS_SCAN_PASSES.set((sizing, initial + 1, verified)),
+        "prepared_fts_verification_scan" => FTS_SCAN_PASSES.set((sizing, initial, verified + 1)),
+        _ => {}
+    }
+}
+
 fn scan_fts(
     storage: &OperationalStorage,
     target: Option<&TermCampusKey>,
@@ -3238,12 +4282,16 @@ fn scan_fts(
     check_prepared_rebuild_cancellation(cancellation)?;
     let mut first = true;
     let result = storage.visit_course_fts_with_signatures(target, |document| {
-        if first {
+        #[cfg(test)]
+        FTS_ROWS_VISITED.set(FTS_ROWS_VISITED.get() + 1);
+        if first && target.is_none() {
             let phase = if final_scan {
                 "prepared_fts_verification_scan"
             } else {
                 "prepared_fts_initial_scan"
             };
+            #[cfg(test)]
+            count_fts_pass(phase);
             tracing::debug!(target: "bcsp_performance", phase);
         }
         first = false;
@@ -3310,22 +4358,42 @@ fn foundation_metadata_bytes(
     unavailable: &BTreeSet<TermCampusKey>,
     fts_failed_targets: &BTreeSet<TermCampusKey>,
 ) -> Result<u64, PreparedServingError> {
-    // Use the same conservative serialized-size multiplier as the normalized Catalogs.
+    let mut bytes = directory_metadata_bytes(discovery, source)?
+        .saturating_add(std::mem::size_of::<PreparedCatalogFoundation>() as u64);
+    for (key, generation) in &source.targets {
+        if generation.ready {
+            bytes = bytes
+                .saturating_add(key_bytes(key))
+                .saturating_add(std::mem::size_of::<PreparedTargetCatalog>() as u64)
+                .saturating_add(2 * arc_header_bytes());
+        }
+    }
+    for key in selected.iter().chain(unavailable).chain(fts_failed_targets) {
+        bytes = bytes.saturating_add(key_bytes(key));
+    }
+    for (key, signature) in &signatures.by_target {
+        bytes = bytes
+            .saturating_add(key_bytes(key))
+            .saturating_add(std::mem::size_of_val(signature) as u64)
+            .saturating_add(signature.sha256.capacity() as u64);
+    }
+    Ok(bytes.saturating_add(signatures.corpus.sha256.capacity() as u64))
+}
+
+fn key_bytes(key: &TermCampusKey) -> u64 {
+    (std::mem::size_of::<TermCampusKey>()
+        + key.term().as_str().len()
+        + key.campus().as_str().len()
+        + 3 * std::mem::size_of::<usize>()) as u64
+}
+
+fn directory_metadata_bytes(
+    discovery: &CatalogDiscoveryResponseV1,
+    source: &FoundationSourceGeneration,
+) -> Result<u64, PreparedServingError> {
     let mut bytes = serialized_bytes(discovery)?
         .saturating_mul(4)
-        .saturating_add(std::mem::size_of::<PreparedCatalogFoundation>() as u64);
-    fn spare_bytes<T>(values: &Vec<T>) -> u64 {
-        ((values.capacity() - values.len()) * std::mem::size_of::<T>()) as u64
-    }
-    // Filtering the selector can leave capacity for entries outside the window.
-    bytes = bytes
-        .saturating_add(spare_bytes(&discovery.targets))
-        .saturating_add(spare_bytes(&discovery.subjects))
-        .saturating_add(spare_bytes(&discovery.sources))
-        .saturating_add(spare_bytes(&discovery.core_code_dictionaries));
-    for dict in &discovery.core_code_dictionaries {
-        bytes = bytes.saturating_add(spare_bytes(&dict.options));
-    }
+        .saturating_add(discovery_spare_bytes(discovery));
     let strings = |value: &Option<String>| value.as_ref().map_or(0, |s| s.capacity() as u64);
     bytes = bytes.saturating_add(strings(&source.discovery.semantic_sha256));
     for obs in [
@@ -3355,34 +4423,28 @@ fn foundation_metadata_bytes(
             bytes = bytes.saturating_add(hash.capacity() as u64);
         }
     }
-    let key_bytes = |key: &TermCampusKey| {
-        (std::mem::size_of::<TermCampusKey>()
-            + key.term().as_str().len()
-            + key.campus().as_str().len()
-            + 3 * std::mem::size_of::<usize>()) as u64
-    };
     for (key, generation) in &source.targets {
         bytes = bytes
             .saturating_add(key_bytes(key))
             .saturating_add(std::mem::size_of_val(generation) as u64)
             .saturating_add(strings(&generation.accepted_semantic_sha256));
-        if generation.ready {
-            bytes = bytes
-                .saturating_add(key_bytes(key))
-                .saturating_add(std::mem::size_of::<PreparedTargetCatalog>() as u64)
-                .saturating_add(2 * arc_header_bytes());
-        }
     }
-    for key in selected.iter().chain(unavailable).chain(fts_failed_targets) {
-        bytes = bytes.saturating_add(key_bytes(key));
+    Ok(bytes)
+}
+
+fn discovery_spare_bytes(discovery: &CatalogDiscoveryResponseV1) -> u64 {
+    fn spare<T>(v: &Vec<T>) -> u64 {
+        (v.capacity() - v.len()) as u64 * size_of::<T>() as u64
     }
-    for (key, signature) in &signatures.by_target {
-        bytes = bytes
-            .saturating_add(key_bytes(key))
-            .saturating_add(std::mem::size_of_val(signature) as u64)
-            .saturating_add(signature.sha256.capacity() as u64);
-    }
-    Ok(bytes.saturating_add(signatures.corpus.sha256.capacity() as u64))
+    spare(&discovery.targets)
+        + spare(&discovery.subjects)
+        + spare(&discovery.sources)
+        + spare(&discovery.core_code_dictionaries)
+        + discovery
+            .core_code_dictionaries
+            .iter()
+            .map(|d| spare(&d.options))
+            .sum::<u64>()
 }
 
 fn prepared_query_index_estimated_bytes(
@@ -3491,16 +4553,32 @@ where
     C: ApplicationClock,
     P: RefreshPolicyProvider,
 {
+    if let Some(local) = base.local() {
+        let tracker = local.allocations()?;
+        // The caller can hold the primary database mutex. Never wait here for a registry builder.
+        let _writer = tracker.try_writer()?;
+        let local_candidate = tracker.count_budget(local.replace_overlays(
+            storage,
+            runtime,
+            open_runtime,
+            targets,
+            local,
+        ))?;
+        let candidate = PreparedServingSnapshot::local_snapshot(local_candidate);
+        tracker.count_budget(tracker.reserve(&candidate, Some(base), &[], true))?;
+        return Ok(candidate);
+    }
+    let eager = base.eager().expect("eager snapshot");
     let policy = runtime.refresh_policy()?;
     let targets = targets.iter().collect::<BTreeSet<_>>();
-    let mut open = base.open.clone();
+    let mut open = eager.open.clone();
     for target in targets {
-        if base.foundation.source_generation.targets.get(target)
+        if eager.foundation.source_generation.targets.get(target)
             != Some(&foundation_generation(storage, target)?.catalog)
         {
             return Err(PreparedServingError::TargetNotPrepared(target.clone()));
         }
-        let catalog = base
+        let catalog = eager
             .foundation
             .catalogs
             .get(target)
@@ -3519,16 +4597,16 @@ where
         open.insert((*target).clone(), overlay);
     }
     let open_index_estimated_bytes = prepared_open_index_estimated_bytes(&open);
-    let resident_estimated_bytes = base
+    let resident_estimated_bytes = eager
         .foundation
         .resident_estimated_bytes
         .checked_add(open_index_estimated_bytes)
         .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-    let snapshot = PreparedServingSnapshot {
-        foundation: Arc::clone(&base.foundation),
+    let snapshot = PreparedServingSnapshot::eager_snapshot(PreparedEagerSnapshot {
+        foundation: Arc::clone(&eager.foundation),
         open,
         resident_estimated_bytes,
-    };
+    });
     let replacement_peak_estimated_bytes = snapshot.replacement_peak(Some(base));
     ensure_prepared_resident_budget(replacement_peak_estimated_bytes)?;
     PREPARED_RESIDENT_HIGH_WATERMARK.fetch_max(replacement_peak_estimated_bytes, Ordering::Relaxed);
@@ -3867,6 +4945,25 @@ impl PreparedFtsIndex {
     /// ordered set. The foundation build must not allocate an unbounded
     /// intermediate `Vec` before the resident-budget gate can account for the
     /// owned dictionary strings.
+    fn term_set_size(
+        &self,
+        target: &TermCampusKey,
+        version: u64,
+    ) -> Result<(u64, u64), PreparedServingError> {
+        let version =
+            i64::try_from(version).map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?;
+        let (n,bytes):(i64,i64)=self.reader()?.query_row("SELECT count(*),coalesce(sum(length(CAST(term AS BLOB))),0) FROM
+            (SELECT DISTINCT v.term FROM prepared_course_fts_vocab AS v JOIN prepared_course_fts AS f ON f.rowid=v.doc
+            WHERE f.target_id=?1 AND f.content_version=?2)",params![target_id(target),version],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        Ok((
+            n.try_into()
+                .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
+            bytes
+                .try_into()
+                .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
+        ))
+    }
+
     fn term_set(
         &self,
         target: &TermCampusKey,
@@ -3947,7 +5044,11 @@ fn check_fts_scan<'a>(
 ) -> impl FnMut() -> bcsp_operational_storage::StorageResult<()> + 'a {
     let mut first = true;
     move || {
+        #[cfg(test)]
+        FTS_ROWS_VISITED.set(FTS_ROWS_VISITED.get() + 1);
         if std::mem::take(&mut first) {
+            #[cfg(test)]
+            count_fts_pass(phase);
             tracing::debug!(target: "bcsp_performance", phase);
         }
         if cancellation.is_some_and(PreparedRebuildCancellation::requested) {
@@ -3966,6 +5067,8 @@ fn start_fts_replacement(
     prefix_rows: u64,
     cancellation: Option<&PreparedRebuildCancellation>,
 ) -> Result<Connection, PreparedServingError> {
+    #[cfg(test)]
+    FTS_DATABASES_OPENED.set(FTS_DATABASES_OPENED.get() + 1);
     let connection = prepared_fts_connection()?;
     connection.execute_batch("BEGIN")?;
     if let Some(base) = base {
@@ -4033,17 +5136,482 @@ fn prepare_immutable_fts(
     isolate: bool,
     cancellation: Option<&PreparedRebuildCancellation>,
 ) -> Result<(Arc<PreparedFtsIndex>, Option<CourseFtsScan>), PreparedServingError> {
+    populate_immutable_fts(storage, base, isolate, cancellation, None)
+}
+
+#[derive(Clone, Copy)]
+struct FtsAllocationPlan {
+    chunks: usize,
+    keep_prefixes: bool,
+}
+
+type PreparedFtsResult =
+    Result<(Arc<PreparedFtsIndex>, Option<CourseFtsScan>), PreparedServingError>;
+
+#[cfg(test)]
+fn prepare_immutable_fts_reserved(
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    reserve: impl FnOnce(
+        u64,
+        Option<&CourseFtsScan>,
+        Option<&Arc<PreparedFtsIndex>>,
+        bool,
+    ) -> Result<(), PreparedServingError>,
+) -> PreparedFtsResult {
+    prepare_local_fts(
+        &FtsWorkBudget::default(),
+        storage,
+        base,
+        isolate,
+        cancellation,
+        reserve,
+    )
+}
+
+fn prepare_local_fts(
+    work: &FtsWorkBudget,
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    reserve: impl FnOnce(
+        u64,
+        Option<&CourseFtsScan>,
+        Option<&Arc<PreparedFtsIndex>>,
+        bool,
+    ) -> Result<(), PreparedServingError>,
+) -> PreparedFtsResult {
+    let mut reserve = Some(reserve);
+    let mut pinned = None;
+    // The first stepped row holds this connection's WAL read mark until the callback returns.
+    // Nested statements size and populate on that same view before the outer row is decoded.
+    let pin = storage.visit_prepared_fts_chunks(
+        true,
+        || {
+            pinned = Some(read_local_fts(
+                work,
+                storage,
+                base,
+                isolate,
+                cancellation,
+                reserve.take().expect("first physical row"),
+            ));
+            Err(StorageError::InjectedFault("FTS snapshot pin complete"))
+        },
+        |_, _| Ok(()),
+    );
+    if let Some(result) = pinned {
+        return result;
+    }
+    let empty = recover_fts(pin.map_err(Into::into), isolate, cancellation)?;
+    finish_empty_fts(base, empty, cancellation, isolate, reserve.unwrap())
+}
+
+fn finish_empty_fts(
+    base: Option<&Arc<PreparedFtsIndex>>,
+    report: Option<CourseFtsScan>,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    isolate: bool,
+    reserve: impl FnOnce(
+        u64,
+        Option<&CourseFtsScan>,
+        Option<&Arc<PreparedFtsIndex>>,
+        bool,
+    ) -> Result<(), PreparedServingError>,
+) -> PreparedFtsResult {
+    let healthy = report.as_ref().is_some_and(|r| !r.has_unassigned_rows);
+    let clean = report.as_ref().is_some_and(|r| r.failed_targets.is_empty());
+    let reuse = base.filter(|i| healthy && clean && i.prefixes.as_ref().is_some_and(Vec::is_empty));
+    reserve(0, report.as_ref(), reuse, healthy)?;
+    let index = if let Some(i) = reuse {
+        i.clone()
+    } else if healthy {
+        let empty = || -> Result<_, PreparedServingError> {
+            let connection = start_fts_replacement(None, 0, cancellation)?;
+            connection.execute_batch("COMMIT")?;
+            Ok(PreparedFtsIndex {
+                index_bytes: prepared_fts_index_bytes(&connection)?,
+                connection: Some(Mutex::new(connection)),
+                prefixes: clean.then(Vec::new),
+            })
+        };
+        Arc::new(
+            recover_fts(empty(), isolate, cancellation)?
+                .unwrap_or_else(PreparedFtsIndex::unavailable),
+        )
+    } else {
+        Arc::new(PreparedFtsIndex::unavailable())
+    };
+    Ok((index, report))
+}
+
+// Local prefix checkpoints are private to the sealed index. Operational SHA-256
+// signatures remain the authority for global and partition freshness.
+#[derive(Default)]
+struct LocalFtsPrefixes {
+    digest: ProcessDigest,
+    rows: usize,
+    bytes: usize,
+}
+impl LocalFtsPrefixes {
+    fn push(&mut self, doc: &PublishedCourseFtsDocument, visit: &mut impl FnMut([u8; 32], usize)) {
+        self.digest
+            .write_hash((&doc.key, doc.content_version, &doc.document));
+        self.rows += 1;
+        self.bytes = self.bytes.saturating_add(doc.document.len());
+        if self.rows == 128 || self.bytes >= 256 * 1024 {
+            self.flush(visit);
+        }
+    }
+    fn flush(&mut self, visit: &mut impl FnMut([u8; 32], usize)) {
+        if self.rows > 0 {
+            visit(self.digest.checkpoint(), self.rows);
+            self.rows = 0;
+            self.bytes = 0;
+        }
+    }
+}
+
+// Validated term and campus identities occupy at most 16 and 32 bytes.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct FtsOwnerId([u8; 16], [u8; 32]);
+impl FtsOwnerId {
+    fn from_doc(doc: &PublishedCourseFtsDocument) -> StorageResult<Self> {
+        let group = doc.key.group();
+        let mut key = Self::default();
+        for (slot, text) in [
+            (key.0.as_mut_slice(), group.term().as_str()),
+            (key.1.as_mut_slice(), group.campus().as_str()),
+        ] {
+            slot.get_mut(..text.len())
+                .ok_or(StorageError::StoredIntegerOutOfRange)?
+                .copy_from_slice(text.as_bytes());
+        }
+        Ok(key)
+    }
+    fn target(&self) -> StorageResult<TermCampusKey> {
+        fn text(bytes: &[u8]) -> &str {
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            std::str::from_utf8(&bytes[..end]).expect("validated owner identity")
+        }
+        Ok(TermCampusKey::try_new(text(&self.0), text(&self.1))?)
+    }
+    fn estimate(&self) -> u64 {
+        let len = |bytes: &[u8]| bytes.iter().position(|v| *v == 0).unwrap_or(bytes.len());
+        (size_of::<TermCampusKey>()
+            + 3 * size_of::<usize>()
+            + size_of::<bcsp_operational_storage::CourseFtsCorpusSignature>()
+            + 64
+            + len(&self.0)
+            + len(&self.1)) as u64
+    }
+}
+
+// Only used when a pin prevents building the sizing set and a lower bound is
+// inconclusive. Each pass finds the next page of distinct keys in sorted order.
+fn bounded_owner_bytes(
+    storage: &OperationalStorage,
+    work: &FtsWorkBudget,
+    prefix_bytes: u64,
+    cancellation: Option<&PreparedRebuildCancellation>,
+) -> Result<u64, PreparedServingError> {
+    let mut last = None;
+    let mut bytes = 0u64;
+    loop {
+        let mut page = [FtsOwnerId::default(); 128];
+        let mut len = 0usize;
+        let mut check = check_fts_scan(cancellation, "prepared_fts_owner_page");
+        storage.visit_all_course_fts_documents(|doc| {
+            check()?;
+            let key = FtsOwnerId::from_doc(&doc)?;
+            if last.is_none_or(|k| key > k)
+                && let Err(i) = page[..len].binary_search(&key)
+                && i < page.len()
+            {
+                let end = len.min(page.len() - 1);
+                page.copy_within(i..end, i + 1);
+                page[i] = key;
+                len = (len + 1).min(page.len());
+            }
+            Ok(())
+        })?;
+        bytes += page[..len].iter().map(FtsOwnerId::estimate).sum::<u64>();
+        if len < page.len() || work.exceeds_alone(bytes + prefix_bytes) {
+            return Ok(bytes);
+        }
+        last = Some(page[len - 1]);
+    }
+}
+
+fn read_local_fts(
+    work: &FtsWorkBudget,
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    reserve: impl FnOnce(
+        u64,
+        Option<&CourseFtsScan>,
+        Option<&Arc<PreparedFtsIndex>>,
+        bool,
+    ) -> Result<(), PreparedServingError>,
+) -> PreparedFtsResult {
+    let mut owners = BTreeSet::new();
+    let mut owner_bytes = 0;
+    let mut deferred = None;
+    let mut largest = None;
+    let mut increasing_bytes = 0;
+    let mut check = check_fts_scan(cancellation, "prepared_fts_size_scan");
+    let mut prefixes = LocalFtsPrefixes::default();
+    let mut chunks = 0;
+    let mut matched_rows = 0;
+    let previous = base.and_then(|i| i.prefixes.as_deref());
+    let mut unchanged = previous.is_some();
+    let mut boundary = |digest, rows| {
+        unchanged &= previous.and_then(|p| p.get(chunks)) == Some(&digest);
+        if unchanged {
+            matched_rows += rows as u64;
+        }
+        chunks += 1;
+    };
+    let scan = storage.visit_all_course_fts_documents(|doc| {
+        check()?;
+        let id = FtsOwnerId::from_doc(&doc)?;
+        if largest.is_none_or(|k| id > k) {
+            largest = Some(id);
+            increasing_bytes += id.estimate();
+        }
+        if deferred.is_none() && !owners.contains(&id) {
+            owner_bytes += id.estimate();
+            match work.check(owner_bytes) {
+                Ok(()) => {
+                    owners.insert(id);
+                    #[cfg(test)]
+                    FTS_SIZING_OWNERS.set(FTS_SIZING_OWNERS.get().max(owners.len()));
+                }
+                Err(e) => {
+                    deferred = Some(e);
+                    owners = BTreeSet::new();
+                }
+            }
+        }
+        prefixes.push(&doc, &mut boundary);
+        Ok(())
+    });
+    prefixes.flush(&mut boundary);
+    check_prepared_rebuild_cancellation(cancellation)?;
+    let corpus = match scan {
+        Ok(corpus) => corpus,
+        Err(e) if isolate => {
+            drop(owners);
+            tracing::debug!(target:"bcsp_prepared_serving",?e,"checking isolated FTS partitions");
+            return size_and_populate_fts(storage, base, isolate, cancellation, reserve);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut report = CourseFtsScan {
+        signatures: CourseFtsSignatures {
+            corpus,
+            by_target: BTreeMap::new(),
+        },
+        has_unassigned_rows: false,
+        failed_targets: BTreeSet::new(),
+    };
+    if let Some(error) = deferred {
+        // Finish the owner-free walk even after refusing an insertion: the directory still needs its health proof.
+        let prefixes = chunks as u64 * 32;
+        let lower = owner_bytes.max(increasing_bytes);
+        let required = if work.exceeds_alone(lower + prefixes) {
+            lower
+        } else {
+            bounded_owner_bytes(storage, work, prefixes, cancellation)?
+        };
+        reserve(prefixes + required, Some(&report), None, true)?;
+        return Err(error);
+    }
+    let scratch = owner_bytes.saturating_mul(4).saturating_add(4096);
+    if owners.len() == 1 {
+        let key = owners.pop_first().unwrap().target()?;
+        report
+            .signatures
+            .by_target
+            .insert(key, report.signatures.corpus.clone());
+    } else if work.check(scratch).is_ok() {
+        // The pinned read fixes the owner count and IDs. Budget both the native digest
+        // accumulators and their conversion to signatures, then release the sizing set.
+        drop(owners);
+        let checked = storage.verify_course_fts(
+            false,
+            check_fts_scan(cancellation, "prepared_fts_partition_scan"),
+        )?;
+        debug_assert_eq!(report.signatures.corpus, checked.signatures.corpus);
+        report = checked;
+    } else {
+        // Tight handoff: move the preflight keys out one at a time. Each scoped
+        // storage query owns at most one digest; there are never two historical maps.
+        let mut retained = 0;
+        let mut keys = owners;
+        while let Some(id) = keys.pop_first() {
+            // A single native digest tree and its conversion fit in this scratch
+            // allowance. The remaining sizing keys and completed signatures also coexist.
+            let key_space = (keys.len() as u64)
+                .saturating_mul((size_of::<FtsOwnerId>() + 3 * size_of::<usize>()) as u64);
+            work.check(retained + key_space + 4096)?;
+            let key = id.target()?;
+            let mut check = check_fts_scan(cancellation, "prepared_fts_partition_scan");
+            let mut single = storage.visit_course_fts_with_signatures(Some(&key), |_| check())?;
+            let sig = single
+                .by_target
+                .remove(&key)
+                .ok_or(PreparedServingError::PublicationChanged)?;
+            retained += id.estimate();
+            report.signatures.by_target.insert(key, sig);
+        }
+    }
+    if unchanged && previous.is_some_and(|p| p.len() == chunks) {
+        let old = base.unwrap();
+        reserve(old.prefix_bytes(), Some(&report), Some(old), true)?;
+        return Ok((old.clone(), Some(report)));
+    }
+    reserve(
+        (chunks as u64).saturating_mul(32),
+        Some(&report),
+        None,
+        true,
+    )?;
+    let build = || -> Result<PreparedFtsIndex, PreparedServingError> {
+        let connection = start_fts_replacement(
+            base.filter(|_| matched_rows > 0).map(Arc::as_ref),
+            matched_rows,
+            cancellation,
+        )?;
+        let mut sealed = Vec::with_capacity(chunks);
+        #[cfg(test)]
+        FTS_PREFIX_CAPACITY.set(sealed.capacity());
+        let mut prefixes = LocalFtsPrefixes::default();
+        let mut check = check_fts_scan(cancellation, "prepared_fts_initial_scan");
+        let mut rows = 0;
+        let mut push = |digest, _| sealed.push(digest);
+        let mut statement = connection.prepare_cached(INSERT_FTS)?;
+        let verified = storage.visit_all_course_fts_documents(|doc| {
+            check()?;
+            prefixes.push(&doc, &mut push);
+            if rows >= matched_rows {
+                statement.execute(params![
+                    target_id(&doc.key.group().target()),
+                    doc.key.group().course_string().as_str(),
+                    doc.key.fingerprint().as_str(),
+                    i64::try_from(doc.content_version)
+                        .map_err(|_| StorageError::StoredIntegerOutOfRange)?,
+                    doc.document
+                ])?;
+            }
+            rows += 1;
+            Ok(())
+        })?;
+        prefixes.flush(&mut push);
+        drop(statement);
+        if verified != report.signatures.corpus || sealed.len() != chunks {
+            return Err(PreparedServingError::PublicationChanged);
+        }
+        connection.execute_batch("COMMIT")?;
+        Ok(PreparedFtsIndex {
+            index_bytes: prepared_fts_index_bytes(&connection)?,
+            connection: Some(Mutex::new(connection)),
+            prefixes: Some(sealed),
+        })
+    };
+    let index =
+        recover_fts(build(), isolate, cancellation)?.unwrap_or_else(PreparedFtsIndex::unavailable);
+    Ok((Arc::new(index), Some(report)))
+}
+
+fn size_and_populate_fts(
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    reserve: impl FnOnce(
+        u64,
+        Option<&CourseFtsScan>,
+        Option<&Arc<PreparedFtsIndex>>,
+        bool,
+    ) -> Result<(), PreparedServingError>,
+) -> PreparedFtsResult {
+    let checkpoints = base.and_then(|fts| fts.prefixes.as_deref());
+    let mut unchanged = checkpoints.is_some();
+    let mut chunks = 0;
+    let scan = storage.visit_prepared_fts_chunks(
+        isolate,
+        check_fts_scan(cancellation, "prepared_fts_size_scan"),
+        |_, digest| {
+            unchanged &= checkpoints.and_then(|p| p.get(chunks)) == Some(&digest);
+            chunks += 1;
+            Ok(())
+        },
+    );
+    let report = recover_fts(scan.map_err(Into::into), isolate, cancellation)?;
+    if chunks == 0 || report.as_ref().is_none_or(|r| r.has_unassigned_rows) {
+        return finish_empty_fts(base, report, cancellation, isolate, reserve);
+    }
+    let report = report.unwrap();
+    let keep_prefixes = report.failed_targets.is_empty();
+    if unchanged && keep_prefixes && checkpoints.is_some_and(|p| p.len() == chunks) {
+        let old = base.unwrap();
+        reserve(old.prefix_bytes(), Some(&report), Some(old), true)?;
+        return Ok((old.clone(), Some(report)));
+    }
+    reserve(
+        if keep_prefixes {
+            (chunks as u64).saturating_mul(32)
+        } else {
+            0
+        },
+        Some(&report),
+        None,
+        true,
+    )?;
+    drop(report);
+    populate_immutable_fts(
+        storage,
+        base,
+        isolate,
+        cancellation,
+        Some(FtsAllocationPlan {
+            chunks,
+            keep_prefixes,
+        }),
+    )
+}
+
+fn populate_immutable_fts(
+    storage: &OperationalStorage,
+    base: Option<&Arc<PreparedFtsIndex>>,
+    isolate: bool,
+    cancellation: Option<&PreparedRebuildCancellation>,
+    plan: Option<FtsAllocationPlan>,
+) -> PreparedFtsResult {
     let base = base.filter(|index| index.prefixes.is_some());
     let checkpoints = base.and_then(|index| index.prefixes.as_deref());
-    let mut prefixes = Vec::new();
+    let keep_prefixes = plan.is_none_or(|p| p.keep_prefixes);
+    let mut prefixes = Vec::with_capacity(plan.filter(|p| p.keep_prefixes).map_or(0, |p| p.chunks));
+    #[cfg(test)]
+    FTS_PREFIX_CAPACITY.set(prefixes.capacity());
+    let mut chunks = 0;
     let mut matched_rows = 0_u64;
     let mut candidate = Ok(None);
     let scan = storage.visit_prepared_fts_chunks(
         isolate,
         check_fts_scan(cancellation, "prepared_fts_initial_scan"),
         |docs, digest| {
-            let matches = checkpoints.and_then(|old| old.get(prefixes.len())) == Some(&digest);
-            prefixes.push(digest);
+            let matches = checkpoints.and_then(|old| old.get(chunks)) == Some(&digest);
+            chunks += 1;
+            if keep_prefixes {
+                prefixes.push(digest);
+            }
             if matches!(candidate, Ok(None)) && matches {
                 matched_rows += docs.len() as u64;
             } else if let Ok(current) = &mut candidate {
@@ -4070,13 +5638,17 @@ fn prepare_immutable_fts(
     if report.has_unassigned_rows {
         return Ok((Arc::new(PreparedFtsIndex::unavailable()), Some(report)));
     }
+    if matches!(candidate, Ok(None))
+        && report.failed_targets.is_empty()
+        && checkpoints == Some(prefixes.as_slice())
+    {
+        return Ok((
+            Arc::clone(base.expect("matching source checkpoints")),
+            Some(report),
+        ));
+    }
     let finish = || -> Result<Arc<PreparedFtsIndex>, PreparedServingError> {
         let connection = match candidate? {
-            None if report.failed_targets.is_empty()
-                && checkpoints == Some(prefixes.as_slice()) =>
-            {
-                return Ok(Arc::clone(base.expect("matching source checkpoints")));
-            }
             None => start_fts_replacement(base.map(Arc::as_ref), matched_rows, cancellation)?,
             Some(connection) => connection,
         };
@@ -4204,6 +5776,27 @@ pub enum PreparedServingError {
         estimated_bytes: u64,
         budget_bytes: u64,
     },
+    #[error("the verified directory requires exclusive checkpoint ownership")]
+    CheckpointHandoffRequired,
+    #[error("the FTS failure mask requires exclusive directory ownership")]
+    FtsMaskRetirementRequired {
+        failed: bool,
+        incomplete: bool,
+        targets: BTreeSet<TermCampusKey>,
+        revision: u64,
+        catalogs: BTreeSet<TermCampusKey>,
+        scan_stamp: Option<[u8; 32]>,
+    },
+    #[error("the verified directory must be staged before preparing ranking")]
+    RankingDirectoryRequired,
+    #[error("the outgoing directory must retire before its replacement can fit")]
+    DirectoryRetirementRequired { discard: BTreeSet<TermCampusKey> },
+    #[error("the resident term must drain before its replacement can fit")]
+    TermDrainRequired,
+    #[error("a live generation must drain before replacing the prepared data")]
+    LiveGenerationOverlap,
+    #[error("shared term build failed: {0}")]
+    SharedTermBuild(Arc<PreparedServingError>),
     #[error("prepared target dictionary is unavailable")]
     PreparedDictionaryUnavailable,
     #[error("prepared SQLite operation failed")]
@@ -4231,7 +5824,7 @@ pub enum PreparedServingError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration as StdDuration;
 
     use super::*;
@@ -4293,7 +5886,7 @@ mod tests {
         }
     }
 
-    fn dummy_snapshot(
+    pub(crate) fn dummy_snapshot(
         target: &TermCampusKey,
         observation_sequence: u64,
         attempt_sequence: u64,
@@ -4311,7 +5904,7 @@ mod tests {
                         .unwrap(),
                 )
             });
-        PreparedServingSnapshot {
+        PreparedServingSnapshot::eager_snapshot(PreparedEagerSnapshot {
             foundation: Arc::new(PreparedCatalogFoundation {
                 discovery: CatalogDiscoveryResponseV1 {
                     contract_version: CATALOG_CONTRACT_VERSION,
@@ -4354,7 +5947,7 @@ mod tests {
                 },
             )]),
             resident_estimated_bytes: 0,
-        }
+        })
     }
 
     fn dummy_snapshot_many(
@@ -4363,7 +5956,7 @@ mod tests {
         let (first, observation, attempt, uncertainty) =
             entries.first().expect("at least one target");
         let mut snapshot = dummy_snapshot(first, *observation, *attempt, *uncertainty);
-        snapshot.open = entries
+        snapshot.eager_mut().open = entries
             .iter()
             .map(
                 |(target, observation_sequence, attempt_sequence, _uncertainty)| {
@@ -4395,13 +5988,13 @@ mod tests {
         (registry, snapshot)
     }
 
-    fn trace(suffix: u8) -> TraceId {
+    pub(crate) fn trace(suffix: u8) -> TraceId {
         format!("00000000-0000-4000-8000-{suffix:012x}")
             .parse()
             .expect("synthetic trace ID")
     }
 
-    fn publish_worker_catalog(
+    pub(super) fn publish_worker_catalog(
         storage: &mut OperationalStorage,
         target: &TermCampusKey,
         observation: u8,
@@ -4448,7 +6041,7 @@ mod tests {
         assert!(matches!(outcome, PublishOutcome::AppliedChanged { .. }));
     }
 
-    fn publish_worker_open(
+    pub(crate) fn publish_worker_open(
         storage: &mut OperationalStorage,
         target: &TermCampusKey,
         suffix: u8,
@@ -4543,8 +6136,8 @@ mod tests {
         }
         let after = rebuild();
         for target in [&summer_nb, &summer_nk, &fall_nb] {
-            let old = &before.foundation.catalogs[target];
-            let new = &after.foundation.catalogs[target];
+            let old = &before.eager().unwrap().foundation.catalogs[target];
+            let new = &after.eager().unwrap().foundation.catalogs[target];
             let retained = target != &summer_nk;
             assert_eq!(
                 Arc::ptr_eq(&old.catalog, &new.catalog),
@@ -4565,36 +6158,39 @@ mod tests {
             }
         }
         assert!(!Arc::ptr_eq(
-            &before.foundation.query_corpora["72026"],
-            &after.foundation.query_corpora["72026"]
+            &before.eager().unwrap().foundation.query_corpora["72026"],
+            &after.eager().unwrap().foundation.query_corpora["72026"]
         ));
         assert!(Arc::ptr_eq(
-            &before.foundation.query_corpora["92026"],
-            &after.foundation.query_corpora["92026"]
+            &before.eager().unwrap().foundation.query_corpora["92026"],
+            &after.eager().unwrap().foundation.query_corpora["92026"]
         ));
-        assert!(!Arc::ptr_eq(&before.foundation.fts, &after.foundation.fts));
+        assert!(!Arc::ptr_eq(
+            &before.eager().unwrap().foundation.fts,
+            &after.eager().unwrap().foundation.fts
+        ));
         assert_ne!(
-            before.foundation.fts_signature,
-            after.foundation.fts_signature
+            before.eager().unwrap().foundation.fts_signature,
+            after.eager().unwrap().foundation.fts_signature
         );
         publish_worker_open(&mut storage.lock().unwrap(), &summer_nb, 51, false);
         let refreshed = rebuild();
         assert!(Arc::ptr_eq(
-            &after.foundation.fts,
-            &refreshed.foundation.fts
+            &after.eager().unwrap().foundation.fts,
+            &refreshed.eager().unwrap().foundation.fts
         ));
         assert_eq!(
-            after.foundation.fts_signature,
-            refreshed.foundation.fts_signature
+            after.eager().unwrap().foundation.fts_signature,
+            refreshed.eager().unwrap().foundation.fts_signature
         );
         for target in [&summer_nb, &summer_nk, &fall_nb] {
-            let old = &after.foundation.catalogs[target];
-            let new = &refreshed.foundation.catalogs[target];
+            let old = &after.eager().unwrap().foundation.catalogs[target];
+            let new = &refreshed.eager().unwrap().foundation.catalogs[target];
             assert!(Arc::ptr_eq(&old.catalog, &new.catalog));
             assert!(Arc::ptr_eq(&old.dictionary, &new.dictionary));
             assert!(Arc::ptr_eq(
-                &after.foundation.query_corpora[target.term().as_str()],
-                &refreshed.foundation.query_corpora[target.term().as_str()]
+                &after.eager().unwrap().foundation.query_corpora[target.term().as_str()],
+                &refreshed.eager().unwrap().foundation.query_corpora[target.term().as_str()]
             ));
         }
         // The initial Catalog is indexed before its first complete Open snapshot.
@@ -4610,14 +6206,17 @@ mod tests {
         publish_worker_open(&mut storage.lock().unwrap(), &fall_cm, 71, true);
         let ready = rebuild();
         assert!(ready.is_ready(&fall_cm));
-        assert!(Arc::ptr_eq(&unready.foundation.fts, &ready.foundation.fts));
+        assert!(Arc::ptr_eq(
+            &unready.eager().unwrap().foundation.fts,
+            &ready.eager().unwrap().foundation.fts
+        ));
         assert!(!Arc::ptr_eq(
-            &unready.foundation.query_corpora["92026"],
-            &ready.foundation.query_corpora["92026"]
+            &unready.eager().unwrap().foundation.query_corpora["92026"],
+            &ready.eager().unwrap().foundation.query_corpora["92026"]
         ));
         assert!(Arc::ptr_eq(
-            &unready.foundation.query_corpora["72026"],
-            &ready.foundation.query_corpora["72026"]
+            &unready.eager().unwrap().foundation.query_corpora["72026"],
+            &ready.eager().unwrap().foundation.query_corpora["72026"]
         ));
     }
 
@@ -4951,6 +6550,199 @@ mod tests {
         }
     }
 
+    /// Holds rebuild commands until the test retires the exact receipts it received.
+    pub(crate) fn controlled_publications(
+        registry: &Arc<PreparedServingRegistry>,
+    ) -> (PreparedServingRebuildDemand, impl FnMut() + use<>) {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let registry = Arc::clone(registry);
+        registry.reopen(&sender);
+        let demand = PreparedServingRebuildDemand {
+            sender,
+            registry: registry.clone(),
+            lifecycle: PublicationLifecycle::default(),
+        };
+        (demand, move || {
+            while let Ok(request) = receiver.try_recv() {
+                match request {
+                    PreparedRebuildRequest::Full(epoch) => {
+                        registry.clear_full_tickets(&BTreeSet::from([epoch]))
+                    }
+                    PreparedRebuildRequest::Open(key, epoch) => {
+                        registry.clear_open_tickets(&key, &BTreeSet::from([epoch]), None)
+                    }
+                    PreparedRebuildRequest::Shutdown => break,
+                }
+            }
+        })
+    }
+
+    pub(crate) fn precommit_fts_ticket(
+        demand: &PreparedServingRebuildDemand,
+    ) -> PreparedServingPublicationBarrier {
+        let mut dirty = demand.registry.dirty.lock().unwrap();
+        let epoch = next_dirty_epoch(&mut dirty);
+        dirty.record_catalog_ticket(&CatalogScope::Fts);
+        dirty.full_epochs.insert(
+            epoch,
+            CatalogTicket {
+                automatic: false,
+                recovery: false,
+                scope: CatalogScope::Fts,
+                phase: DirtyPhase::Precommit,
+            },
+        );
+        PreparedServingPublicationBarrier {
+            demand: demand.clone(),
+            epoch,
+            committed: false,
+            _lifecycle: demand.lifecycle.begin().unwrap(),
+        }
+    }
+
+    pub(crate) fn with_target_failures(
+        mut snapshot: PreparedServingSnapshot,
+        unavailable: Option<&TermCampusKey>,
+        fts_failed: Option<&TermCampusKey>,
+    ) -> PreparedServingSnapshot {
+        let foundation = Arc::get_mut(&mut snapshot.eager_mut().foundation).unwrap();
+        foundation.unavailable_targets.extend(unavailable.cloned());
+        foundation.fts_failed_targets.extend(fts_failed.cloned());
+        snapshot
+    }
+
+    pub(crate) fn catalog_parts_released(
+        snapshot: &PreparedServingSnapshot,
+        key: &TermCampusKey,
+    ) -> impl Fn() -> bool + use<> {
+        let entry = &snapshot.eager().unwrap().foundation.catalogs[key];
+        let catalog = Arc::downgrade(&entry.catalog);
+        let dictionary = Arc::downgrade(&entry.dictionary);
+        let corpus = Arc::downgrade(
+            &snapshot.eager().unwrap().foundation.query_corpora[key.term().as_str()],
+        );
+        let open = Arc::downgrade(
+            snapshot.eager().unwrap().open[key]
+                .execution
+                .as_ref()
+                .unwrap(),
+        );
+        let foundation = Arc::downgrade(&snapshot.eager().unwrap().foundation);
+        let fts = Arc::downgrade(&snapshot.eager().unwrap().foundation.fts);
+        move || {
+            catalog.upgrade().is_none()
+                && dictionary.upgrade().is_none()
+                && corpus.upgrade().is_none()
+                && open.upgrade().is_none()
+                && foundation.upgrade().is_none()
+                && fts.upgrade().is_none()
+        }
+    }
+
+    #[test]
+    fn active_stamp_uses_the_last_visible_selection_then_the_fallback() {
+        let fall = target("NB");
+        let fallback = TermId::try_from("72026").unwrap();
+        let (registry, _) = published_registry(&fall);
+        let stamp = registry
+            .active_read_within(&fallback, StdDuration::ZERO)
+            .unwrap();
+        let mut dirty = registry.dirty.lock().unwrap();
+        dirty.last_selected_term = Some(fall.term().clone());
+        dirty.selection_epoch += 1;
+        drop(dirty);
+        assert!(!registry.active_read_matches(&stamp).unwrap());
+        assert_eq!(
+            registry
+                .active_read_within(&fallback, StdDuration::ZERO)
+                .unwrap()
+                .active_term,
+            *fall.term()
+        );
+        registry.dirty.lock().unwrap().last_selected_term =
+            Some(TermId::try_from("92022").unwrap());
+        assert_eq!(
+            registry
+                .active_read_within(&fallback, StdDuration::ZERO)
+                .unwrap()
+                .active_term,
+            fallback
+        );
+    }
+
+    #[test]
+    fn selection_must_be_visible_at_both_publication_and_request_time() {
+        let summer = TermId::try_from("72026").unwrap();
+        let fall = TermId::try_from("92026").unwrap();
+        let winter = TermId::try_from("02027").unwrap();
+        for (scope, expiring) in [
+            (RutgersTermWindowScope::Local, "02026"),
+            (RutgersTermWindowScope::Public, "72026"),
+        ] {
+            let registry = PreparedServingRegistry::default();
+            let mut old = dummy_snapshot(&target("NB"), 1, 1, None);
+            Arc::get_mut(&mut old.eager_mut().foundation)
+                .unwrap()
+                .source_generation
+                .scope = scope;
+            registry.publish_if_unchanged(None, old).unwrap();
+            let selected = TermId::try_from(expiring).unwrap();
+            registry.dirty.lock().unwrap().last_selected_term = Some(selected.clone());
+            let admit = |fallback| {
+                registry
+                    .active_read_within(fallback, StdDuration::ZERO)
+                    .unwrap()
+                    .active_term
+            };
+            assert_eq!(admit(&summer), selected);
+            assert_eq!(admit(&fall), fall);
+            registry.dirty.lock().unwrap().last_selected_term = Some(fall.clone());
+            assert_eq!(
+                admit(&winter),
+                match scope {
+                    RutgersTermWindowScope::Local => &fall,
+                    RutgersTermWindowScope::Public => &winter,
+                }
+                .clone()
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_recheck_only_tracks_target_failures_in_the_active_term() {
+        let active = TermCampusKey::try_new("72026", "NB").unwrap();
+        let other = target("NB");
+        let (registry, first) = published_registry(&active);
+        let (_demand, _finish) = controlled_publications(&registry);
+        let stamp = registry
+            .active_read_within(active.term(), StdDuration::ZERO)
+            .unwrap();
+
+        let isolated = with_target_failures(
+            dummy_snapshot(&active, 7, 8, None),
+            Some(&other),
+            Some(&other),
+        );
+        let second = registry
+            .publish_if_unchanged(Some(&first), isolated)
+            .unwrap();
+        let updated = registry
+            .active_read_within(active.term(), StdDuration::ZERO)
+            .unwrap();
+        assert_eq!(stamp, updated);
+        assert!(registry.active_read_matches(&stamp).unwrap());
+
+        let damaged_fts = with_target_failures(
+            dummy_snapshot(&active, 7, 8, None),
+            Some(&other),
+            Some(&active),
+        );
+        registry
+            .publish_if_unchanged(Some(&second), damaged_fts)
+            .unwrap();
+        assert!(!registry.active_read_matches(&updated).unwrap());
+    }
+
     #[test]
     fn snapshot_within_returns_immediately_when_admission_is_open() {
         let target = target("NB");
@@ -5246,7 +7038,7 @@ mod tests {
         let old = registry
             .publish_if_unchanged(None, initial)
             .expect("publish initial generation");
-        let old_foundation = Arc::clone(&old.foundation);
+        let old_foundation = Arc::clone(&old.eager().unwrap().foundation);
         let old_vector = old
             .open_vector(std::slice::from_ref(&target))
             .expect("old vector");
@@ -5329,7 +7121,10 @@ mod tests {
             new_binding.generation()
         ));
         let new = new_binding.generation();
-        assert!(Arc::ptr_eq(&new.foundation, &old_foundation));
+        assert!(Arc::ptr_eq(
+            &new.eager().unwrap().foundation,
+            &old_foundation
+        ));
         let new_vector = new
             .open_vector(std::slice::from_ref(&target))
             .expect("new vector");
@@ -5891,8 +7686,8 @@ mod tests {
         let before = rebuild();
         Connection::open(&path).unwrap().execute("UPDATE catalog_course_fts SET document = 'repairedtoken' WHERE target_id = '92026/NK'", []).unwrap();
         let repaired = rebuild();
-        let initial_signature = &before.foundation.fts_signature.by_target[&nk];
-        let repaired_signature = &repaired.foundation.fts_signature.by_target[&nk];
+        let initial_signature = &before.eager().unwrap().foundation.fts_signature.by_target[&nk];
+        let repaired_signature = &repaired.eager().unwrap().foundation.fts_signature.by_target[&nk];
         assert_eq!(initial_signature.row_count, repaired_signature.row_count);
         assert_eq!(
             initial_signature.document_bytes,
@@ -5900,41 +7695,45 @@ mod tests {
         );
         assert_ne!(initial_signature.sha256, repaired_signature.sha256);
         for key in [&nb, &nk] {
-            let old = &before.foundation.catalogs[key];
-            let new = &repaired.foundation.catalogs[key];
+            let old = &before.eager().unwrap().foundation.catalogs[key];
+            let new = &repaired.eager().unwrap().foundation.catalogs[key];
             assert!(Arc::ptr_eq(&old.catalog, &new.catalog));
             assert_eq!(Arc::ptr_eq(&old.dictionary, &new.dictionary), key == &nb);
             assert_eq!(
-                before.foundation.fts_signature.by_target[key]
-                    == repaired.foundation.fts_signature.by_target[key],
+                before.eager().unwrap().foundation.fts_signature.by_target[key]
+                    == repaired.eager().unwrap().foundation.fts_signature.by_target[key],
                 key == &nb
             );
         }
         assert!(
-            repaired.foundation.catalogs[&nk]
+            repaired.eager().unwrap().foundation.catalogs[&nk]
                 .dictionary
                 .keyword_fts_values
                 .contains("repairedtoken")
         );
         assert!(!Arc::ptr_eq(
-            &before.foundation.fts,
-            &repaired.foundation.fts
+            &before.eager().unwrap().foundation.fts,
+            &repaired.eager().unwrap().foundation.fts
         ));
         // Both catalogs, NB's dictionary and the term corpus share allocations.
         let shared_catalogs: u64 = before
+            .eager()
+            .unwrap()
             .foundation
             .catalogs
             .values()
             .map(|entry| 4 * entry.catalog_json_bytes + arc_header_bytes())
             .sum();
-        let shared_dictionary =
-            before.foundation.catalogs[&nb].dictionary_estimated_bytes + arc_header_bytes();
-        let shared_term =
-            before.foundation.query_corpora["92026"].index_estimated_bytes() + arc_header_bytes();
+        let shared_dictionary = before.eager().unwrap().foundation.catalogs[&nb]
+            .dictionary_estimated_bytes
+            + arc_header_bytes();
+        let shared_term = before.eager().unwrap().foundation.query_corpora["92026"]
+            .index_estimated_bytes()
+            + arc_header_bytes();
         assert_eq!(
             repaired.replacement_peak(Some(&before)),
-            before.resident_estimated_bytes
-                + repaired.resident_estimated_bytes
+            before.resident_estimated_bytes()
+                + repaired.resident_estimated_bytes()
                 + PREPARED_SQLITE_CACHE_BYTE_BUDGET
                 - shared_catalogs
                 - shared_dictionary
@@ -5945,20 +7744,32 @@ mod tests {
             Ok(1));
         let restamped = rebuild();
         assert_ne!(
-            restamped.foundation.source_generation.targets[&nk].derivation_version,
-            repaired.foundation.source_generation.targets[&nk].derivation_version
+            restamped
+                .eager()
+                .unwrap()
+                .foundation
+                .source_generation
+                .targets[&nk]
+                .derivation_version,
+            repaired
+                .eager()
+                .unwrap()
+                .foundation
+                .source_generation
+                .targets[&nk]
+                .derivation_version
         );
         assert!(Arc::ptr_eq(
-            &restamped.foundation.fts,
-            &repaired.foundation.fts
+            &restamped.eager().unwrap().foundation.fts,
+            &repaired.eager().unwrap().foundation.fts
         ));
         assert!(!Arc::ptr_eq(
-            &restamped.foundation.catalogs[&nk].dictionary,
-            &repaired.foundation.catalogs[&nk].dictionary
+            &restamped.eager().unwrap().foundation.catalogs[&nk].dictionary,
+            &repaired.eager().unwrap().foundation.catalogs[&nk].dictionary
         ));
         assert!(Arc::ptr_eq(
-            &restamped.foundation.catalogs[&nb].dictionary,
-            &repaired.foundation.catalogs[&nb].dictionary
+            &restamped.eager().unwrap().foundation.catalogs[&nb].dictionary,
+            &repaired.eager().unwrap().foundation.catalogs[&nb].dictionary
         ));
         let cancellation = PreparedRebuildCancellation::default();
         let mut rows = 0;
@@ -5982,7 +7793,7 @@ mod tests {
     fn discovery_and_source_strings_count_toward_the_resident_estimate() {
         let key = target("NB");
         let mut snapshot = dummy_snapshot(&key, 1, 1, None);
-        let foundation = Arc::get_mut(&mut snapshot.foundation).unwrap();
+        let foundation = Arc::get_mut(&mut snapshot.eager_mut().foundation).unwrap();
         let measure = |f: &PreparedCatalogFoundation| {
             foundation_metadata_bytes(
                 &f.discovery,
@@ -6032,34 +7843,34 @@ mod tests {
         let key = target("NB");
         let size = 300 * 1024 * 1024;
         let mut first = dummy_snapshot(&key, 1, 1, None);
-        Arc::get_mut(&mut first.foundation)
+        Arc::get_mut(&mut first.eager_mut().foundation)
             .unwrap()
             .resident_estimated_bytes = size;
-        first.resident_estimated_bytes = size;
+        first.eager_mut().resident_estimated_bytes = size;
         let registry = PreparedServingRegistry::default();
         let old = registry.publish_if_unchanged(None, first).unwrap();
         let mut unchanged = dummy_snapshot(&key, 2, 2, None);
-        unchanged.foundation = old.foundation.clone();
-        unchanged.resident_estimated_bytes = size;
+        unchanged.eager_mut().foundation = old.eager().unwrap().foundation.clone();
+        unchanged.eager_mut().resident_estimated_bytes = size;
         assert_eq!(unchanged.replacement_peak(Some(&old)), size);
         let shared = registry
             .publish_if_unchanged(Some(&old), unchanged)
             .unwrap();
         let mut independent = dummy_snapshot(&key, 3, 3, None);
-        Arc::get_mut(&mut independent.foundation)
+        Arc::get_mut(&mut independent.eager_mut().foundation)
             .unwrap()
             .resident_estimated_bytes = size;
-        independent.resident_estimated_bytes = size;
+        independent.eager_mut().resident_estimated_bytes = size;
         let peak = independent.replacement_peak(Some(&shared));
         assert!(peak >= 2 * size);
         let second = registry
             .publish_if_unchanged(Some(&shared), independent)
             .unwrap();
         let mut third = dummy_snapshot(&key, 4, 4, None);
-        Arc::get_mut(&mut third.foundation)
+        Arc::get_mut(&mut third.eager_mut().foundation)
             .unwrap()
             .resident_estimated_bytes = size;
-        third.resident_estimated_bytes = size;
+        third.eager_mut().resident_estimated_bytes = size;
         let third = registry.publish_if_unchanged(Some(&second), third).unwrap();
         let peak = live_resident_peak(
             [
@@ -6075,12 +7886,13 @@ mod tests {
         drop(old);
         drop(second);
         let mut next = dummy_snapshot(&key, 5, 5, None);
-        next.foundation = third.foundation.clone();
-        next.resident_estimated_bytes = size;
+        next.eager_mut().foundation = third.eager().unwrap().foundation.clone();
+        next.eager_mut().resident_estimated_bytes = size;
         let next = registry.publish_if_unchanged(Some(&third), next).unwrap();
         assert_eq!(registry.dirty.lock().unwrap().live_snapshots.len(), 3);
         let mut oversized = dummy_snapshot(&key, 6, 6, None);
-        oversized.resident_estimated_bytes = PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET + 1;
+        oversized.eager_mut().resident_estimated_bytes =
+            PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET + 1;
         assert!(matches!(
             registry.publish_if_unchanged(Some(&next), oversized),
             Err(PreparedServingError::ResidentBudgetExceeded { .. })
@@ -6241,12 +8053,15 @@ mod tests {
         let reissued = registry
             .snapshot_within(StdDuration::from_secs(120))
             .unwrap();
-        let before = &old.foundation.catalogs[&nb];
-        let after = &reissued.foundation.catalogs[&nb];
+        let before = &old.eager().unwrap().foundation.catalogs[&nb];
+        let after = &reissued.eager().unwrap().foundation.catalogs[&nb];
         assert_eq!(after.catalog.provenance.observation_id, trace(20));
         assert_eq!(before.catalog_json_bytes, after.catalog_json_bytes);
         assert!(Arc::ptr_eq(&before.dictionary, &after.dictionary));
-        assert!(Arc::ptr_eq(&old.foundation.fts, &reissued.foundation.fts));
+        assert!(Arc::ptr_eq(
+            &old.eager().unwrap().foundation.fts,
+            &reissued.eager().unwrap().foundation.fts
+        ));
         let check_route = || {
             use crate::{ExtensionRequest, RequestMethod, RouteExtension};
             let request = bcsp_contracts::FilterOptionsRequestV2 {
@@ -6285,7 +8100,7 @@ mod tests {
         let upgraded = registry
             .snapshot_within(StdDuration::from_secs(120))
             .unwrap();
-        let catalog = &upgraded.foundation.catalogs[&nb].catalog;
+        let catalog = &upgraded.eager().unwrap().foundation.catalogs[&nb].catalog;
         assert_eq!(catalog.content_version.get(), 2);
         assert_eq!(catalog.provenance.observation_id, trace(30));
         assert!(catalog.course_variants.iter().any(|v| v.title
@@ -6296,17 +8111,21 @@ mod tests {
             reissued.snapshot.as_ref(),
             upgraded.snapshot.as_ref(),
         ];
-        let shared = &old.foundation.catalogs[&nk];
+        let shared = &old.eager().unwrap().foundation.catalogs[&nk];
         for snapshot in snapshots {
-            let bytes = snapshot.foundation.resident_estimated_bytes;
+            let bytes = snapshot
+                .eager()
+                .unwrap()
+                .foundation
+                .resident_estimated_bytes;
             assert!(bytes > 260 * MIB && bytes <= 512 * MIB, "{bytes}");
             assert!(Arc::ptr_eq(
                 &shared.catalog,
-                &snapshot.foundation.catalogs[&nk].catalog
+                &snapshot.eager().unwrap().foundation.catalogs[&nk].catalog
             ));
         }
         let peak = live_resident_peak(snapshots.into_iter());
-        let total: u64 = snapshots.iter().map(|s| s.resident_estimated_bytes).sum();
+        let total: u64 = snapshots.iter().map(|s| s.resident_estimated_bytes()).sum();
         // NK's Catalog is shared by all three generations. The two distinct
         // FTS indexes can add one extra page cache to the live estimate.
         let shared_catalog_bytes = 4 * shared.catalog_json_bytes;
@@ -6315,9 +8134,17 @@ mod tests {
         assert!(PREPARED_RESIDENT_HIGH_WATERMARK.load(Ordering::Relaxed) >= peak);
         eprintln!(
             "large Catalog foundation bytes: v1={}, republication={}, v2={}, deduplicated peak={peak}",
-            old.foundation.resident_estimated_bytes,
-            reissued.foundation.resident_estimated_bytes,
-            upgraded.foundation.resident_estimated_bytes
+            old.eager().unwrap().foundation.resident_estimated_bytes,
+            reissued
+                .eager()
+                .unwrap()
+                .foundation
+                .resident_estimated_bytes,
+            upgraded
+                .eager()
+                .unwrap()
+                .foundation
+                .resident_estimated_bytes
         );
         worker.shutdown().await;
     }

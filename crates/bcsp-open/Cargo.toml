@@ -10,9 +10,9 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-bcsp-contracts = { version = "=0.2.0", path = "../bcsp-contracts" }
-bcsp-operational-storage = { version = "=0.2.0", path = "../bcsp-operational-storage" }
-bcsp-rutgers-client = { version = "=0.2.0", path = "../bcsp-rutgers-client" }
+bcsp-contracts = { version = "=0.2.1", path = "../bcsp-contracts" }
+bcsp-operational-storage = { version = "=0.2.1", path = "../bcsp-operational-storage" }
+bcsp-rutgers-client = { version = "=0.2.1", path = "../bcsp-rutgers-client" }
 jiff.workspace = true
 thiserror.workspace = true
 time.workspace = true

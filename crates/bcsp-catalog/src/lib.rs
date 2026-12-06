@@ -31,7 +31,9 @@ pub use model::{
 };
 pub use normalize::{NormalizationError, normalize_target, variant_fingerprint_v1};
 pub use projection::{
-    ProjectionError, to_catalog_discovery_response_v1, to_catalog_refresh_checkpoint_v1,
+    ProjectionError, TargetDiscoveryAccumulator, TargetDiscoveryContent, TargetDiscoverySummary,
+    project_occurrence_filter_values, project_section_filter_values, project_variant_filter_values,
+    to_catalog_discovery_response_v1, to_catalog_refresh_checkpoint_v1,
     to_catalog_refresh_observation_v1, to_catalog_refresh_status_v1, to_normalized_catalog_v1,
 };
 pub use rederive::{

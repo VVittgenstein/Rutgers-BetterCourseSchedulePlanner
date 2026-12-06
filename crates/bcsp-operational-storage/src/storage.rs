@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bcsp_contracts::{CourseGroupKey, CourseVariantKey, SectionKey, TermCampusKey, TraceId};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -675,21 +675,12 @@ impl OperationalStorage {
             });
         }
         let snapshot = load_catalog_snapshot(&transaction, target, state.current_content_version)?;
-        if snapshot.counts() != state.counts {
-            return Err(StorageError::InvalidStoredProjection {
-                table: "catalog_targets",
-                field: "entity counts",
-                reason: "do not match published serving rows",
-            });
-        }
+        require_catalog_counts(state.counts, snapshot.counts())?;
         let recomputed_semantic_sha256 = catalog_content_sha256_v1(target, &snapshot)?;
-        if state.accepted_semantic_sha256.as_deref() != Some(recomputed_semantic_sha256.as_str()) {
-            return Err(StorageError::InvalidStoredProjection {
-                table: "catalog_targets",
-                field: "accepted_semantic_hash",
-                reason: "does not match published serving rows",
-            });
-        }
+        require_catalog_hash(
+            state.accepted_semantic_sha256.as_deref(),
+            &recomputed_semantic_sha256,
+        )?;
         let published = PublishedCatalogSnapshot {
             target: target.clone(),
             content_version: state.current_content_version,
@@ -731,18 +722,7 @@ impl OperationalStorage {
 
     /// Returns one target's in-place derivation stamp. Legacy rows use rule version 1.
     pub fn catalog_derivation_version(&self, target: &TermCampusKey) -> StorageResult<u32> {
-        let stamp: Option<i64> = self
-            .connection
-            .prepare_cached(
-                "SELECT derivation_version FROM catalog_derivation_state WHERE target_id = ?1",
-            )?
-            .query_row([target_id(target)], |row| row.get(0))
-            .optional()?;
-        u32::try_from(stamp.unwrap_or(1)).map_err(|_| StorageError::InvalidStoredProjection {
-            table: "catalog_derivation_state",
-            field: "derivation_version",
-            reason: "outside the supported range",
-        })
+        load_derivation_version(&self.connection, target)
     }
 
     /// The derivation version stamped on each target, keyed by target.
@@ -757,12 +737,7 @@ impl OperationalStorage {
         })?;
         rows.map(|row| {
             let (target_id, version) = row?;
-            let version =
-                u32::try_from(version).map_err(|_| StorageError::InvalidStoredProjection {
-                    table: "catalog_derivation_state",
-                    field: "derivation_version",
-                    reason: "is outside the supported range",
-                })?;
+            let version = stored_derivation_version(version)?;
             Ok((target_from_id(&target_id)?, version))
         })
         .collect()
@@ -1549,54 +1524,11 @@ impl OperationalStorage {
         content_version: u64,
         term: &str,
     ) -> StorageResult<bool> {
-        if content_version == 0 || term.is_empty() {
-            return Err(StorageError::InvalidCommand {
-                field: "dynamic_filter_validation",
-                reason: "requires a published content version and nonempty exact term",
-            });
-        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let current_version = transaction
-            .prepare_cached(
-                "SELECT current_content_version FROM catalog_targets WHERE target_id = ?1",
-            )?
-            .query_row([target_id(target)], |row| row.get::<_, i64>(0))
-            .optional()?
-            .map(i64_to_u64)
-            .transpose()?;
-        let Some(current_version) = current_version.filter(|version| *version > 0) else {
-            return Err(StorageError::CatalogTargetNotPublished);
-        };
-        if current_version != content_version {
-            return Err(StorageError::CatalogContentVersionMismatch {
-                requested: content_version,
-                current: current_version,
-            });
-        }
-
-        transaction.execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.catalog_course_fts_vocab
-             USING fts5vocab(main, catalog_course_fts, instance);",
-        )?;
-        let found = transaction
-            .prepare_cached(
-                "SELECT EXISTS(
-                 SELECT 1
-                   FROM temp.catalog_course_fts_vocab AS vocab
-                   JOIN catalog_course_fts AS f ON f.rowid = vocab.doc
-                   JOIN catalog_targets AS t ON t.target_id = f.target_id
-                  WHERE f.target_id = ?1
-                    AND f.content_version = ?2
-                    AND t.current_content_version = ?2
-                    AND lower(vocab.term) = lower(?3)
-             )",
-            )?
-            .query_row(
-                params![target_id(target), u64_to_i64(content_version)?, term],
-                |row| row.get::<_, bool>(0),
-            )?;
+        let found =
+            published_fts_term_exists(&transaction, &target_id(target), content_version, term)?;
         transaction.commit()?;
         Ok(found)
     }
@@ -2021,9 +1953,41 @@ fn load_refresh_observation(
     }))
 }
 
-fn load_target_state(
+fn stored_derivation_version(version: i64) -> StorageResult<u32> {
+    u32::try_from(version)
+        .ok()
+        .filter(|&version| version > 0)
+        .ok_or(StorageError::InvalidStoredProjection {
+            table: "catalog_derivation_state",
+            field: "derivation_version",
+            reason: "is outside the supported range",
+        })
+}
+
+pub(super) fn load_derivation_version(
     connection: &Connection,
     target: &TermCampusKey,
+) -> StorageResult<u32> {
+    let stamp = connection
+        .prepare_cached(
+            "SELECT derivation_version FROM catalog_derivation_state WHERE target_id = ?1",
+        )?
+        .query_row([target_id(target)], |row| row.get(0))
+        .optional()?;
+    stored_derivation_version(stamp.unwrap_or(1))
+}
+
+pub(super) fn load_target_state(
+    connection: &Connection,
+    target: &TermCampusKey,
+) -> StorageResult<Option<TargetState>> {
+    load_target_state_at_version(connection, target, None)
+}
+
+pub(super) fn load_target_state_at_version(
+    connection: &Connection,
+    target: &TermCampusKey,
+    requested: Option<u64>,
 ) -> StorageResult<Option<TargetState>> {
     let row = connection
         .prepare_cached(
@@ -2055,6 +2019,18 @@ fn load_target_state(
     let Some(row) = row else {
         return Ok(None);
     };
+    let current_content_version = i64_to_u64(row.0)?;
+    if let Some(requested) = requested {
+        if current_content_version == 0 {
+            return Err(StorageError::CatalogTargetNotPublished);
+        }
+        if current_content_version != requested {
+            return Err(StorageError::CatalogContentVersionMismatch {
+                requested,
+                current: current_content_version,
+            });
+        }
+    }
     let last_attempt_observation_id =
         parse_optional_stored_trace_id("catalog_targets", "last_attempt_observation_id", row.7)?;
     let last_success_observation_id =
@@ -2098,7 +2074,6 @@ fn load_target_state(
             });
         }
     }
-    let current_content_version = i64_to_u64(row.0)?;
     if let Some(value) = row.2.as_deref() {
         stored_sha256("catalog_targets", "accepted_semantic_hash", value)?;
     }
@@ -2204,7 +2179,83 @@ fn load_target_state(
     }))
 }
 
-fn require_published_version(
+pub(super) fn require_catalog_counts(
+    expected: CatalogCounts,
+    actual: CatalogCounts,
+) -> StorageResult<()> {
+    if expected != actual {
+        return Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "entity counts",
+            reason: "do not match published serving rows",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn require_catalog_hash(accepted: Option<&str>, actual: &str) -> StorageResult<()> {
+    if accepted != Some(actual) {
+        return Err(StorageError::InvalidStoredProjection {
+            table: "catalog_targets",
+            field: "accepted_semantic_hash",
+            reason: "does not match published serving rows",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn require_catalog_version(
+    connection: &Connection,
+    target_id: &str,
+    requested: u64,
+) -> StorageResult<()> {
+    if requested == 0 {
+        return Err(StorageError::InvalidCommand {
+            field: "content_version",
+            reason: "requires a published Catalog",
+        });
+    }
+    let current = crate::open::load_current_catalog_version(connection, target_id)?;
+    if current != requested {
+        return Err(StorageError::CatalogContentVersionMismatch { requested, current });
+    }
+    Ok(())
+}
+
+pub(super) fn published_fts_term_exists(
+    connection: &Connection,
+    target_id: &str,
+    version: u64,
+    term: &str,
+) -> StorageResult<bool> {
+    if version == 0 || term.is_empty() {
+        return Err(StorageError::InvalidCommand {
+            field: "dynamic_filter_validation",
+            reason: "requires a published content version and nonempty exact term",
+        });
+    }
+    require_catalog_version(connection, target_id, version)?;
+    connection.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.catalog_course_fts_vocab
+         USING fts5vocab(main, catalog_course_fts, instance);",
+    )?;
+    // unicode61 folds ASCII in indexed terms. The direct equality enables an fts5vocab term seek.
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS (
+             SELECT 1 FROM temp.catalog_course_fts_vocab AS v
+             JOIN catalog_course_fts AS f ON f.rowid = v.doc
+             WHERE f.target_id = ?1 AND f.content_version = ?2
+               AND v.term = lower(?3)
+               AND lower(v.term) = lower(?3)
+         )",
+        )?
+        .query_row(params![target_id, u64_to_i64(version)?, term], |row| {
+            row.get(0)
+        })?)
+}
+
+pub(super) fn require_published_version(
     entity_kind: &'static str,
     actual: i64,
     expected: u64,
@@ -2215,7 +2266,7 @@ fn require_published_version(
     Ok(())
 }
 
-fn parse_provenance_kind(value: &str) -> StorageResult<ProvenanceEntityKind> {
+pub(super) fn parse_provenance_kind(value: &str) -> StorageResult<ProvenanceEntityKind> {
     match value {
         "COURSE_GROUP" => Ok(ProvenanceEntityKind::CourseGroup),
         "COURSE_VARIANT" => Ok(ProvenanceEntityKind::CourseVariant),
@@ -2243,6 +2294,91 @@ fn stored_wire_token(
         });
     }
     Ok(())
+}
+
+pub(super) fn validate_section_delivery(modality: &str, synchronicity: &str) -> StorageResult<()> {
+    stored_wire_token(
+        "catalog_sections",
+        "delivery_modality",
+        modality,
+        MODALITY_WIRE_VALUES,
+    )?;
+    stored_wire_token(
+        "catalog_sections",
+        "synchronicity",
+        synchronicity,
+        SYNCHRONICITY_WIRE_VALUES,
+    )
+}
+
+pub(super) fn row_text<'a>(row: &'a Row<'_>, column: usize) -> rusqlite::Result<&'a str> {
+    Ok(row.get_ref(column)?.as_str()?)
+}
+
+pub(super) fn optional_row_text<'a>(
+    row: &'a Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<&'a str>> {
+    Ok(row.get_ref(column)?.as_str_or_null()?)
+}
+
+// Both occurrence queries select these fifteen metadata columns in the same order.
+pub(super) fn validate_occurrence_metadata(row: &Row<'_>, version: u64) -> StorageResult<()> {
+    const TABLE: &str = "catalog_occurrences";
+    require_published_version("occurrence", row.get(14)?, version)?;
+    stored_sha256(TABLE, "raw_sha256", row_text(row, 13)?)?;
+    let time_knowledge = row_text(row, 6)?;
+    for (field, value, allowed) in [
+        ("time_knowledge", time_knowledge, TIME_KNOWLEDGE_WIRE_VALUES),
+        ("requiredness", row_text(row, 7)?, REQUIREDNESS_WIRE_VALUES),
+        (
+            "occurrence_kind",
+            row_text(row, 8)?,
+            OCCURRENCE_KIND_WIRE_VALUES,
+        ),
+        ("modality", row_text(row, 9)?, MODALITY_WIRE_VALUES),
+        (
+            "synchronicity",
+            row_text(row, 10)?,
+            SYNCHRONICITY_WIRE_VALUES,
+        ),
+        (
+            "evidence",
+            row_text(row, 11)?,
+            OCCURRENCE_EVIDENCE_WIRE_VALUES,
+        ),
+    ] {
+        stored_wire_token(TABLE, field, value, allowed)?;
+    }
+    validate_safe_code("normalization_reason", row_text(row, 12)?).map_err(|_| {
+        StorageError::InvalidStoredProjection {
+            table: TABLE,
+            field: "normalization_reason",
+            reason: "is not a bounded stable diagnostic code",
+        }
+    })?;
+    u32::try_from(row.get::<_, i64>(2)?).map_err(|_| StorageError::StoredIntegerOutOfRange)?;
+    optional_row_text(row, 3)?;
+    let minute = |column: usize, field| -> StorageResult<Option<u16>> {
+        row.get::<_, Option<i64>>(column)?
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| StorageError::InvalidStoredProjection {
+                table: TABLE,
+                field,
+                reason: "is outside the supported minute range",
+            })
+    };
+    validate_occurrence_time_projection(
+        time_knowledge,
+        minute(4, "start_minute")?,
+        minute(5, "end_minute")?,
+    )
+    .map_err(|_| StorageError::InvalidStoredProjection {
+        table: TABLE,
+        field: "time projection",
+        reason: "is inconsistent with time knowledge",
+    })
 }
 
 pub(crate) fn stored_sha256(
@@ -2370,18 +2506,7 @@ fn load_catalog_snapshot(
             let row = row?;
             require_published_version("section", row.10, content_version)?;
             stored_sha256("catalog_sections", "canonical_sha256", &row.9)?;
-            stored_wire_token(
-                "catalog_sections",
-                "delivery_modality",
-                &row.6,
-                MODALITY_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_sections",
-                "synchronicity",
-                &row.7,
-                SYNCHRONICITY_WIRE_VALUES,
-            )?;
+            validate_section_delivery(&row.6, &row.7)?;
             let group =
                 CourseGroupKey::try_new(target.term().as_str(), target.campus().as_str(), &row.1)?;
             Ok(StoredSection {
@@ -2401,128 +2526,40 @@ fn load_catalog_snapshot(
     let mut occurrence_statement = connection.prepare_cached(
         "SELECT section_index, occurrence_key, ordinal, weekday, start_minute, end_minute,
                 time_knowledge, requiredness, occurrence_kind, modality, synchronicity,
-                evidence, normalization_reason, location, building, room, raw_sha256,
-                canonical_facts_json, content_version
+                evidence, normalization_reason, raw_sha256, content_version,
+                location, building, room, canonical_facts_json
          FROM catalog_occurrences WHERE target_id = ?1
          ORDER BY section_index, occurrence_key",
     )?;
-    let occurrences = occurrence_statement
-        .query_map([&target_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, String>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, Option<String>>(13)?,
-                row.get::<_, Option<String>>(14)?,
-                row.get::<_, Option<String>>(15)?,
-                row.get::<_, String>(16)?,
-                row.get::<_, String>(17)?,
-                row.get::<_, i64>(18)?,
-            ))
-        })?
-        .map(|row| {
-            let row = row?;
-            require_published_version("occurrence", row.18, content_version)?;
-            stored_sha256("catalog_occurrences", "raw_sha256", &row.16)?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "time_knowledge",
-                &row.6,
-                TIME_KNOWLEDGE_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "requiredness",
-                &row.7,
-                REQUIREDNESS_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "occurrence_kind",
-                &row.8,
-                OCCURRENCE_KIND_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "modality",
-                &row.9,
-                MODALITY_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "synchronicity",
-                &row.10,
-                SYNCHRONICITY_WIRE_VALUES,
-            )?;
-            stored_wire_token(
-                "catalog_occurrences",
-                "evidence",
-                &row.11,
-                OCCURRENCE_EVIDENCE_WIRE_VALUES,
-            )?;
-            if validate_safe_code("normalization_reason", &row.12).is_err() {
-                return Err(StorageError::InvalidStoredProjection {
-                    table: "catalog_occurrences",
-                    field: "normalization_reason",
-                    reason: "is not a bounded stable diagnostic code",
-                });
-            }
-            let occurrence = StoredOccurrence {
-                section_key: SectionKey::try_new(
-                    target.term().as_str(),
-                    target.campus().as_str(),
-                    &row.0,
-                )?,
-                occurrence_key: row.1,
-                ordinal: u32::try_from(row.2).map_err(|_| StorageError::StoredIntegerOutOfRange)?,
-                weekday: row.3,
-                start_minute: row.4.map(u16::try_from).transpose().map_err(|_| {
-                    StorageError::InvalidStoredProjection {
-                        table: "catalog_occurrences",
-                        field: "start_minute",
-                        reason: "is outside the supported minute range",
-                    }
-                })?,
-                end_minute: row.5.map(u16::try_from).transpose().map_err(|_| {
-                    StorageError::InvalidStoredProjection {
-                        table: "catalog_occurrences",
-                        field: "end_minute",
-                        reason: "is outside the supported minute range",
-                    }
-                })?,
-                time_knowledge: row.6,
-                requiredness: row.7,
-                occurrence_kind: row.8,
-                modality: row.9,
-                synchronicity: row.10,
-                evidence: row.11,
-                normalization_reason: row.12,
-                location: row.13,
-                building: row.14,
-                room: row.15,
-                raw_sha256: row.16,
-                canonical_facts: serde_json::from_str(&row.17)?,
-            };
-            if validate_occurrence_time_projection(&occurrence).is_err() {
-                return Err(StorageError::InvalidStoredProjection {
-                    table: "catalog_occurrences",
-                    field: "time projection",
-                    reason: "is inconsistent with time knowledge",
-                });
-            }
-            Ok(occurrence)
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
+    let mut rows = occurrence_statement.query([&target_id])?;
+    let mut occurrences = Vec::new();
+    while let Some(row) = rows.next()? {
+        validate_occurrence_metadata(row, content_version)?;
+        occurrences.push(StoredOccurrence {
+            section_key: SectionKey::try_new(
+                target.term().as_str(),
+                target.campus().as_str(),
+                row_text(row, 0)?,
+            )?,
+            occurrence_key: row.get(1)?,
+            ordinal: row.get(2)?,
+            weekday: row.get(3)?,
+            start_minute: row.get(4)?,
+            end_minute: row.get(5)?,
+            time_knowledge: row.get(6)?,
+            requiredness: row.get(7)?,
+            occurrence_kind: row.get(8)?,
+            modality: row.get(9)?,
+            synchronicity: row.get(10)?,
+            evidence: row.get(11)?,
+            normalization_reason: row.get(12)?,
+            raw_sha256: row.get(13)?,
+            location: row.get(15)?,
+            building: row.get(16)?,
+            room: row.get(17)?,
+            canonical_facts: serde_json::from_str(row_text(row, 18)?)?,
+        });
+    }
 
     let mut provenance_statement = connection.prepare_cached(
         "SELECT entity_kind, entity_key, field_name, source_sha256, source_ordinal,
@@ -2569,94 +2606,122 @@ fn load_catalog_snapshot(
     Ok(snapshot)
 }
 
-fn validate_loaded_catalog_ownership(snapshot: &CatalogSnapshot) -> StorageResult<()> {
-    let groups = snapshot
-        .course_groups
-        .iter()
-        .map(|group| group.key.clone())
-        .collect::<BTreeSet<_>>();
-    let variants = snapshot
-        .course_variants
-        .iter()
-        .map(|variant| variant.key.clone())
-        .collect::<BTreeSet<_>>();
-    let sections = snapshot
-        .sections
-        .iter()
-        .map(|section| section.key.clone())
-        .collect::<BTreeSet<_>>();
-    for variant in &snapshot.course_variants {
-        if !groups.contains(variant.key.group()) {
+#[derive(Default)]
+pub(super) struct CatalogEntityKeys {
+    groups: BTreeSet<String>,
+    variants: BTreeSet<String>,
+    sections: BTreeSet<String>,
+    occurrences: BTreeSet<String>,
+}
+
+fn group_entity_key(group: &CourseGroupKey) -> String {
+    format!(
+        "{}/{}/{}",
+        group.term(),
+        group.campus(),
+        group.course_string()
+    )
+}
+
+fn variant_entity_key(variant: &CourseVariantKey) -> String {
+    format!(
+        "{}/{}",
+        group_entity_key(variant.group()),
+        variant.fingerprint()
+    )
+}
+
+impl CatalogEntityKeys {
+    pub(super) fn add_group(&mut self, group: &CourseGroupKey) {
+        self.groups.insert(group_entity_key(group));
+    }
+
+    pub(super) fn add_variant(&mut self, variant: &CourseVariantKey) -> StorageResult<()> {
+        let group = group_entity_key(variant.group());
+        if !self.groups.contains(&group) {
             return Err(StorageError::OrphanedStoredEntity {
                 entity_kind: "course variant",
             });
         }
+        self.variants
+            .insert(format!("{group}/{}", variant.fingerprint()));
+        Ok(())
     }
-    for section in &snapshot.sections {
-        if !variants.contains(&section.variant_key) {
+
+    pub(super) fn add_section(
+        &mut self,
+        section: &SectionKey,
+        variant: &CourseVariantKey,
+    ) -> StorageResult<()> {
+        if !self.variants.contains(&variant_entity_key(variant)) {
             return Err(StorageError::OrphanedStoredEntity {
                 entity_kind: "section",
             });
         }
+        self.sections.insert(section.to_string());
+        Ok(())
     }
-    for occurrence in &snapshot.occurrences {
-        if !sections.contains(&occurrence.section_key) {
+
+    pub(super) fn add_occurrence(
+        &mut self,
+        section: &SectionKey,
+        occurrence: &str,
+    ) -> StorageResult<()> {
+        let section = section.to_string();
+        if !self.sections.contains(&section) {
             return Err(StorageError::OrphanedStoredEntity {
                 entity_kind: "occurrence",
             });
         }
+        self.occurrences.insert(format!("{section}/{occurrence}"));
+        Ok(())
     }
-    let group_entities = snapshot
-        .course_groups
-        .iter()
-        .map(|group| {
-            format!(
-                "{}/{}/{}",
-                group.key.term(),
-                group.key.campus(),
-                group.key.course_string()
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    let variant_entities = snapshot
-        .course_variants
-        .iter()
-        .map(|variant| {
-            format!(
-                "{}/{}/{}/{}",
-                variant.key.group().term(),
-                variant.key.group().campus(),
-                variant.key.group().course_string(),
-                variant.key.fingerprint()
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    let section_entities = snapshot
-        .sections
-        .iter()
-        .map(|section| section.key.to_string())
-        .collect::<BTreeSet<_>>();
-    let occurrence_entities = snapshot
-        .occurrences
-        .iter()
-        .map(|occurrence| format!("{}/{}", occurrence.section_key, occurrence.occurrence_key))
-        .collect::<BTreeSet<_>>();
-    for provenance in &snapshot.provenance {
-        let owned = match provenance.entity_kind {
-            ProvenanceEntityKind::CourseGroup => group_entities.contains(&provenance.entity_key),
-            ProvenanceEntityKind::CourseVariant => {
-                variant_entities.contains(&provenance.entity_key)
-            }
-            ProvenanceEntityKind::Section => section_entities.contains(&provenance.entity_key),
-            ProvenanceEntityKind::Occurrence => {
-                occurrence_entities.contains(&provenance.entity_key)
-            }
+
+    pub(super) fn require_provenance_owner(
+        &self,
+        kind: ProvenanceEntityKind,
+        key: &str,
+    ) -> StorageResult<()> {
+        let owners = match kind {
+            ProvenanceEntityKind::CourseGroup => &self.groups,
+            ProvenanceEntityKind::CourseVariant => &self.variants,
+            ProvenanceEntityKind::Section => &self.sections,
+            ProvenanceEntityKind::Occurrence => &self.occurrences,
         };
-        if !owned {
+        if !owners.contains(key) {
             return Err(StorageError::OrphanedStoredEntity {
                 entity_kind: "provenance",
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn counts(&self) -> CatalogCounts {
+        CatalogCounts {
+            course_groups: self.groups.len() as u64,
+            course_variants: self.variants.len() as u64,
+            sections: self.sections.len() as u64,
+            occurrences: self.occurrences.len() as u64,
+        }
+    }
+}
+
+fn validate_loaded_catalog_ownership(snapshot: &CatalogSnapshot) -> StorageResult<()> {
+    let mut keys = CatalogEntityKeys::default();
+    for group in &snapshot.course_groups {
+        keys.add_group(&group.key);
+    }
+    for variant in &snapshot.course_variants {
+        keys.add_variant(&variant.key)?;
+    }
+    for section in &snapshot.sections {
+        keys.add_section(&section.key, &section.variant_key)?;
+    }
+    for occurrence in &snapshot.occurrences {
+        keys.add_occurrence(&occurrence.section_key, &occurrence.occurrence_key)?;
+    }
+    for provenance in &snapshot.provenance {
+        keys.require_provenance_owner(provenance.entity_kind, &provenance.entity_key)?;
     }
     Ok(())
 }
@@ -2700,59 +2765,82 @@ pub fn catalog_content_sha256_v1(
     target: &TermCampusKey,
     snapshot: &CatalogSnapshot,
 ) -> StorageResult<String> {
+    catalog_rows_sha256_v1(
+        target,
+        snapshot.course_groups.iter().map(|group| &group.key),
+        snapshot
+            .course_variants
+            .iter()
+            .map(|variant| (&variant.key, variant.canonical_sha256.as_str())),
+        snapshot.sections.iter().map(|section| {
+            (
+                &section.variant_key,
+                &section.key,
+                section.canonical_sha256.as_str(),
+            )
+        }),
+    )
+}
+
+pub(super) fn catalog_rows_sha256_v1<'a>(
+    target: &TermCampusKey,
+    groups: impl Iterator<Item = &'a CourseGroupKey>,
+    variants: impl Iterator<Item = (&'a CourseVariantKey, &'a str)>,
+    sections: impl Iterator<Item = (&'a CourseVariantKey, &'a SectionKey, &'a str)>,
+) -> StorageResult<String> {
     let mut variants_by_group = BTreeMap::new();
-    for variant in &snapshot.course_variants {
+    for (variant, hash) in variants {
         variants_by_group
-            .entry(variant.key.group().clone())
+            .entry(variant.group())
             .or_insert_with(Vec::new)
-            .push(variant);
+            .push((variant, hash));
     }
     for variants in variants_by_group.values_mut() {
-        variants.sort_by(|left, right| left.key.cmp(&right.key));
+        variants.sort_by_key(|(key, _)| *key);
     }
     let mut sections_by_variant = BTreeMap::new();
-    for section in &snapshot.sections {
+    for (variant, section, hash) in sections {
         sections_by_variant
-            .entry(section.variant_key.clone())
+            .entry(variant)
             .or_insert_with(Vec::new)
-            .push(section);
+            .push((section, hash));
     }
     for sections in sections_by_variant.values_mut() {
-        sections.sort_by(|left, right| left.key.cmp(&right.key));
+        sections.sort_by_key(|(key, _)| *key);
     }
 
-    let mut group_rows = snapshot.course_groups.iter().collect::<Vec<_>>();
-    group_rows.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut group_rows = groups.collect::<Vec<_>>();
+    group_rows.sort();
     let groups = group_rows
         .into_iter()
         .map(|group| {
             let variants = variants_by_group
-                .get(&group.key)
+                .get(group)
                 .into_iter()
                 .flatten()
-                .map(|variant| {
+                .map(|(variant, variant_hash)| {
                     let sections = sections_by_variant
-                        .get(&variant.key)
+                        .get(variant)
                         .into_iter()
                         .flatten()
-                        .map(|section| {
+                        .map(|(section, section_hash)| {
                             serde_json::json!({
-                                "term": section.key.term().as_str(),
-                                "campus": section.key.campus().as_str(),
-                                "index": section.key.index().as_str(),
-                                "semanticHash": section.canonical_sha256,
+                                "term": section.term().as_str(),
+                                "campus": section.campus().as_str(),
+                                "index": section.index().as_str(),
+                                "semanticHash": section_hash,
                             })
                         })
                         .collect::<Vec<_>>();
                     serde_json::json!({
-                        "fingerprint": variant.key.fingerprint().as_str(),
-                        "canonicalHash": variant.canonical_sha256,
+                        "fingerprint": variant.fingerprint().as_str(),
+                        "canonicalHash": variant_hash,
                         "sections": sections,
                     })
                 })
                 .collect::<Vec<_>>();
             serde_json::json!({
-                "courseString": group.key.course_string().as_str(),
+                "courseString": group.course_string().as_str(),
                 "variants": variants,
             })
         })
@@ -2813,12 +2901,12 @@ fn validate_wire_token(field: &'static str, value: &str, allowed: &[&str]) -> St
     Ok(())
 }
 
-fn validate_occurrence_time_projection(occurrence: &crate::StoredOccurrence) -> StorageResult<()> {
-    match (
-        occurrence.time_knowledge.as_str(),
-        occurrence.start_minute,
-        occurrence.end_minute,
-    ) {
+fn validate_occurrence_time_projection(
+    time_knowledge: &str,
+    start_minute: Option<u16>,
+    end_minute: Option<u16>,
+) -> StorageResult<()> {
+    match (time_knowledge, start_minute, end_minute) {
         ("KNOWN", Some(start), Some(end)) if start < 1_440 && end <= 1_440 && end > start => Ok(()),
         ("KNOWN", _, _) => Err(StorageError::InvalidCommand {
             field: "occurrence.time_knowledge",
@@ -2967,7 +3055,11 @@ fn canonicalize_and_validate_snapshot(
             &occurrence.synchronicity,
             SYNCHRONICITY_WIRE_VALUES,
         )?;
-        validate_occurrence_time_projection(occurrence)?;
+        validate_occurrence_time_projection(
+            &occurrence.time_knowledge,
+            occurrence.start_minute,
+            occurrence.end_minute,
+        )?;
         serde_json::to_string(&occurrence.canonical_facts)?;
         let key = (
             occurrence.section_key.clone(),
@@ -3880,7 +3972,7 @@ fn recover_interrupted_refreshes(connection: &mut Connection) -> StorageResult<(
     Ok(())
 }
 
-fn target_id(target: &TermCampusKey) -> String {
+pub(super) fn target_id(target: &TermCampusKey) -> String {
     format!("{}/{}", target.term(), target.campus())
 }
 

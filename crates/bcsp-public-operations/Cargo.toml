@@ -10,7 +10,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-bcsp-operational-storage = { version = "=0.2.0", path = "../bcsp-operational-storage" }
+bcsp-operational-storage = { version = "=0.2.1", path = "../bcsp-operational-storage" }
 thiserror.workspace = true
 
 [dev-dependencies]

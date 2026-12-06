@@ -52,6 +52,8 @@ use bcsp_rutgers_client::{SourceProvenance, decode_catalog_payload};
 use bcsp_watch::WatchStartAdmission;
 
 mod support;
+#[path = "support/term_compatibility.rs"]
+mod term_compatibility;
 
 use rusqlite::{Connection, TransactionBehavior};
 use support::{FaultOwner, OwnerFaults, seed_ready_query_scope};
@@ -785,13 +787,11 @@ fn publish_fixture_open_attempt(
     storage: &mut OperationalStorage,
     target: &TermCampusKey,
     ordinal: u64,
+    catalog_version: u64,
+    now: OffsetDateTime,
 ) {
-    let completed = (OffsetDateTime::now_utc() - time::Duration::seconds(1))
-        .format(&Rfc3339)
-        .unwrap();
-    let started = (OffsetDateTime::now_utc() - time::Duration::seconds(2))
-        .format(&Rfc3339)
-        .unwrap();
+    let completed = (now - time::Duration::seconds(1)).format(&Rfc3339).unwrap();
+    let started = now - time::Duration::seconds(2);
     let section = SectionKey::try_new(
         target.term().as_str(),
         support::FIXTURE_CAMPUS,
@@ -803,9 +803,9 @@ fn publish_fixture_open_attempt(
             attempt_id: trace(0x900 + ordinal),
             run_id: trace(0x950 + ordinal),
             target: target.clone(),
-            captured_catalog_content_version: 1,
-            rutgers_day: "2026-07-17".to_owned(),
-            started_at: started,
+            captured_catalog_content_version: catalog_version,
+            rutgers_day: bcsp_open::rutgers_day_at(started).unwrap(),
+            started_at: started.format(&Rfc3339).unwrap(),
             lane: OpenRequestLane::ActiveWatch,
             requested_interval_seconds: Some(30),
             effective_interval_seconds: Some(10),
@@ -888,7 +888,7 @@ async fn bootstrap_during_committed_open_ticket_waits_instead_of_returning_500()
     let barrier = demand.begin_open_publication(target.clone()).unwrap();
     {
         let mut storage = refresh_storage.lock().unwrap();
-        publish_fixture_open_attempt(&mut storage, &target, 1);
+        publish_fixture_open_attempt(&mut storage, &target, 1, 1, prepared.core().now());
     }
     // Park the worker on its storage lock so the Committed phase lasts
     // exactly as long as this test wants it to.
@@ -3953,7 +3953,13 @@ async fn the_first_page_load_leaves_no_connection_pinning_the_wal() {
     // prepared-serving rebuild). The bug is a reader that never ends, so the
     // proof polls: a transient reader lets a later checkpoint finish, a
     // pinned one never does.
-    let probe = PersonalStateStore::open(&database_path).unwrap();
+    assert_passive_wal_backfill(&database_path).await;
+    drop(page);
+    running.shutdown().await.unwrap();
+}
+
+async fn assert_passive_wal_backfill(database_path: &Path) {
+    let probe = PersonalStateStore::open(database_path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let report = loop {
         // The refresh runtime's own maintenance may be checkpointing at
@@ -3962,7 +3968,9 @@ async fn the_first_page_load_leaves_no_connection_pinning_the_wal() {
         let attempt = probe.checkpoint_wal(bcsp_local_user_state::WalCheckpointMode::Passive);
         let timed_out = Instant::now() >= deadline;
         match attempt {
-            Ok(report) if report.busy == 0 && report.is_complete() => break report,
+            Ok(report) if report.busy == 0 && report.log_frames > 0 && report.is_complete() => {
+                break report;
+            }
             Ok(report) if timed_out => break report,
             Ok(_) => {}
             Err(error) if timed_out => panic!("the checkpoint kept failing: {error}"),
@@ -3982,9 +3990,7 @@ async fn the_first_page_load_leaves_no_connection_pinning_the_wal() {
         report.is_complete(),
         "a runtime-owned connection is pinning the WAL read mark: {report:?}",
     );
-    drop(probe);
-    drop(page);
-    running.shutdown().await.unwrap();
+    assert_eq!(report.checkpointed_frames, report.log_frames);
 }
 
 fn open_observation_for(section: &SectionKey) -> bcsp_contracts::OpenObservationV1 {
@@ -4015,10 +4021,26 @@ fn open_observation_for(section: &SectionKey) -> bcsp_contracts::OpenObservation
 }
 
 fn request(authority: &str, request_line: &str, origin: &str, nonce: &str, body: &str) -> String {
+    request_with_timeout(
+        authority,
+        request_line,
+        origin,
+        nonce,
+        body,
+        Duration::from_secs(5),
+    )
+}
+
+fn request_with_timeout(
+    authority: &str,
+    request_line: &str,
+    origin: &str,
+    nonce: &str,
+    body: &str,
+    timeout: Duration,
+) -> String {
     let mut stream = TcpStream::connect(authority).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     write!(
         stream,
         "{request_line} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nx-bcsp-session: {nonce}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

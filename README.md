@@ -17,10 +17,10 @@ one shared React frontend:
 
 Published packages are available from
 [GitHub Releases](https://github.com/VVittgenstein/Rutgers-BetterCourseSchedulePlanner/releases).
-Version `0.2.0` uses these two assets:
+Version `0.2.1` uses these two assets:
 
-- `rbcsp-windows-x86_64-0.2.0.zip`
-- `rbcsp-linux-x86_64-0.2.0.tar.gz`
+- `rbcsp-windows-x86_64-0.2.1.zip`
+- `rbcsp-linux-x86_64-0.2.1.tar.gz`
 
 Windows users can extract the archive and run `Start-RBCSP.bat`. The Linux
 archive includes deployment configuration and an operator runbook.

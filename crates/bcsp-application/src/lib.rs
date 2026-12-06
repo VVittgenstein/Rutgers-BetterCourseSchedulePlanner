@@ -16,6 +16,7 @@ mod refresh_maintenance;
 mod refresh_runtime;
 mod runtime_core;
 mod rutgers_refresh_upstream;
+mod scope_validation;
 mod service_status;
 mod target_refresh_demand;
 mod watch_socket;
@@ -44,12 +45,12 @@ pub use official_refresh_runtime::{
     DISCOVERY_RETRY_INTERVAL, OfficialRefreshRuntime, OfficialRefreshRuntimeBuildError,
 };
 pub use prepared_serving::{
-    PREPARED_REQUEST_ADMISSION_WAIT, PreparedCatalogVectorEntry, PreparedOpenOverlay,
-    PreparedOpenPublicationBarrier, PreparedOpenVectorEntry, PreparedServingBinding,
-    PreparedServingError, PreparedServingRebuildDemand, PreparedServingRebuildRuntime,
-    PreparedServingRegistry, PreparedServingSnapshot, build_prepared_serving_snapshot,
-    rebuild_prepared_open_from_access, rebuild_prepared_open_overlay,
-    rebuild_prepared_serving_from_access,
+    ActiveReadStamp, PREPARED_REQUEST_ADMISSION_WAIT, PreparedCatalogVectorEntry,
+    PreparedOpenOverlay, PreparedOpenPublicationBarrier, PreparedOpenVectorEntry,
+    PreparedResidencyMetrics, PreparedServingBinding, PreparedServingError,
+    PreparedServingRebuildDemand, PreparedServingRebuildRuntime, PreparedServingRegistry,
+    PreparedServingSnapshot, build_prepared_serving_snapshot, rebuild_prepared_open_from_access,
+    rebuild_prepared_open_overlay, rebuild_prepared_serving_from_access,
 };
 pub use product_routes::{
     PRODUCT_CATALOG_DISCOVERY_PATH, PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH,
@@ -88,6 +89,7 @@ pub use runtime_core::{
 pub use rutgers_refresh_upstream::{
     RutgersRefreshUpstream, RutgersRefreshUpstreamBuildError, SelectorTargetMembership,
 };
+pub use scope_validation::{FilterScopeCheck, check_filter_scopes};
 pub use service_status::{
     ServiceActivitySnapshot, ServiceStatusRegistry, ServiceStatusRegistryError,
 };

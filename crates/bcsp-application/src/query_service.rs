@@ -92,6 +92,7 @@ pub enum SharedQueryError {
 pub struct PreparedQueryService<'snapshot> {
     snapshot: &'snapshot PreparedServingSnapshot,
     forced_open_unavailable: Option<&'snapshot BTreeSet<TermCampusKey>>,
+    directory_targets: Option<&'snapshot BTreeSet<TermCampusKey>>,
 }
 
 struct PreparedSearchContext {
@@ -104,6 +105,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
         Self {
             snapshot,
             forced_open_unavailable: None,
+            directory_targets: None,
         }
     }
 
@@ -114,11 +116,16 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
         Self {
             snapshot,
             forced_open_unavailable: Some(targets),
+            directory_targets: None,
         }
     }
 
     pub fn from_binding(binding: &'snapshot PreparedServingBinding) -> Self {
-        Self::with_forced_open_unavailable(binding, binding.forced_open_unavailable())
+        Self {
+            snapshot: binding,
+            forced_open_unavailable: Some(binding.forced_open_unavailable()),
+            directory_targets: Some(&binding.recovery_targets),
+        }
     }
 
     pub fn course_search(
@@ -129,7 +136,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
     ) -> Result<CourseQueryResponseV1, SharedQueryError> {
         let PreparedSearchContext { targets, text_hits } =
             self.prepare_search(targets, request.filters.values())?;
-        trace_prepared_vectors(self.snapshot, &targets, true)?;
+        trace_prepared_vectors(self.snapshot, &targets, true, None)?;
         self.query_engine(&targets, now)?
             .course_search(request, text_hits.as_ref())
             .map_err(query_error)
@@ -143,7 +150,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
     ) -> Result<SectionQueryResponseV1, SharedQueryError> {
         let PreparedSearchContext { targets, text_hits } =
             self.prepare_search(targets, request.filters.values())?;
-        trace_prepared_vectors(self.snapshot, &targets, true)?;
+        trace_prepared_vectors(self.snapshot, &targets, true, None)?;
         self.query_engine(&targets, now)?
             .section_search(request, text_hits.as_ref())
             .map_err(query_error)
@@ -156,7 +163,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
         now: OffsetDateTime,
     ) -> Result<CourseDetailResponseV1, SharedQueryError> {
         let targets = validate_detail_targets(targets, &request.key.target())?;
-        trace_prepared_vectors(self.snapshot, &targets, true)?;
+        trace_prepared_vectors(self.snapshot, &targets, true, None)?;
         self.query_engine(&targets, now)?
             .course_detail(request)
             .map_err(query_error)
@@ -169,7 +176,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
         now: OffsetDateTime,
     ) -> Result<SectionDetailResponseV1, SharedQueryError> {
         let targets = validate_detail_targets(targets, &request.key.target())?;
-        trace_prepared_vectors(self.snapshot, &targets, true)?;
+        trace_prepared_vectors(self.snapshot, &targets, true, None)?;
         self.query_engine(&targets, now)?
             .section_detail(request)
             .map_err(query_error)
@@ -196,7 +203,7 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
             .map_err(prepared_error)?;
         let truncated = options.len() > requested_limit;
         options.truncate(requested_limit);
-        trace_prepared_vectors(self.snapshot, &targets, false)?;
+        trace_prepared_vectors(self.snapshot, &targets, false, None)?;
         Ok(FilterOptionsResponseV2 {
             contract_version: QUERY_CONTRACT_VERSION,
             field: request.field,
@@ -218,12 +225,29 @@ impl<'snapshot> PreparedQueryService<'snapshot> {
         filters: &NormalizedFilterValuesV1,
     ) -> Result<DynamicFilterValidationResponseV3, SharedQueryError> {
         let targets = validate_search_targets(targets, filters)?;
+        if self.snapshot.requested_term_policy()
+            && !crate::prepared_serving::has_dynamic_values(filters)
+        {
+            let versions =
+                trace_prepared_vectors(self.snapshot, &targets, false, self.directory_targets)?;
+            return Ok(DynamicFilterValidationResponseV3 {
+                contract_version: QUERY_CONTRACT_VERSION,
+                target_versions: versions
+                    .into_iter()
+                    .map(|v| FilterOptionTargetVersionV2 {
+                        target: v.target,
+                        content_version: v.content_version,
+                    })
+                    .collect(),
+                invalid_values: Vec::new(),
+            });
+        }
         let catalogs = self.snapshot.catalogs(&targets).map_err(prepared_error)?;
         let invalid_values = self
             .snapshot
             .invalid_dynamic_filter_values(&targets, filters)
             .map_err(prepared_error)?;
-        trace_prepared_vectors(self.snapshot, &targets, false)?;
+        trace_prepared_vectors(self.snapshot, &targets, false, None)?;
         Ok(DynamicFilterValidationResponseV3 {
             contract_version: QUERY_CONTRACT_VERSION,
             target_versions: catalogs
@@ -293,9 +317,12 @@ fn trace_prepared_vectors(
     snapshot: &PreparedServingSnapshot,
     targets: &[TermCampusKey],
     include_open: bool,
-) -> Result<(), SharedQueryError> {
+    directory_targets: Option<&BTreeSet<TermCampusKey>>,
+) -> Result<Vec<crate::prepared_serving::PreparedCatalogVectorEntry>, SharedQueryError> {
     let bind_started = Instant::now();
-    let catalog_vector = snapshot.catalog_vector(targets).map_err(prepared_error)?;
+    let catalog_vector = snapshot
+        .admitted_catalog_vector(targets, directory_targets)
+        .map_err(prepared_error)?;
     if include_open {
         let open_vector = snapshot.open_vector(targets).map_err(prepared_error)?;
         tracing::debug!(
@@ -313,7 +340,7 @@ fn trace_prepared_vectors(
             catalog_vector = ?catalog_vector,
         );
     }
-    Ok(())
+    Ok(catalog_vector)
 }
 
 fn prepared_error(source: PreparedServingError) -> SharedQueryError {
@@ -1765,6 +1792,27 @@ mod tests {
             bcsp_contracts::ServiceRuntimeV1::Local,
         )
         .expect("prepared snapshot");
+        let registry =
+            crate::PreparedServingRegistry::for_runtime(bcsp_contracts::ServiceRuntimeV1::Local);
+        registry.publish_if_unchanged(None, snapshot).unwrap();
+        let access = Arc::new(std::sync::Mutex::new(storage));
+        let snapshot = registry
+            .bind_requested(
+                &access,
+                &runtime,
+                &open_runtime,
+                registry.snapshot().unwrap(),
+                std::slice::from_ref(&nb),
+                crate::prepared_serving::PreparedRead::Catalog,
+                StdDuration::ZERO,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot.resident_term(),
+            Some(&TermId::try_from("92026").unwrap())
+        );
+        let mut storage = access.lock().unwrap();
         let prepared = PreparedQueryService::new(&snapshot);
 
         for (query, should_match) in [("Α", false), ("α", true)] {
