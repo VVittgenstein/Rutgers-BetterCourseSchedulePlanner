@@ -5,6 +5,7 @@ pub use summary::{
     project_occurrence_filter_values, project_section_filter_values, project_variant_filter_values,
 };
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcsp_contracts::{
@@ -63,6 +64,16 @@ pub enum ProjectionError {
 pub fn to_catalog_discovery_response_v1(
     published: &PublishedDiscoverySnapshot,
     catalogs: &[PublishedCatalogSnapshot],
+    projected_at: OffsetDateTime,
+) -> Result<CatalogDiscoveryResponseV1, ProjectionError> {
+    to_catalog_discovery_from_snapshots_v1(published, catalogs, projected_at)
+}
+
+/// Discovery reads variants and publication evidence independently of the
+/// representation of section and occurrence documents.
+pub fn to_catalog_discovery_from_snapshots_v1<F>(
+    published: &PublishedDiscoverySnapshot,
+    catalogs: &[PublishedCatalogSnapshot<F>],
     projected_at: OffsetDateTime,
 ) -> Result<CatalogDiscoveryResponseV1, ProjectionError> {
     validate_discovery_state(&published.state)?;
@@ -253,9 +264,9 @@ pub fn to_catalog_discovery_response_v1(
     })
 }
 
-fn merge_catalog_summaries(
+fn merge_catalog_summaries<F>(
     subjects: &mut BTreeMap<(TermCampusKey, CatalogSubjectCode), CatalogSubjectV1>,
-    catalogs: &[PublishedCatalogSnapshot],
+    catalogs: &[PublishedCatalogSnapshot<F>],
     selectable_targets: &BTreeSet<TermCampusKey>,
 ) -> Result<Vec<CatalogCoreCodeDictionaryV1>, ProjectionError> {
     let mut catalogs_by_target = BTreeMap::new();
@@ -300,8 +311,93 @@ fn merge_catalog_summaries(
     Ok(dictionaries)
 }
 
-pub fn to_normalized_catalog_v1(
-    published: &PublishedCatalogSnapshot,
+/// A full catalog read owns decoded facts. Prepared reads decode a single
+/// section or occurrence at a time with the same validation rules.
+pub trait CatalogRowFacts {
+    fn decode_row(&self) -> Result<Cow<'_, Value>, ProjectionError>;
+}
+
+impl CatalogRowFacts for Value {
+    fn decode_row(&self) -> Result<Cow<'_, Value>, ProjectionError> {
+        Ok(Cow::Borrowed(self))
+    }
+}
+
+impl CatalogRowFacts for String {
+    fn decode_row(&self) -> Result<Cow<'_, Value>, ProjectionError> {
+        serde_json::from_str(self)
+            .map(Cow::Owned)
+            .map_err(|e| invalid("catalog.canonicalFacts", e.to_string()))
+    }
+}
+
+/// Validate a deferred storage read when there is no room for a normalized catalog.
+/// The storage queries order variants by group and occurrences by section. Keep
+/// only one parent's children and release each projected row immediately.
+pub fn validate_stored_catalog_projection<E: From<ProjectionError>>(
+    published: &PublishedCatalogSnapshot<String>,
+    checkpoint: impl Fn() -> Result<(), E>,
+) -> Result<(), E> {
+    checkpoint()?;
+    validate_catalog_publication(published)?;
+    content_version("catalog.contentVersion", published.content_version)?;
+    let rows = &published.snapshot;
+    if !rows.course_groups.is_sorted_by(|a, b| a.key < b.key)
+        || !rows.course_variants.is_sorted_by(|a, b| a.key < b.key)
+        || !rows.sections.is_sorted_by(|a, b| a.key < b.key)
+    {
+        return Err(invalid("catalog", "duplicate or unordered stored key").into());
+    }
+
+    let mut variants = rows.course_variants.iter().peekable();
+    for group in &rows.course_groups {
+        checkpoint()?;
+        if group.key.target() != published.target {
+            return Err(invalid("catalog.courseGroups", "group target mismatch").into());
+        }
+        let mut keys = Vec::new();
+        while let Some(variant) = variants.next_if(|v| v.key.group() == &group.key) {
+            checkpoint()?;
+            // Section keys are output only. Check their ownership below.
+            project_variant(variant, Vec::new())?;
+            keys.push(variant.key.clone());
+        }
+        validate_group_facts(group, &keys)?;
+    }
+    if variants.next().is_some() {
+        return Err(invalid("catalog.courseVariants", "orphaned variant").into());
+    }
+
+    let mut occurrences = rows.occurrences.iter().peekable();
+    for section in &rows.sections {
+        checkpoint()?;
+        if section.key.target() != published.target
+            || rows
+                .course_variants
+                .binary_search_by(|v| v.key.cmp(&section.variant_key))
+                .is_err()
+        {
+            return Err(invalid("catalog.sections", "section target mismatch or orphan").into());
+        }
+        let mut meetings = Vec::new();
+        while let Some(row) = occurrences.next_if(|o| o.section_key == section.key) {
+            meetings.push(row);
+        }
+        // The section projector checks the count and requires every source ordinal.
+        project_section(section, &meetings)?;
+        for row in meetings {
+            checkpoint()?;
+            project_occurrence(row)?;
+        }
+    }
+    if occurrences.next().is_some() {
+        return Err(invalid("catalog.occurrences", "orphaned occurrence").into());
+    }
+    Ok(())
+}
+
+pub fn to_normalized_catalog_v1<F: CatalogRowFacts>(
+    published: &PublishedCatalogSnapshot<F>,
 ) -> Result<NormalizedCatalogV1, ProjectionError> {
     validate_catalog_publication(published)?;
     let target = &published.target;
@@ -783,25 +879,24 @@ fn project_variant(
     })
 }
 
-fn project_section(
-    stored: &StoredSection,
-    occurrences: &[&StoredOccurrence],
+fn project_section<F: CatalogRowFacts>(
+    stored: &StoredSection<F>,
+    occurrences: &[&StoredOccurrence<F>],
 ) -> Result<NormalizedSectionV1, ProjectionError> {
-    let raw: RawCatalogSection =
-        decode_facts("catalog.section.canonicalFacts", &stored.canonical_facts)?;
+    let facts = stored.canonical_facts.decode_row()?;
+    let raw: RawCatalogSection = decode_facts("catalog.section.canonicalFacts", &facts)?;
     if raw.index.value().map(String::as_str) != Some(stored.key.index().as_str()) {
         return Err(invalid(
             "catalog.section.index",
             "canonical identity does not match the stored key",
         ));
     }
-    let semantic_hash =
-        canonical_section_semantic_hash_v1(&stored.canonical_facts).map_err(|error| {
-            invalid(
-                "catalog.section.canonicalSha256",
-                format!("cannot hash canonical facts: {error}"),
-            )
-        })?;
+    let semantic_hash = canonical_section_semantic_hash_v1(&facts).map_err(|error| {
+        invalid(
+            "catalog.section.canonicalSha256",
+            format!("cannot hash canonical facts: {error}"),
+        )
+    })?;
     if semantic_hash.as_str() != stored.canonical_sha256 {
         return Err(invalid(
             "catalog.section.canonicalSha256",
@@ -857,7 +952,7 @@ fn project_section(
             "canonical occurrence count does not match stored rows",
         ));
     }
-    let canonical_meetings = match stored.canonical_facts.get("meetingTimes") {
+    let canonical_meetings = match facts.get("meetingTimes") {
         Some(Value::Array(values)) => values.as_slice(),
         None | Some(Value::Null) | Some(Value::Object(_)) if occurrences.is_empty() => &[],
         _ => {
@@ -883,7 +978,9 @@ fn project_section(
                     "canonical occurrence has no stored row",
                 )
             })?;
-        if canonical_meetings.get(expected.source_ordinal) != Some(&actual.canonical_facts) {
+        if canonical_meetings.get(expected.source_ordinal)
+            != Some(actual.canonical_facts.decode_row()?.as_ref())
+        {
             return Err(invalid(
                 "catalog.section.meetingTimes",
                 "stored occurrence facts differ from their section source",
@@ -971,11 +1068,11 @@ fn project_section(
     })
 }
 
-fn project_occurrence(
-    stored: &StoredOccurrence,
+fn project_occurrence<F: CatalogRowFacts>(
+    stored: &StoredOccurrence<F>,
 ) -> Result<NormalizedOccurrenceV1, ProjectionError> {
-    let raw: RawMeeting =
-        decode_facts("catalog.occurrence.canonicalFacts", &stored.canonical_facts)?;
+    let facts = stored.canonical_facts.decode_row()?;
+    let raw: RawMeeting = decode_facts("catalog.occurrence.canonicalFacts", &facts)?;
     let normalized = normalize_occurrence(
         &raw,
         usize::try_from(stored.ordinal).map_err(|_| {
@@ -991,7 +1088,7 @@ fn project_occurrence(
             format!("cannot normalize canonical facts: {error}"),
         )
     })?;
-    let raw_hash = canonical_occurrence_hash_v1(&stored.canonical_facts).map_err(|error| {
+    let raw_hash = canonical_occurrence_hash_v1(&facts).map_err(|error| {
         invalid(
             "catalog.occurrence.rawSha256",
             format!("cannot hash canonical facts: {error}"),
@@ -1104,8 +1201,8 @@ fn validate_group_facts(
     Ok(())
 }
 
-fn validate_catalog_publication(
-    published: &PublishedCatalogSnapshot,
+fn validate_catalog_publication<F>(
+    published: &PublishedCatalogSnapshot<F>,
 ) -> Result<(), ProjectionError> {
     let publication = &published.publication;
     validate_publication_identity(publication, &published.target, published.content_version)?;

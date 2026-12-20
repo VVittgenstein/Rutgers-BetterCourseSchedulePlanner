@@ -58,7 +58,7 @@ describe('notification events and reasons', () => {
     SECTION_NOT_FOUND: ['This Section could not be found.', '找不到此课节。'],
     TARGET_UNAVAILABLE: ['Data for this term and campus is unavailable.', '此学期与校区的数据暂不可用。'],
     UNSUPPORTED_TARGET: ['This campus is no longer supported for watching.', '此校区已不支持监看。'],
-    TERM_OUT_OF_RANGE: ['This term is no longer in the current-or-next-term watch range. The selection is retained so you can remove it.', '该学期已不在“当前学期或下一学期”的可监看范围内；选择会保留，供你识别并删除。'],
+    TERM_OUT_OF_RANGE: ['This term is no longer in the three-term watch range (the current term and the next two terms). The selection is retained so you can remove it.', '该学期已不在“当前学期及后续两个学期”的可监看范围内；选择会保留，供你识别并删除。'],
     CONNECTION_CLOSING: ['The watch connection is closing.', '监看连接正在关闭。'],
     USER_REQUESTED: ['Stopped by user.', '已按用户要求停止。'],
     CONNECTION_CLOSED: ['The watch connection closed.', '监看连接已关闭。'],

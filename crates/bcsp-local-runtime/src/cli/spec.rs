@@ -521,8 +521,8 @@ const fn option(
 
 const TERM_TEXT: &str = "The term: a term ID such as 92026, current or next as the instance's term \
                          window names them, or a season and year such as fall-2026. The instance \
-                         prepares the course data of the current and the next term by itself; \
-                         another term of its window can be requested with RBCSP.exe terms pull <TERM> \
+                         prepares the course data of the current term and the next two terms by itself; \
+                         an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> \
                          (TERM_NOT_PULLED until then).";
 
 const TERM_FILTER: OptionSpec = OptionSpec {
@@ -1127,7 +1127,8 @@ const LOCAL_READ_ERRORS: &[ErrorCode] = &[
     ErrorCode::Local(LocalApiErrorCode::StorageBusy),
     ErrorCode::Local(LocalApiErrorCode::InternalError),
 ];
-const WATCH_EDIT_ERRORS: &[ErrorCode] = &[
+const WATCH_ADD_ERRORS: &[ErrorCode] = &[
+    ErrorCode::Cli(CliErrorCode::TermOutOfRange),
     ErrorCode::Cli(CliErrorCode::PackageUnverified),
     USAGE,
     NOT_RUNNING,
@@ -1149,6 +1150,8 @@ const WATCH_EDIT_ERRORS: &[ErrorCode] = &[
     ErrorCode::Cli(CliErrorCode::LimitExceeded),
     ErrorCode::Cli(CliErrorCode::MutationIdConflict),
 ];
+// Removing a saved watch remains possible after the term leaves the window.
+const WATCH_REMOVE_ERRORS: &[ErrorCode] = WATCH_ADD_ERRORS.split_first().unwrap().1;
 const WATCH_WAIT_ERRORS: &[ErrorCode] = &[
     ErrorCode::Cli(CliErrorCode::PackageUnverified),
     USAGE,
@@ -1767,8 +1770,8 @@ static COMMANDS: &[CommandSpec] = &[
              other query commands wait for the listing for --wait-ready and end with \
              DISCOVERY_NOT_READY (exit 6).",
             "After it, a command on a target that is not usable waits for --wait-ready and ends \
-             with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms \
-             whose autoManaged is true, the current and the next; a target of another term of \
+             with SEARCH_DATA_NOT_READY (exit 6). The instance prepares the current term and the \
+             next two terms automatically (autoManaged is true). A target of an earlier term in \
              the window is usable only after the term is pulled, and while nothing is \
              downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a \
              term ID as a season and year, such as Fall 2026 for 92026.",
@@ -2225,18 +2228,21 @@ static COMMANDS: &[CommandSpec] = &[
         words: &["watch", "add"],
         phase: "P2",
         summary: "Save a watch policy for one or more sections.",
-        description: &[],
+        description: &[
+            "Every section must belong to a watchable term. If any term is outside the watchable window, the command saves no changes.",
+        ],
         positionals: &[KEYS],
         options: &[MODE, MAX_AUDIBLE, CONTINUOUS_DURATION],
         global_options: LIST_OPTIONS,
         output_format: OutputFormat::Json,
         output: "Mutation outcome, changed rows and polling note.",
         maps_to: &[
+            "GET /api/v1/service/status",
             "GET and PUT /api/v1/local/desired-watch",
             "PUT /api/v1/local/desired-watch/batch",
         ],
         examples: &["RBCSP.exe watch add current/NB/09223 --mode continuous"],
-        error_codes: WATCH_EDIT_ERRORS,
+        error_codes: WATCH_ADD_ERRORS,
     },
     CommandSpec {
         id: CommandId::WatchRemove,
@@ -2254,7 +2260,7 @@ static COMMANDS: &[CommandSpec] = &[
             "PUT /api/v1/local/desired-watch/batch",
         ],
         examples: &["RBCSP.exe watch remove current/NB/09223"],
-        error_codes: WATCH_EDIT_ERRORS,
+        error_codes: WATCH_REMOVE_ERRORS,
     },
     CommandSpec {
         id: CommandId::WatchWait,

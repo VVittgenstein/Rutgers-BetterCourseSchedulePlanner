@@ -244,7 +244,7 @@ fn publish_open(
             lane: OpenRequestLane::General,
             requested_interval_seconds: Some(30),
             effective_interval_seconds: Some(30),
-            schedule_lag_ms: None,
+            schedule_lag_ms: Some(0),
         })
         .unwrap();
     storage
@@ -524,10 +524,10 @@ pub fn publish_open_section(
 pub fn seed_public_window(
     storage: &mut OperationalStorage,
     now: OffsetDateTime,
-) -> [SeededTerm; 2] {
+) -> [SeededTerm; 3] {
     let now = now.replace_nanosecond(0).unwrap();
     let window = RutgersTermWindow::at(now, RutgersTermWindowScope::Public).unwrap();
-    let terms = [window.current_term().clone(), window.next_term().clone()];
+    let terms: [TermId; 3] = std::array::from_fn(|i| window.visible_terms()[i].term().clone());
     let campuses = ["NB", "NK"];
     let targets = terms
         .each_ref()
@@ -579,13 +579,15 @@ pub fn seed_public_window(
         ],
     ];
     std::array::from_fn(|i| {
-        let common = [&FOUNDATIONS, &GRADUATE_FOUNDATIONS][i];
+        // Reuse the undergraduate catalog at offset 2 to test identical courses in distinct terms.
+        let catalog_index = i % catalogs.len();
+        let common = [&FOUNDATIONS, &GRADUATE_FOUNDATIONS][catalog_index];
         SeededTerm {
             term: terms[i].clone(),
-            keyword: ["estuary", "nebula"][i],
+            keyword: ["estuary", "nebula"][catalog_index],
             targets: std::array::from_fn(|j| {
                 let key = targets[i][j].clone();
-                let (keyword, spec, digest, bytes) = catalogs[i][j];
+                let (keyword, spec, digest, bytes) = catalogs[catalog_index][j];
                 let mut catalog = CatalogSnapshot::default();
                 let common = add_course(&mut catalog, &key, common);
                 if key.term() == window.next_term() && key.campus().as_str() == "NK" {

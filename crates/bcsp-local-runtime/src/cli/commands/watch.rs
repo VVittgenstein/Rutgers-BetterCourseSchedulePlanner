@@ -1,5 +1,5 @@
 use bcsp_contracts::{
-    SectionKey, SystemTraceIdSource, TraceIdSource, WatchContinuousDurationV1,
+    SectionKey, ServiceTermWindowV2, SystemTraceIdSource, TraceIdSource, WatchContinuousDurationV1,
     WatchNotificationMode, WatchPolicyV1,
 };
 use serde_json::{Value, json};
@@ -43,6 +43,27 @@ pub(super) fn keys(
         }
     }
     Ok(unique_keys(keys))
+}
+
+pub(super) fn require_watchable(
+    keys: &[SectionKey],
+    window: &ServiceTermWindowV2,
+    code: CliErrorCode,
+) -> Result<(), CliError> {
+    for key in keys {
+        if !window
+            .visible_terms
+            .iter()
+            .any(|t| &t.term == key.term() && t.watchable)
+        {
+            return Err(CliError::cli(
+                code,
+                format!("Term {} is outside the watchable window.", key.term()),
+            )
+            .with_detail(json!({"section":key})));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read(
@@ -421,6 +442,11 @@ pub(super) fn run(call: &Invocation<'_>, p: &mut Progress<'_>) -> Response {
             q.client.instance().require_verified()?;
         }
         let keys = keys(args, q, p)?;
+        let adding = args.spec().id == CommandId::WatchAdd;
+        if adding {
+            // Validate the whole batch before writing, even without a watch connection.
+            require_watchable(&keys, q.term_window(p)?, CliErrorCode::TermOutOfRange)?;
+        }
         let state = read(q, p)?;
         // Validate the record and installation again when reading the current
         // audience. A legacy host may serve the authority without a count.
@@ -442,7 +468,6 @@ pub(super) fn run(call: &Invocation<'_>, p: &mut Progress<'_>) -> Response {
                 "entries",
             ));
         }
-        let adding = args.spec().id == CommandId::WatchAdd;
         let policy;
         let edit = if adding {
             let duration = match args.last("--continuous-duration") {

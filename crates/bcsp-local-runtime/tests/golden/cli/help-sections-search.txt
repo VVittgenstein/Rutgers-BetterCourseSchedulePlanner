@@ -17,10 +17,11 @@ Options:
                                 next as the instance's term window names them,
                                 or a season and year such as fall-2026. The
                                 instance prepares the course data of the
-                                current and the next term by itself; another
-                                term of its window can be requested with
-                                RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED
-                                until then). Required. Filter FLT-C01.
+                                current term and the next two terms by itself;
+                                an earlier term of its window can be requested
+                                with RBCSP.exe terms pull <TERM>
+                                (TERM_NOT_PULLED until then). Required. Filter
+                                FLT-C01.
   --campus CAMPUS               A campus to search: NB, NK or CM, in any case.
                                 Without --campus the instance searches every
                                 campus it offers for the term. Repeatable.

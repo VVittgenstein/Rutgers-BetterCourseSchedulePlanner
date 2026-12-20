@@ -1350,10 +1350,11 @@ fn service_status_v2_requires_complete_snapshots_before_reporting_ready() {
 
     let initial: ServiceStatusV2 = get(&routes, PRODUCT_SERVICE_STATUS_PATH);
     assert_eq!(initial.level, ServiceLevelV1::Initializing);
+    assert_eq!(initial.targets.len(), 9);
     assert!(initial.targets.iter().all(|target| !target.usable));
 
     for (position, target) in initial.targets.iter().enumerate() {
-        let suffix = 10 + u8::try_from(position).expect("six automatic targets") * 3;
+        let suffix = 10 + u8::try_from(position).expect("nine automatic targets") * 3;
         let section = SectionKey::new(
             target.target.term().clone(),
             target.target.campus().clone(),
@@ -1587,6 +1588,21 @@ fn service_status_v2_reports_the_latest_open_failure_and_clears_it_after_success
     );
 }
 
+fn assert_summer_automatic_summaries(status: &ServiceStatusV2) {
+    assert_eq!(
+        status
+            .automatic_term_summaries
+            .iter()
+            .map(|summary| (
+                summary.term.as_str(),
+                summary.ready_target_count,
+                summary.total_target_count
+            ))
+            .collect::<Vec<_>>(),
+        [("72026", 1, 3), ("92026", 0, 3), ("02027", 0, 3)]
+    );
+}
+
 #[test]
 fn service_status_v2_reports_the_window_and_complete_target_readiness() {
     let fixture = fixture();
@@ -1599,22 +1615,34 @@ fn service_status_v2_reports_the_window_and_complete_target_readiness() {
     assert_eq!(status.contract_version, 2);
     assert_eq!(status.term_window.current_term.as_str(), "72026");
     assert_eq!(status.term_window.next_term.as_str(), "92026");
-    assert_eq!(status.term_window.visible_terms.len(), 2);
+    assert_eq!(
+        status
+            .term_window
+            .visible_terms
+            .iter()
+            .map(|term| (term.term.as_str(), term.relative_offset))
+            .collect::<Vec<_>>(),
+        [("72026", 0), ("92026", 1), ("02027", 2)]
+    );
+    assert!(
+        status
+            .term_window
+            .visible_terms
+            .iter()
+            .all(|term| { term.auto_managed && term.watchable && !term.manual_pull_allowed })
+    );
     assert_eq!(
         status.term_window.visible_terms[0].publication,
         ServiceTermPublicationV2::Published,
     );
-    assert_eq!(
-        status.term_window.visible_terms[1].publication,
-        ServiceTermPublicationV2::Unpublished,
+    assert!(
+        status.term_window.visible_terms[1..]
+            .iter()
+            .all(|term| { term.publication == ServiceTermPublicationV2::Unpublished })
     );
-    assert_eq!(status.targets.len(), 6);
+    assert_eq!(status.targets.len(), 9);
     assert_eq!(status.level, ServiceLevelV1::PartiallyReady);
-    assert!(status.automatic_term_summaries.iter().all(|summary| {
-        summary.total_target_count == 3
-            && summary.ready_target_count
-                == u64::from(summary.term.as_str() == fixture.target.term().as_str())
-    }));
+    assert_summer_automatic_summaries(&status);
     assert!(
         status
             .targets
@@ -1703,7 +1731,11 @@ fn local_service_status_v2_is_a_five_term_by_three_campus_matrix() {
         ]
     );
     assert_eq!(status.targets.len(), 15);
+    assert_summer_automatic_summaries(&status);
     for term in &status.term_window.visible_terms {
+        assert_eq!(term.auto_managed, term.relative_offset >= 0);
+        assert_eq!(term.watchable, term.relative_offset >= 0);
+        assert_eq!(term.manual_pull_allowed, term.relative_offset < 0);
         assert_eq!(
             status
                 .targets
@@ -2452,7 +2484,7 @@ fn online_aliases_are_excluded_from_discovery_status_and_implicit_search_scope()
     assert_eq!(discovery.targets.len(), 1);
     assert_eq!(discovery.targets[0].key, fixture.target);
     let status: ServiceStatusV2 = get(&fixture.routes, PRODUCT_SERVICE_STATUS_PATH);
-    assert_eq!(status.targets.len(), 6);
+    assert_eq!(status.targets.len(), 9);
     assert!(
         status
             .targets
@@ -2596,6 +2628,42 @@ fn scoped_service_status_registers_demand_only_after_every_requested_campus_pass
                 assert_api_error(&response, 400, ApiErrorCode::InvalidFilter, &[], query);
                 assert!(demand_targets(&demand).is_empty(), "{query}");
             }
+        }
+    }
+}
+
+#[test]
+fn scoped_status_registers_the_third_term_without_manual_pull_across_rollover() {
+    let fixture = fixture();
+    publish_discovery_targets(
+        &mut fixture.storage.lock().unwrap(),
+        &[("02027", true), ("12027", true)],
+        &[("02027", "NB", true), ("12027", "NB", true)],
+        9,
+    );
+    let winter = target_key("02027", "NB");
+    let spring = target_key("12027", "NB");
+    let september = time::macros::datetime!(2026-09-15 12:00 UTC);
+    for runtime in [ServiceRuntimeV1::Public, ServiceRuntimeV1::Local] {
+        let (routes, demand) = routes_with_demand(&fixture.storage, runtime);
+        assert_api_error(
+            &scoped_status(&routes, &scope_query(&spring)),
+            400,
+            ApiErrorCode::InvalidFilter,
+            &[],
+            "Spring 2027 is outside the July window",
+        );
+        assert!(demand_targets(&demand).is_empty());
+
+        for (now, third) in [(window_now(), &winter), (september, &spring)] {
+            let (routes, demand) = routes_with_demand_at(&fixture.storage, now, runtime);
+            let status: ServiceStatusV2 = success_data(
+                &scoped_status(&routes, &scope_query(third)),
+                "scoped status for the third term",
+            );
+            assert_eq!(&status.automatic_term_summaries[2].term, third.term());
+            assert_eq!(demand_targets(&demand), std::slice::from_ref(third));
+            assert!(demand.manual_terms_snapshot().unwrap().is_empty());
         }
     }
 }

@@ -24,9 +24,9 @@ use bcsp_catalog::{
 use bcsp_contracts::CatalogSynchronicity;
 use bcsp_contracts::{
     CampusCode, CatalogDiscoveryRequestV1, FilterRequestV1, FilterValuesInputV1,
-    HttpRequestEnvelope, NormalizedFilterValuesV1, SectionKey, ServiceOperationStageV2,
-    ServiceRuntimeV1, ServiceWorkStateV2, TermCampusKey, TermId, TraceId, WatchClientCommandV1,
-    WatchPolicyV1, WatchStartItemV1, WatchStartItemsV1, WsClientEnvelope,
+    HttpRequestEnvelope, HttpSuccessEnvelope, NormalizedFilterValuesV1, SectionKey,
+    ServiceOperationStageV2, ServiceRuntimeV1, ServiceWorkStateV2, TermCampusKey, TermId, TraceId,
+    WatchClientCommandV1, WatchPolicyV1, WatchStartItemV1, WatchStartItemsV1, WsClientEnvelope,
 };
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowScope};
 use bcsp_local_runtime::{
@@ -313,18 +313,22 @@ fn local_manual_term_pull_is_window_bounded_idempotent_and_excludes_online_alias
         "the active NK workflow is deduplicated while missing NB and CM retry independently",
     );
 
-    let automatic = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
-        "contractVersion": 1,
-        "term": window.current_term(),
-    })))
-    .unwrap();
-    assert_eq!(
-        surface.pull_term(&automatic),
-        Err(bcsp_local_runtime::LocalSurfaceFailure::unprocessable(
-            bcsp_local_runtime::LocalApiErrorCode::TermOutOfRange,
-        )),
-        "the Local pull surface cannot be used for the automatic terms",
-    );
+    for term in &window.visible_terms()[2..] {
+        let automatic = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
+            "contractVersion": 1,
+            "term": term.term(),
+        })))
+        .unwrap();
+        assert_eq!(
+            surface.pull_term(&automatic),
+            Err(bcsp_local_runtime::LocalSurfaceFailure::unprocessable(
+                bcsp_local_runtime::LocalApiErrorCode::TermOutOfRange,
+            )),
+            "manual pull for offset {}",
+            term.relative_offset(),
+        );
+    }
+    assert_eq!(demand.manual_terms_snapshot().unwrap(), [manual_term]);
 }
 
 #[test]
@@ -364,16 +368,35 @@ fn local_selection_retains_legacy_out_of_range_rows_but_rejects_new_ones() {
         surface.put_selection(&remove).is_ok(),
         "legacy rows remain removable"
     );
-    let add = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
-        "expectedUserStateRevision": 1,
-        "sections": [old],
-    })))
-    .unwrap();
+    let window =
+        RutgersTermWindow::at(prepared.core().now(), RutgersTermWindowScope::Local).unwrap();
+    let sections = window
+        .visible_terms()
+        .iter()
+        .map(|term| SectionKey::try_new(term.term().as_str(), "NB", "12345").unwrap())
+        .collect::<Vec<_>>();
+    let add = |sections: &[SectionKey]| {
+        let body = serde_json::to_vec(&HttpRequestEnvelope::new(serde_json::json!({
+            "expectedUserStateRevision": 1,
+            "sections": sections,
+        })))
+        .unwrap();
+        surface.put_selection(&body)
+    };
+    for section in [&old, &sections[0], &sections[1]] {
+        assert_eq!(
+            add(std::slice::from_ref(section)),
+            Err(bcsp_local_runtime::LocalSurfaceFailure::unprocessable(
+                bcsp_local_runtime::LocalApiErrorCode::TermOutOfRange,
+            )),
+        );
+    }
+    let selected = add(&sections[2..]).expect("all three watchable terms can be selected");
     assert_eq!(
-        surface.put_selection(&add),
-        Err(bcsp_local_runtime::LocalSurfaceFailure::unprocessable(
-            bcsp_local_runtime::LocalApiErrorCode::TermOutOfRange,
-        )),
+        serde_json::from_slice::<HttpSuccessEnvelope<Vec<SectionKey>>>(&selected)
+            .unwrap()
+            .into_data(),
+        &sections[2..]
     );
 }
 

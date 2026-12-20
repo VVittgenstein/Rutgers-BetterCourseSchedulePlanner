@@ -1255,6 +1255,17 @@ mod client_tests {
         instance_answer_as(4242, NONCE)
     }
 
+    fn watch_window_answer() -> (&'static str, Vec<u8>) {
+        let body = serde_json::json!({
+            "protocolVersion": 1,
+            "data": crate::cli::commands::test_service_status(),
+        });
+        (
+            bcsp_application::PRODUCT_SERVICE_STATUS_PATH,
+            answer(200, &body.to_string()),
+        )
+    }
+
     /// The instance route of the process `pid` with session `nonce`.
     fn instance_answer_as(pid: u32, nonce: &str) -> Vec<u8> {
         answer(
@@ -1450,6 +1461,7 @@ mod client_tests {
         ] {
             let mut script = vec![
                 (LOCAL_INSTANCE_PATH, instance_answer()),
+                watch_window_answer(),
                 (LOCAL_INSTANCE_PATH, instance_answer()),
             ];
             let stale = outcome.starts_with("STALE");
@@ -1528,6 +1540,7 @@ mod client_tests {
         };
         let mut script = vec![
             (LOCAL_INSTANCE_PATH, instance_answer()),
+            watch_window_answer(),
             (LOCAL_INSTANCE_PATH, instance_answer()),
             (PATH, state(1)),
             (PATH, refused(409, "STALE_GENERATION")),
@@ -2091,6 +2104,7 @@ mod client_tests {
         let state = serde_json::json!({"protocolVersion":1,"data":{"contractVersion":1,"authorityGeneration":1,"entries":[]}});
         let peer = FakeInstance::serve(vec![
             (LOCAL_INSTANCE_PATH, instance_answer()),
+            watch_window_answer(),
             (
                 crate::LOCAL_DESIRED_WATCH_PATH,
                 answer(200, &state.to_string()),

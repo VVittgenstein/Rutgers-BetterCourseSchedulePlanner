@@ -9,10 +9,11 @@ use bcsp_application::{
     OpenRuntimeSnapshotRegistry, OutboundSender, PRODUCT_CATALOG_DISCOVERY_PATH,
     PRODUCT_COURSE_DETAIL_PATH, PRODUCT_COURSE_SEARCH_PATH, PRODUCT_FILTER_SCHEMA_PATH,
     PRODUCT_OPEN_SECTION_STATUS_PATH, PRODUCT_OPEN_STATUS_PATH, PRODUCT_SECTION_DETAIL_PATH,
-    PRODUCT_SECTION_SEARCH_PATH, ProductStorageAccess, ProductStorageLockError, RefreshFuture,
-    RefreshPolicy, RefreshUpstream, RequestMethod, RouteExtension, ScheduledRefreshTarget,
-    SharedProductRoutes, SharedRefreshCoordinator, SharedRuntimeContext, SharedWatchSocket,
-    TargetWorkActivity, WebSocketExtension, publish_discovery_for_refresh,
+    PRODUCT_SECTION_SEARCH_PATH, PRODUCT_SERVICE_STATUS_PATH, ProductStorageAccess,
+    ProductStorageLockError, RefreshFuture, RefreshPolicy, RefreshUpstream, RequestMethod,
+    RouteExtension, ScheduledRefreshTarget, ServiceStatusRegistry, SharedProductRoutes,
+    SharedRefreshCoordinator, SharedRuntimeContext, SharedWatchSocket, TargetWorkActivity,
+    WebSocketExtension, publish_discovery_for_refresh,
 };
 use bcsp_contracts::{
     CatalogDiscoveryRequestV1, CatalogDiscoveryResponseV1, CourseDetailRequestV1,
@@ -23,10 +24,10 @@ use bcsp_contracts::{
     OpenSectionStatusRequestV1, OpenSectionStatusV1, OpenState, OpenStatusRequestV1,
     OpenUncertaintyReason, PageRequestV1, SectionDetailRequestV1, SectionDetailResponseV1,
     SectionIndex, SectionKey, SectionQueryRequestV1, SectionQueryResponseV1, SectionSortV1,
-    ServiceOperationPhaseV1, ServiceOperationStageV2, ServiceOperationV1, ServiceWorkStateV2,
-    TermCampusKey, TermId, TraceId, TraceIdSource, WatchClientCommandV1, WatchPolicyV1,
-    WatchServerEventV1, WatchStartItemResultV1, WatchStartItemV1, WatchStartItemsV1,
-    WsClientEnvelope, WsServerEnvelope,
+    ServiceOperationPhaseV1, ServiceOperationStageV2, ServiceOperationV1, ServiceRuntimeV1,
+    ServiceStatusV2, ServiceWorkStateV2, TermCampusKey, TermId, TraceId, TraceIdSource,
+    WatchClientCommandV1, WatchPolicyV1, WatchServerEventV1, WatchStartItemResultV1,
+    WatchStartItemV1, WatchStartItemsV1, WsClientEnvelope, WsServerEnvelope,
 };
 use bcsp_open::{GeneralOpenInterval, MonotonicTime, OpenCounterAudience};
 use bcsp_operational_storage::{OperationalStorage, PublishOutcome};
@@ -953,11 +954,39 @@ async fn fake_upstream_drives_all_product_routes_and_watch_without_client_amplif
         Arc::clone(&fixture.storage),
         runtime,
         Arc::clone(&open_runtime),
-    );
+    )
+    .with_service_status(Arc::new(ServiceStatusRegistry::new(
+        ServiceRuntimeV1::Public,
+    )));
     let second_client_routes = SharedProductRoutes::new(
         Arc::clone(&fixture.storage),
         SharedRuntimeContext::new(OpenCounterAudience::Public, clock, fixed_policy),
         Arc::clone(&open_runtime),
+    );
+
+    let response = routes.handle(ExtensionRequest::new(
+        RequestMethod::Get,
+        PRODUCT_SERVICE_STATUS_PATH,
+        None,
+        Vec::new(),
+    ));
+    assert_eq!(response.status(), 200);
+    let service = serde_json::from_slice::<HttpSuccessEnvelope<ServiceStatusV2>>(response.body())
+        .expect("service status envelope")
+        .into_data();
+    assert_eq!(service.targets.len(), 9);
+    assert_eq!(service.term_window.visible_terms.len(), 3);
+    assert_eq!(
+        service
+            .automatic_term_summaries
+            .iter()
+            .map(|summary| (
+                summary.term.as_str(),
+                summary.ready_target_count,
+                summary.total_target_count
+            ))
+            .collect::<Vec<_>>(),
+        [("72026", 0, 3), ("92026", 1, 3), ("02027", 0, 3)]
     );
 
     let schema_response = routes.handle(ExtensionRequest::new(

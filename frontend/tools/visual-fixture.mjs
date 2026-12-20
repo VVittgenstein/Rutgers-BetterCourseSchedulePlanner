@@ -1,6 +1,46 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
+export function fixtureTermWindow({ automatic, historical = [], published }) {
+  const [currentTerm, nextTerm] = automatic;
+  const visibleTerms = [...historical, ...automatic].map((term, index) => {
+    const relativeOffset = index - historical.length;
+    const autoManaged = relativeOffset >= 0;
+    return {
+      term, relativeOffset, autoManaged, manualPullAllowed: !autoManaged, watchable: autoManaged,
+      publication: published.includes(term) ? 'PUBLISHED' : 'UNPUBLISHED',
+    };
+  });
+  return { currentTerm, nextTerm, visibleTerms };
+}
+
+export function fixtureTermSummaries(termWindow, targets) {
+  return termWindow.visibleTerms.filter(({ autoManaged }) => autoManaged).map(({ term }) => {
+    const rows = targets.filter(({ target }) => target.term === term);
+    return { term, readyTargetCount: rows.filter(({ usable }) => usable).length, totalTargetCount: rows.length };
+  });
+}
+
+export function fixtureTargetVersions({ term, campuses }, point) {
+  return campuses.map((campus) => ({ target: { term, campus }, contentVersion: point.contentVersion }));
+}
+
+export function fixtureReadyTargets(termWindow, campuses, point) {
+  return termWindow.visibleTerms.flatMap(({ term, relativeOffset, autoManaged }) =>
+    campuses.map((campus, index) => ({
+      target: { campus, term },
+      primary: relativeOffset === 0 && index === 0,
+      snapshotAvailability: autoManaged ? 'READY' : 'UNREQUESTED',
+      workState: 'IDLE',
+      stage: null,
+      usable: autoManaged,
+      catalogContentVersion: autoManaged ? point.contentVersion : null,
+      lastCompleteAt: autoManaged ? point.observedAt : null,
+      nextRetryAt: null,
+      error: null,
+    })));
+}
+
 export function browserLaunchOptions(env = process.env) {
   return { headless: true, ...(env.BCSP_BROWSER_EXECUTABLE ? { executablePath: env.BCSP_BROWSER_EXECUTABLE } : { channel: 'msedge' }) };
 }

@@ -108,12 +108,13 @@ function serviceStatus(usable: boolean, retrying = false): ServiceStatusV2 {
         { term: '12026', relativeOffset: -1, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
         { term: TERM, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
         { term: NEXT_TERM, relativeOffset: 1, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-        { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
+        { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
       ],
     },
     automaticTermSummaries: [
       { term: TERM, readyTargetCount: usable ? 1 : 0, totalTargetCount: 1 },
       { term: NEXT_TERM, readyTargetCount: 0, totalTargetCount: 0 },
+      { term: '02027', readyTargetCount: 0, totalTargetCount: 0 },
     ],
     operations: usable ? [] : [{
       target: { campus: 'NB', term: TERM },
@@ -316,7 +317,7 @@ function localSearchWindow(winterStatusVersions = { NB: 5, NK: 6 }) {
         lastCompleteAt: usable ? selector.observedAt : null, nextRetryAt: null, error: null,
       };
     }));
-  const automaticTermSummaries = [termWindow.currentTerm, termWindow.nextTerm].map((term) => {
+  const automaticTermSummaries = termWindow.visibleTerms.filter(({ autoManaged }) => autoManaged).map(({ term }) => {
     const rows = targets.filter(({ target }) => target.term === term);
     return { term, readyTargetCount: rows.filter(({ usable }) => usable).length, totalTargetCount: rows.length };
   });

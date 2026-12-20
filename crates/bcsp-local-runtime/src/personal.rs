@@ -571,7 +571,7 @@ impl LocalSurfaceState for PersonalSurface {
         let existing = existing
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
-        let window = RutgersTermWindow::at((self.clock)(), RutgersTermWindowScope::Public)
+        let window = RutgersTermWindow::at((self.clock)(), RutgersTermWindowScope::Local)
             .map_err(|_| LocalSurfaceFailure::unprocessable(LocalApiErrorCode::TermOutOfRange))?;
         if update.sections.iter().any(|section| {
             !existing.contains(section) && !is_product_campus(section.campus().as_str())
@@ -582,8 +582,10 @@ impl LocalSurfaceState for PersonalSurface {
         }
         if update.sections.iter().any(|section| {
             !existing.contains(section)
-                && section.term() != window.current_term()
-                && section.term() != window.next_term()
+                && !window
+                    .visible_terms()
+                    .iter()
+                    .any(|term| term.watchable() && term.term() == section.term())
         }) {
             return Err(LocalSurfaceFailure::unprocessable(
                 LocalApiErrorCode::TermOutOfRange,

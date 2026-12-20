@@ -2,7 +2,7 @@
 //! intent, and what it refuses to do with it.
 //!
 //! These drive the coordinator directly against a real SQLite file and a real
-//! shared watch socket, with only the catalog admission scripted. That is the
+//! shared watch socket. Most tests use scripted catalog admission. That is the
 //! seam worth faking -- whether Rutgers publishes a section is exactly the
 //! answer that changes underneath a running process, and every interesting
 //! behaviour here is about what happens when it does.
@@ -436,6 +436,71 @@ fn the_first_page_to_attach_materializes_the_stored_intent() {
     let state = fixture.read();
     assert!(armed(&state, &section(1)));
     assert!(entry(&state, &section(1)).unwrap().failure.is_none());
+}
+
+#[test]
+fn restart_restores_all_three_watchable_terms_and_reports_historical_sections() {
+    use bcsp_local_runtime::{LocalRuntimePaths, PreparedLocalRuntime};
+
+    let directory = TempDir::new().unwrap();
+    let executable = directory.path().join("RBCSP.exe");
+    std::fs::write(&executable, b"fixture").unwrap();
+    let open = || {
+        PreparedLocalRuntime::open_with_clock(
+            LocalRuntimePaths::from_executable(&executable).unwrap(),
+            || time::macros::datetime!(2026-07-17 12:00 UTC),
+        )
+        .unwrap()
+    };
+    let terms = ["02026", "12026", "72026", "92026", "02027"];
+    let sections = terms.map(|term| {
+        SectionKey::try_new(
+            term,
+            support::FIXTURE_CAMPUS,
+            support::FIXTURE_SECTION_INDEX,
+        )
+        .unwrap()
+    });
+
+    {
+        let prepared = open();
+        support::seed_ready_query_scope(&prepared, &terms);
+        let coordinator = prepared.desired_watch();
+        let receipt = coordinator
+            .submit_batch(&DesiredWatchBatchMutationV1 {
+                contract_version: LOCAL_DESIRED_WATCH_CONTRACT_VERSION,
+                authority_generation: coordinator.read().unwrap().authority_generation,
+                mutation_id: trace(100),
+                items: sections
+                    .iter()
+                    .map(|section| DesiredWatchBatchItemV1 {
+                        section: section.clone(),
+                        policy: Some(policy()),
+                        based_on_revision: 0,
+                    })
+                    .collect(),
+            })
+            .unwrap();
+        assert_eq!(receipt.outcome, DesiredWatchOutcomeV1::Committed);
+    }
+
+    let restarted = open();
+    let route = LocalWatchRoute::new(restarted.watch_socket(), restarted.desired_watch());
+    let (outbound, _frames) = OutboundSender::unbounded_pair();
+    assert!(route.connect(trace(101), outbound));
+    let state = restarted.desired_watch().read().unwrap();
+    assert_eq!(restarted.watch_socket().total_active_watch_count(), 3);
+    for section in &sections[2..] {
+        assert!(armed(&state, section), "{section:?}");
+    }
+    for section in &sections[..2] {
+        assert!(!armed(&state, section));
+        assert_eq!(
+            entry(&state, section).unwrap().failure.unwrap().reason,
+            DesiredWatchFailureReasonV1::TermOutOfRange,
+        );
+    }
+    route.disconnect(trace(101));
 }
 
 /// Closing a tab is not the user changing their mind. The physical watch

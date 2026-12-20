@@ -380,13 +380,10 @@ function SelectedSectionManager({
   const wantedCount = intentEnabled
     ? managed.filter((row) => findIntentEntry(watch.intent, row.sectionKey)?.policy != null).length
     : 0;
-  const inactiveCount = !intentEnabled
-    ? watch.selected.filter((sectionKey) =>
-      !watch.isActive(sectionKey) && watch.isWatchable(sectionKey)).length
-    : intentReady
-      ? watch.selected.filter((sectionKey) =>
-        canStartIntent(findIntentEntry(watch.intent, sectionKey))).length
-      : 0;
+  const inactiveCount = watch.selected.filter((sectionKey) =>
+    watch.isWatchable(sectionKey) && (intentEnabled
+      ? intentReady && canStartIntent(findIntentEntry(watch.intent, sectionKey))
+      : !watch.isActive(sectionKey))).length;
   return (
     <section className="watch-workspace__panel" aria-labelledby="watch-selected-title">
       <header className="watch-workspace__section-head">
@@ -427,7 +424,8 @@ function SelectedSectionManager({
             // server's stamp matching what the user asked for, and if that
             // could not be read there is no green at all -- the previous
             // read's answer would look identical and mean nothing.
-            const intentState = !intentEnabled ? null : watch.intentStateFor(sectionKey);
+            const reportedIntent = intentEnabled ? watch.intentStateFor(sectionKey) : null;
+            const intentState = !watchable && reportedIntent === 'NOT_WATCHING' ? null : reportedIntent;
             const badgeState = intentState === null
               ? (active === undefined ? (watchable ? 'SELECTED' : 'OUT_OF_RANGE') : 'READY')
               : intentState === 'WATCHING'

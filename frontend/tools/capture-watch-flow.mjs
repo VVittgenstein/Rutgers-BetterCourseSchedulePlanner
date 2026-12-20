@@ -1,4 +1,7 @@
-import { assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
+import {
+  assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, fixtureTargetVersions, fixtureTermSummaries,
+  fixtureTermWindow, installCaptureBuild, touchOptions, useOfflineFixture,
+} from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -270,16 +273,17 @@ function sectionStatus(sectionKey, profile) {
 }
 
 async function installApi(page, scenario) {
+  const termWindow = fixtureTermWindow({
+    automatic: [groupKey.term, '02027', '12027'],
+    published: [groupKey.term],
+  });
+  const targets = [{ target: { term: groupKey.term, campus: 'NB' }, usable: true, primary: true, snapshotAvailability: 'READY',
+    catalogContentVersion: point.contentVersion, lastCompleteAt: observedAt, nextRetryAt: null, stage: null, error: null, workState: 'IDLE' }];
   const routes = new Map([
     ['/api/v1/session/validate', { valid: true }],
     ['/api/v1/service/status', {
       contractVersion: 2, runtime: 'PUBLIC', level: 'READY', observedAt, discovery: discovery.status,
-      termWindow: { currentTerm: groupKey.term, nextTerm: '12027', visibleTerms: [
-        { term: groupKey.term, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-      ] },
-      automaticTermSummaries: [{ term: groupKey.term, readyTargetCount: 1, totalTargetCount: 1 }], issues: [], operations: [],
-      targets: [{ target: { term: groupKey.term, campus: 'NB' }, usable: true, primary: true, snapshotAvailability: 'READY',
-        catalogContentVersion: 11, lastCompleteAt: observedAt, nextRetryAt: null, stage: null, error: null, workState: 'IDLE' }],
+      termWindow, targets, automaticTermSummaries: fixtureTermSummaries(termWindow, targets), issues: [], operations: [],
     }],
     ['/api/v1/query/filter-schema', filterSchema],
     ['/api/v1/catalog/discovery', discovery],
@@ -290,7 +294,8 @@ async function installApi(page, scenario) {
     const url = new URL(route.request().url());
     let response = routes.get(url.pathname);
     if (url.pathname === '/api/v1/query/filter-options') {
-      response = { contractVersion: 3, field: route.request().postDataJSON().payload.field, options: [], targetVersions: [], truncated: false };
+      const request = route.request().postDataJSON().payload;
+      response = { contractVersion: 3, field: request.field, options: [], targetVersions: fixtureTargetVersions(request, point), truncated: false };
     }
     if (url.pathname === '/api/v1/open/batch-status') {
       const { batch, sectionKeys: requested } = route.request().postDataJSON().payload;

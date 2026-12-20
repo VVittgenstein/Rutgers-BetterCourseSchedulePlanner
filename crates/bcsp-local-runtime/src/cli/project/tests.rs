@@ -590,19 +590,23 @@ fn service_status() -> ServiceStatusV2 {
             current_term: term("92026"),
             next_term: term("02027"),
             visible_terms: vec![
+                visible("12026", -2, ServiceTermPublicationV2::Published, false),
                 visible("72026", -1, ServiceTermPublicationV2::Published, false),
                 visible("92026", 0, ServiceTermPublicationV2::Published, true),
                 visible("02027", 1, ServiceTermPublicationV2::Unknown, true),
                 // A term ID that is not a season code and a year has no label
                 // to give.
-                visible("T2026F", 2, ServiceTermPublicationV2::Unpublished, false),
+                visible("T2026F", 2, ServiceTermPublicationV2::Unpublished, true),
             ],
         },
-        automatic_term_summaries: vec![ServiceAutomaticTermSummaryV2 {
-            term: term("92026"),
-            ready_target_count: 1,
-            total_target_count: 3,
-        }],
+        automatic_term_summaries: ["92026", "02027", "T2026F"]
+            .into_iter()
+            .map(|id| ServiceAutomaticTermSummaryV2 {
+                term: term(id),
+                ready_target_count: u64::from(id == "92026"),
+                total_target_count: 3,
+            })
+            .collect(),
         operations: Vec::new(),
         targets: vec![
             ServiceTargetStatusV2 {

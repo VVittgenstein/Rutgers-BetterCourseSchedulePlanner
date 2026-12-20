@@ -96,7 +96,10 @@ impl WatchAdmissionSource for PublicWatchAdmission {
     fn term_in_range(&self, section: &SectionKey) -> bool {
         RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Public).is_ok_and(
             |window| {
-                section.term() == window.current_term() || section.term() == window.next_term()
+                window
+                    .visible_terms()
+                    .iter()
+                    .any(|term| term.watchable() && term.term() == section.term())
             },
         )
     }

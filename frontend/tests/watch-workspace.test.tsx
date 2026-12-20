@@ -521,6 +521,42 @@ afterEach(() => {
 });
 
 describe('Watch workspace product flow', () => {
+  it('keeps an expired selection removable without re-arming it on reconnect', async () => {
+    const expired = { ...section(1), term: '92026' };
+    const current = { ...section(2), term: '02027' };
+    const watch = new FakeWatchClient();
+    let value!: LiveWatchValue;
+    render(
+      <AppRouterProvider initialPath="/">
+        <BcspI18nProvider initialLocale="en-US">
+          <LiveWatchProvider
+            runtime={runtime(watch)}
+            audio={new FakeAudioController()}
+            initialSelected={[expired, current]}
+            initialWatchableTerms={['92026', '02027', '12027']}
+          >
+            <LiveWatchProbe publish={(next) => { value = next; }} />
+            <SelectionActions sections={[expired, current]} />
+            <WatchWorkspace />
+          </LiveWatchProvider>
+        </BcspI18nProvider>
+      </AppRouterProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Start selected/u }));
+    await waitFor(() => expect(watch.commands).toHaveLength(1));
+    act(() => watch.setState('CLOSED'));
+    act(() => value.updateWatchableTerms(['02027', '12027', '72027']));
+    act(() => watch.setState('OPEN'));
+    const starts = watch.commands.filter((cmd) => cmd.type === 'START_WATCH');
+    expect(starts.map((cmd) => cmd.items.map((item) => item.sectionKey)))
+      .toEqual([[expired, current], [current]]);
+    expect(value.pending).toEqual([current]);
+    expect(value.selected).toEqual([expired, current]);
+    expect(screen.getAllByText('Outside watch range').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from watch Section 00001' }));
+    expect(value.selected).toEqual([current]);
+  });
+
   it('rejects new out-of-range selections while retaining an old one for removal', () => {
     const current = section(1);
     const old = { ...section(2), term: '2025-9' };
@@ -530,7 +566,7 @@ describe('Watch workspace product flow', () => {
       new FakeAudioController(),
       'en-US',
       {},
-      ['2026-9', '2027-0'],
+      ['2026-9', '2027-0', '2027-1'],
       [old],
     );
 
@@ -1369,7 +1405,7 @@ it('preserves an out-of-range state at capacity and still permits removal of the
   const other = { ...old, index: '99999' };
   const r = runtime(new FakeWatchClient());
   render(<AppRouterProvider initialPath="/"><BcspI18nProvider initialLocale="en-US">
-    <LiveWatchProvider runtime={r} maximumSelectedSections={1} initialSelected={[old]} initialWatchableTerms={['92026']}>
+    <LiveWatchProvider runtime={r} maximumSelectedSections={1} initialSelected={[old]} initialWatchableTerms={['92026', '02027', '12027']}>
       <div aria-label="old selection"><SectionSelectionAction sectionKey={old} /></div>
       <div aria-label="unavailable candidate"><SectionSelectionAction sectionKey={other} /></div>
     </LiveWatchProvider>

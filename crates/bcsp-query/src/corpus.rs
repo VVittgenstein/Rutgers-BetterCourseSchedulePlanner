@@ -32,27 +32,35 @@ pub struct CatalogCorpus<'a> {
 /// referential storage and rebuilding the complete corpus for every request.
 #[derive(Debug)]
 pub struct PreparedCatalogCorpus {
-    term: String,
-    catalogs: Vec<Arc<NormalizedCatalogV1>>,
-    target_versions: BTreeMap<TermCampusKey, CatalogContentVersion>,
-    targets: BTreeMap<TermCampusKey, PreparedTargetIndex>,
+    term: Box<str>,
+    targets: Box<[PreparedTargetIndex]>,
 }
 
 #[derive(Debug)]
 struct PreparedTargetIndex {
-    catalog: usize,
-    group_order: Vec<usize>,
-    section_order: Vec<usize>,
-    groups: BTreeMap<u64, IndexBucket>,
-    variants: BTreeMap<u64, IndexBucket>,
-    sections: BTreeMap<u64, IndexBucket>,
-    occurrences: BTreeMap<u64, IndexBucket>,
+    catalog: Arc<NormalizedCatalogV1>,
+    group_order: Box<[u32]>,
+    section_order: Box<[u32]>,
+    groups: CompactIndex,
+    variants: CompactIndex,
+    sections: CompactIndex,
+    occurrences: CompactIndex,
 }
 
+const COLLISION_SLOT_FLAG: u32 = 1 << 31;
+
+/// Sorted array-backed hash index replacing per-target `BTreeMap` trees.
+///
+/// Unique hashes are stored in `hashes` with a parallel `slots` array:
+/// - When `slot & COLLISION_SLOT_FLAG == 0`, `slot` is the direct entity index.
+/// - When `slot & COLLISION_SLOT_FLAG != 0`, `slot & !COLLISION_SLOT_FLAG` is
+///   the offset in `collisions` where `[count, idx_0, ..., idx_{count-1}]`
+///   is stored in ascending entity order.
 #[derive(Debug)]
-enum IndexBucket {
-    One(usize),
-    Many(Vec<usize>),
+pub(crate) struct CompactIndex {
+    hashes: Box<[u64]>,
+    slots: Box<[u32]>,
+    collisions: Box<[u32]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -362,88 +370,90 @@ impl PreparedCatalogCorpus {
         // validation once, before publishing the owned indexes.
         CatalogCorpus::try_new_from_refs_with_cancellation(&catalog_refs, &mut cancellation)?;
 
-        let term = catalogs
+        let term: Box<str> = catalogs
             .first()
             .expect("validated non-empty Catalog corpus")
             .target
             .term()
             .as_str()
-            .to_owned();
-        let mut target_versions = BTreeMap::new();
-        let mut targets = BTreeMap::new();
-        for (catalog_index, catalog) in catalogs.iter().enumerate() {
+            .into();
+        let mut targets = Vec::with_capacity(catalogs.len());
+        for catalog in catalogs {
             if cancellation() {
                 return Err(CorpusError::Cancelled);
             }
-            let target = catalog.target.clone();
-            target_versions.insert(target.clone(), catalog.content_version);
-            let mut group_order = (0..catalog.course_groups.len()).collect::<Vec<_>>();
-            group_order.sort_by(|left, right| {
-                catalog.course_groups[*left]
+            let mut group_order = (0..catalog.course_groups.len())
+                .map(entity_index_to_u32)
+                .collect::<Vec<_>>();
+            group_order.sort_unstable_by(|left, right| {
+                catalog.course_groups[*left as usize]
                     .key
-                    .cmp(&catalog.course_groups[*right].key)
+                    .cmp(&catalog.course_groups[*right as usize].key)
             });
-            let mut section_order = (0..catalog.sections.len()).collect::<Vec<_>>();
-            section_order.sort_by(|left, right| {
-                catalog.sections[*left]
+            let mut section_order = (0..catalog.sections.len())
+                .map(entity_index_to_u32)
+                .collect::<Vec<_>>();
+            section_order.sort_unstable_by(|left, right| {
+                catalog.sections[*left as usize]
                     .key
-                    .cmp(&catalog.sections[*right].key)
+                    .cmp(&catalog.sections[*right as usize].key)
             });
             if cancellation() {
                 return Err(CorpusError::Cancelled);
             }
-            targets.insert(
-                target,
-                PreparedTargetIndex {
-                    catalog: catalog_index,
-                    group_order,
-                    section_order,
-                    groups: build_index_with_cancellation(
-                        catalog.course_groups.iter().map(|group| &group.key),
-                        &mut cancellation,
-                    )?,
-                    variants: build_index_with_cancellation(
-                        catalog.course_variants.iter().map(|variant| &variant.key),
-                        &mut cancellation,
-                    )?,
-                    sections: build_index_with_cancellation(
-                        catalog.sections.iter().map(|section| &section.key),
-                        &mut cancellation,
-                    )?,
-                    occurrences: build_index_with_cancellation(
-                        catalog.occurrences.iter().map(|occurrence| &occurrence.key),
-                        &mut cancellation,
-                    )?,
-                },
-            );
+            targets.push(PreparedTargetIndex {
+                group_order: group_order.into_boxed_slice(),
+                section_order: section_order.into_boxed_slice(),
+                groups: CompactIndex::build_with_cancellation(
+                    catalog.course_groups.iter().map(|group| &group.key),
+                    &mut cancellation,
+                )?,
+                variants: CompactIndex::build_with_cancellation(
+                    catalog.course_variants.iter().map(|variant| &variant.key),
+                    &mut cancellation,
+                )?,
+                sections: CompactIndex::build_with_cancellation(
+                    catalog.sections.iter().map(|section| &section.key),
+                    &mut cancellation,
+                )?,
+                occurrences: CompactIndex::build_with_cancellation(
+                    catalog.occurrences.iter().map(|occurrence| &occurrence.key),
+                    &mut cancellation,
+                )?,
+                catalog,
+            });
         }
+        targets.sort_unstable_by(|left, right| left.catalog.target.cmp(&right.catalog.target));
 
         Ok(Self {
             term,
-            catalogs,
-            target_versions,
-            targets,
+            targets: targets.into_boxed_slice(),
         })
     }
 
-    pub const fn term(&self) -> &str {
-        self.term.as_str()
+    pub fn term(&self) -> &str {
+        &self.term
     }
 
     pub fn contains_target(&self, target: &TermCampusKey) -> bool {
-        self.target_versions.contains_key(target)
+        self.targets
+            .binary_search_by(|slot| slot.catalog.target.cmp(target))
+            .is_ok()
     }
 
     pub fn content_version(&self, target: &TermCampusKey) -> Option<CatalogContentVersion> {
-        self.target_versions.get(target).copied()
+        self.targets
+            .binary_search_by(|slot| slot.catalog.target.cmp(target))
+            .ok()
+            .map(|idx| self.targets[idx].catalog.content_version)
     }
 
     pub fn target_versions(
         &self,
     ) -> impl ExactSizeIterator<Item = (&TermCampusKey, CatalogContentVersion)> + '_ {
-        self.target_versions
+        self.targets
             .iter()
-            .map(|(target, version)| (target, *version))
+            .map(|slot| (&slot.catalog.target, slot.catalog.content_version))
     }
 
     pub(crate) fn for_each_group_in_targets<'corpus>(
@@ -452,10 +462,14 @@ impl PreparedCatalogCorpus {
         mut visitor: impl FnMut(&'corpus NormalizedCourseGroupV1),
     ) {
         for target in targets {
-            if let Some(index) = self.targets.get(target) {
-                let catalog = &self.catalogs[index.catalog];
+            if let Ok(slot_idx) = self
+                .targets
+                .binary_search_by(|slot| slot.catalog.target.cmp(target))
+            {
+                let index = &self.targets[slot_idx];
+                let catalog = &index.catalog;
                 for entity in &index.group_order {
-                    visitor(&catalog.course_groups[*entity]);
+                    visitor(&catalog.course_groups[*entity as usize]);
                 }
             }
         }
@@ -463,7 +477,7 @@ impl PreparedCatalogCorpus {
 
     pub(crate) fn group(&self, key: &CourseGroupKey) -> Option<&NormalizedCourseGroupV1> {
         let index = self.target_index(key.term().as_str(), key.campus().as_str())?;
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         lookup_index(&index.groups, &catalog.course_groups, key, |group| {
             &group.key
         })
@@ -477,7 +491,7 @@ impl PreparedCatalogCorpus {
         let index = self
             .target_index(group.key.term().as_str(), group.key.campus().as_str())
             .expect("validated group target belongs to the prepared corpus");
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         group
             .variant_keys
             .iter()
@@ -495,7 +509,7 @@ impl PreparedCatalogCorpus {
     pub(crate) fn variant(&self, key: &CourseVariantKey) -> Option<&NormalizedCourseVariantV1> {
         let index =
             self.target_index(key.group().term().as_str(), key.group().campus().as_str())?;
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         lookup_index(&index.variants, &catalog.course_variants, key, |variant| {
             &variant.key
         })
@@ -508,10 +522,14 @@ impl PreparedCatalogCorpus {
         mut visitor: impl FnMut(&'corpus NormalizedSectionV1),
     ) {
         for target in targets {
-            if let Some(index) = self.targets.get(target) {
-                let catalog = &self.catalogs[index.catalog];
+            if let Ok(slot_idx) = self
+                .targets
+                .binary_search_by(|slot| slot.catalog.target.cmp(target))
+            {
+                let index = &self.targets[slot_idx];
+                let catalog = &index.catalog;
                 for entity in &index.section_order {
-                    visitor(&catalog.sections[*entity]);
+                    visitor(&catalog.sections[*entity as usize]);
                 }
             }
         }
@@ -519,7 +537,7 @@ impl PreparedCatalogCorpus {
 
     pub(crate) fn section(&self, key: &SectionKey) -> Option<&NormalizedSectionV1> {
         let index = self.target_index(key.term().as_str(), key.campus().as_str())?;
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         lookup_index(&index.sections, &catalog.sections, key, |section| {
             &section.key
         })
@@ -534,7 +552,7 @@ impl PreparedCatalogCorpus {
         let index = self
             .target_index(group.term().as_str(), group.campus().as_str())
             .expect("validated variant target belongs to the prepared corpus");
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         variant.section_keys.iter().map(|key| {
             let entity = lookup_index(&index.sections, &catalog.sections, key, |section| {
                 &section.key
@@ -550,7 +568,7 @@ impl PreparedCatalogCorpus {
     ) -> Option<Vec<&NormalizedOccurrenceV1>> {
         let index =
             self.target_index(section.key.term().as_str(), section.key.campus().as_str())?;
-        let catalog = &self.catalogs[index.catalog];
+        let catalog = &index.catalog;
         match &section.occurrence_keys {
             CatalogFieldKnowledge::Known {
                 presence: CatalogFieldPresence::Present { value: keys },
@@ -572,142 +590,256 @@ impl PreparedCatalogCorpus {
         }
     }
 
+    /// Only the target index records and packed index slices belong to the
+    /// corpus. Catalog payloads and their `Arc` headers are charged once by
+    /// the snapshot owner.
     pub fn index_estimated_bytes(&self) -> u64 {
         let mut bytes = usize_to_u64(std::mem::size_of::<Self>())
-            .saturating_add(usize_to_u64(self.term.capacity()))
+            .saturating_add(usize_to_u64(self.term.len()))
             .saturating_add(
-                usize_to_u64(self.catalogs.capacity())
-                    .saturating_mul(usize_to_u64(std::mem::size_of::<Arc<NormalizedCatalogV1>>())),
-            )
-            .saturating_add(map_node_bytes::<TermCampusKey, CatalogContentVersion>(
-                self.target_versions.len(),
-            ))
-            .saturating_add(map_node_bytes::<TermCampusKey, PreparedTargetIndex>(
-                self.targets.len(),
-            ));
-        for target in self.target_versions.keys().chain(self.targets.keys()) {
-            bytes = bytes
-                .saturating_add(usize_to_u64(target.term().as_str().len()))
-                .saturating_add(usize_to_u64(target.campus().as_str().len()));
-        }
-        for index in self.targets.values() {
+                usize_to_u64(self.targets.len())
+                    .saturating_mul(usize_to_u64(std::mem::size_of::<PreparedTargetIndex>())),
+            );
+        for index in &self.targets {
             bytes = bytes
                 .saturating_add(
-                    usize_to_u64(index.group_order.capacity())
-                        .saturating_mul(usize_to_u64(std::mem::size_of::<usize>())),
+                    usize_to_u64(index.group_order.len())
+                        .saturating_mul(usize_to_u64(std::mem::size_of::<u32>())),
                 )
                 .saturating_add(
-                    usize_to_u64(index.section_order.capacity())
-                        .saturating_mul(usize_to_u64(std::mem::size_of::<usize>())),
-                );
-            for buckets in [
-                &index.groups,
-                &index.variants,
-                &index.sections,
-                &index.occurrences,
-            ] {
-                bytes = bytes.saturating_add(index_bucket_map_bytes(buckets));
-            }
+                    usize_to_u64(index.section_order.len())
+                        .saturating_mul(usize_to_u64(std::mem::size_of::<u32>())),
+                )
+                .saturating_add(index.groups.heap_bytes())
+                .saturating_add(index.variants.heap_bytes())
+                .saturating_add(index.sections.heap_bytes())
+                .saturating_add(index.occurrences.heap_bytes());
         }
         bytes
     }
 
+    pub const fn target_slot_bytes() -> usize {
+        std::mem::size_of::<PreparedTargetIndex>()
+    }
+
+    pub const fn compact_index_lower_bytes(len: usize) -> usize {
+        match len {
+            0 => 0,
+            1 => std::mem::size_of::<u64>() + std::mem::size_of::<u32>(),
+            n => {
+                std::mem::size_of::<u64>()
+                    + std::mem::size_of::<u32>()
+                    + (1 + n) * std::mem::size_of::<u32>()
+            }
+        }
+    }
+
+    pub const fn compact_index_upper_bytes(len: usize) -> usize {
+        len * (std::mem::size_of::<u64>() + std::mem::size_of::<u32>())
+    }
+
+    pub fn compact_index_exact_bytes<'key, K: Hash + 'key>(
+        keys: impl IntoIterator<Item = &'key K>,
+    ) -> usize {
+        let mut hashes = keys.into_iter().map(key_hash).collect::<Vec<_>>();
+        hashes.sort_unstable();
+        let mut unique_hashes = 0usize;
+        let mut collision_words = 0usize;
+        for group in hashes.chunk_by(|left, right| left == right) {
+            unique_hashes += 1;
+            if group.len() > 1 {
+                collision_words += 1 + group.len();
+            }
+        }
+        unique_hashes * (std::mem::size_of::<u64>() + std::mem::size_of::<u32>())
+            + collision_words * std::mem::size_of::<u32>()
+    }
+
     fn target_index(&self, term: &str, campus: &str) -> Option<&PreparedTargetIndex> {
-        self.targets.iter().find_map(|(target, index)| {
-            (target.term().as_str() == term && target.campus().as_str() == campus).then_some(index)
+        self.targets.iter().find(|index| {
+            let target = &index.catalog.target;
+            target.term().as_str() == term && target.campus().as_str() == campus
         })
     }
 }
 
-fn build_index_with_cancellation<'key, K: Hash + 'key>(
-    keys: impl IntoIterator<Item = &'key K>,
-    cancellation: &mut impl FnMut() -> bool,
-) -> Result<BTreeMap<u64, IndexBucket>, CorpusError> {
-    let mut buckets = BTreeMap::new();
-    for (index, key) in keys.into_iter().enumerate() {
+impl CompactIndex {
+    fn build_with_cancellation<'key, K: Hash + 'key>(
+        keys: impl IntoIterator<Item = &'key K>,
+        cancellation: &mut impl FnMut() -> bool,
+    ) -> Result<Self, CorpusError> {
+        let iter = keys.into_iter();
+        let mut pairs = Vec::with_capacity(iter.size_hint().0);
+        for (index, key) in iter.enumerate() {
+            if cancellation() {
+                return Err(CorpusError::Cancelled);
+            }
+            pairs.push((key_hash(key), entity_index_to_u32(index)));
+        }
         if cancellation() {
             return Err(CorpusError::Cancelled);
         }
-        insert_index_bucket(&mut buckets, key_hash(key), index);
+        Self::from_pairs(pairs, |_| Ok(()))
     }
-    Ok(buckets)
-}
 
-#[cfg(test)]
-fn build_index_with_hasher<'key, K: 'key>(
-    keys: impl IntoIterator<Item = &'key K>,
-    hash: impl Fn(&K) -> u64,
-) -> BTreeMap<u64, IndexBucket> {
-    let mut buckets = BTreeMap::new();
-    for (index, key) in keys.into_iter().enumerate() {
-        insert_index_bucket(&mut buckets, hash(key), index);
+    pub(crate) fn build_checked_with_hasher<'key, K: 'key, E>(
+        keys: impl IntoIterator<Item = &'key K>,
+        hash: impl Fn(&K) -> u64,
+        validate_collision: impl FnMut(&[u32]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let pairs = keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (hash(key), entity_index_to_u32(index)))
+            .collect::<Vec<_>>();
+        Self::from_pairs(pairs, validate_collision)
     }
-    buckets
-}
 
-fn insert_index_bucket(buckets: &mut BTreeMap<u64, IndexBucket>, hash: u64, index: usize) {
-    match buckets.entry(hash) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(IndexBucket::One(index));
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => match entry.get_mut() {
-            IndexBucket::One(first) => {
-                *entry.get_mut() = IndexBucket::Many(vec![*first, index]);
+    #[cfg(test)]
+    fn build_with_hasher<'key, K: 'key>(
+        keys: impl IntoIterator<Item = &'key K>,
+        hash: impl Fn(&K) -> u64,
+    ) -> Self {
+        Self::build_checked_with_hasher::<K, std::convert::Infallible>(keys, hash, |_| Ok(()))
+            .expect("infallible compact index construction")
+    }
+
+    fn from_pairs<E>(
+        mut pairs: Vec<(u64, u32)>,
+        mut validate_collision: impl FnMut(&[u32]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        // Stable sort preserves original ascending entity order within any hash collision group.
+        pairs.sort_by_key(|&(hash, _)| hash);
+
+        let mut unique_hashes = 0usize;
+        let mut collision_words = 0usize;
+        let mut cursor = 0usize;
+        while cursor < pairs.len() {
+            let current_hash = pairs[cursor].0;
+            let mut end = cursor + 1;
+            while end < pairs.len() && pairs[end].0 == current_hash {
+                end += 1;
             }
-            IndexBucket::Many(indices) => indices.push(index),
-        },
+            unique_hashes += 1;
+            let run_len = end - cursor;
+            if run_len > 1 {
+                collision_words += 1 + run_len;
+            }
+            cursor = end;
+        }
+
+        let mut hashes = Vec::with_capacity(unique_hashes);
+        let mut slots = Vec::with_capacity(unique_hashes);
+        let mut collisions = Vec::with_capacity(collision_words);
+
+        let mut cursor = 0usize;
+        while cursor < pairs.len() {
+            let current_hash = pairs[cursor].0;
+            let mut end = cursor + 1;
+            while end < pairs.len() && pairs[end].0 == current_hash {
+                end += 1;
+            }
+            hashes.push(current_hash);
+            let run_len = end - cursor;
+            if run_len == 1 {
+                slots.push(pairs[cursor].1);
+            } else {
+                let start = entity_index_to_u32(collisions.len());
+                slots.push(COLLISION_SLOT_FLAG | start);
+                collisions.push(entity_index_to_u32(run_len));
+                let group_start = collisions.len();
+                for &(_, entity) in &pairs[cursor..end] {
+                    collisions.push(entity);
+                }
+                validate_collision(&collisions[group_start..])?;
+            }
+            cursor = end;
+        }
+
+        Ok(Self {
+            hashes: hashes.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+            collisions: collisions.into_boxed_slice(),
+        })
     }
+
+    pub(crate) fn lookup_with_hasher<T, K: Eq>(
+        &self,
+        values: &[T],
+        key: &K,
+        key_of: impl Fn(&T) -> &K,
+        hash: impl Fn(&K) -> u64,
+    ) -> Option<usize> {
+        let target_hash = hash(key);
+        let pos = self.hashes.binary_search(&target_hash).ok()?;
+        let slot = self.slots[pos];
+        if slot & COLLISION_SLOT_FLAG == 0 {
+            let index = slot as usize;
+            (key_of(&values[index]) == key).then_some(index)
+        } else {
+            let start = (slot & !COLLISION_SLOT_FLAG) as usize;
+            let count = self.collisions[start] as usize;
+            self.collisions[start + 1..start + 1 + count]
+                .iter()
+                .map(|&entity| entity as usize)
+                .find(|&index| key_of(&values[index]) == key)
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        usize_to_u64(self.hashes.len())
+            .saturating_mul(usize_to_u64(std::mem::size_of::<u64>()))
+            .saturating_add(
+                usize_to_u64(self.slots.len())
+                    .saturating_mul(usize_to_u64(std::mem::size_of::<u32>())),
+            )
+            .saturating_add(
+                usize_to_u64(self.collisions.len())
+                    .saturating_mul(usize_to_u64(std::mem::size_of::<u32>())),
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_entities(&self, target_hash: u64) -> Option<Vec<usize>> {
+        let pos = self.hashes.binary_search(&target_hash).ok()?;
+        let slot = self.slots[pos];
+        if slot & COLLISION_SLOT_FLAG == 0 {
+            Some(vec![slot as usize])
+        } else {
+            let start = (slot & !COLLISION_SLOT_FLAG) as usize;
+            let count = self.collisions[start] as usize;
+            Some(
+                self.collisions[start + 1..start + 1 + count]
+                    .iter()
+                    .map(|&entity| entity as usize)
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn entity_index_to_u32(index: usize) -> u32 {
+    let value = u32::try_from(index).expect("compact index entity count exceeds u32 capacity");
+    assert!(
+        value & COLLISION_SLOT_FLAG == 0,
+        "compact index entity count exceeds u31 slot range"
+    );
+    value
 }
 
 fn lookup_index<T, K: Eq + Hash>(
-    buckets: &BTreeMap<u64, IndexBucket>,
+    index: &CompactIndex,
     values: &[T],
     key: &K,
     key_of: impl Fn(&T) -> &K,
 ) -> Option<usize> {
-    lookup_index_with_hasher(buckets, values, key, key_of, key_hash)
-}
-
-fn lookup_index_with_hasher<T, K: Eq>(
-    buckets: &BTreeMap<u64, IndexBucket>,
-    values: &[T],
-    key: &K,
-    key_of: impl Fn(&T) -> &K,
-    hash: impl Fn(&K) -> u64,
-) -> Option<usize> {
-    let bucket = buckets.get(&hash(key))?;
-    match bucket {
-        IndexBucket::One(index) => (key_of(&values[*index]) == key).then_some(*index),
-        IndexBucket::Many(indices) => indices
-            .iter()
-            .copied()
-            .find(|index| key_of(&values[*index]) == key),
-    }
+    index.lookup_with_hasher(values, key, key_of, key_hash)
 }
 
 fn key_hash(key: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     hasher.finish()
-}
-
-fn index_bucket_map_bytes(buckets: &BTreeMap<u64, IndexBucket>) -> u64 {
-    let mut bytes = map_node_bytes::<u64, IndexBucket>(buckets.len());
-    for bucket in buckets.values() {
-        if let IndexBucket::Many(indices) = bucket {
-            bytes = bytes.saturating_add(
-                usize_to_u64(indices.capacity())
-                    .saturating_mul(usize_to_u64(std::mem::size_of::<usize>())),
-            );
-        }
-    }
-    bytes
-}
-
-fn map_node_bytes<K, V>(len: usize) -> u64 {
-    usize_to_u64(len).saturating_mul(usize_to_u64(
-        std::mem::size_of::<K>() + std::mem::size_of::<V>() + 3 * std::mem::size_of::<usize>(),
-    ))
 }
 
 fn usize_to_u64(value: usize) -> u64 {
@@ -734,27 +866,36 @@ mod prepared_index_tests {
     }
 
     #[test]
+    fn mixed_hash_runs_retain_source_positions_and_bound_lookups() {
+        let values = [31u64, 22, 11, 44, 12];
+        let hash = |v: &u64| *v % 10;
+        let index = CompactIndex::build_with_hasher(values.iter(), hash);
+        assert_eq!(index.bucket_entities(1), Some(vec![0, 2]));
+        assert_eq!(index.bucket_entities(2), Some(vec![1, 4]));
+        assert_eq!(index.bucket_entities(4), Some(vec![3]));
+        assert_eq!(index.heap_bytes(), 3 * 12 + 2 * 12);
+        for (expected, value) in values.iter().enumerate() {
+            assert_eq!(
+                index.lookup_with_hasher(&values, value, |v| v, hash),
+                Some(expected)
+            );
+        }
+        for miss in [10, 21, 23, 49] {
+            assert_eq!(index.lookup_with_hasher(&values, &miss, |v| v, hash), None);
+        }
+    }
+
+    #[test]
     fn compact_index_one_bucket_rechecks_the_complete_key() {
         let values = vec!["alpha".to_owned()];
-        let index = build_index_with_hasher(values.iter(), constant_hash);
+        let index = CompactIndex::build_with_hasher(values.iter(), constant_hash);
+        assert_eq!(index.heap_bytes(), 12);
         assert_eq!(
-            lookup_index_with_hasher(
-                &index,
-                &values,
-                &"alpha".to_owned(),
-                |value| value,
-                constant_hash
-            ),
+            index.lookup_with_hasher(&values, &"alpha".to_owned(), |value| value, constant_hash),
             Some(0)
         );
         assert_eq!(
-            lookup_index_with_hasher(
-                &index,
-                &values,
-                &"beta".to_owned(),
-                |value| value,
-                constant_hash
-            ),
+            index.lookup_with_hasher(&values, &"beta".to_owned(), |value| value, constant_hash),
             None
         );
     }
@@ -762,23 +903,38 @@ mod prepared_index_tests {
     #[test]
     fn compact_index_many_bucket_is_collision_safe_for_hits_and_misses() {
         let values = vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()];
-        let index = build_index_with_hasher(values.iter(), constant_hash);
-        assert!(matches!(index.get(&7), Some(IndexBucket::Many(values)) if values == &[0, 1, 2]));
+        let index = CompactIndex::build_with_hasher(values.iter(), constant_hash);
+        assert_eq!(index.bucket_entities(7), Some(vec![0, 1, 2]));
+        assert_eq!(index.heap_bytes(), 28);
         for (expected, value) in values.iter().enumerate() {
             assert_eq!(
-                lookup_index_with_hasher(&index, &values, value, |value| value, constant_hash),
+                index.lookup_with_hasher(&values, value, |value| value, constant_hash),
                 Some(expected)
             );
         }
         assert_eq!(
-            lookup_index_with_hasher(
-                &index,
-                &values,
-                &"delta".to_owned(),
-                |value| value,
-                constant_hash
-            ),
+            index.lookup_with_hasher(&values, &"delta".to_owned(), |value| value, constant_hash),
             None
         );
+    }
+
+    #[test]
+    fn compact_index_reservation_bounds_match_materialized_heap_bytes() {
+        for count in [0usize, 1, 2, 5, 17] {
+            let unique_values = (0..count)
+                .map(|idx| format!("key-{idx}"))
+                .collect::<Vec<_>>();
+            let unique_index = CompactIndex::build_with_hasher(unique_values.iter(), key_hash);
+            let exact = PreparedCatalogCorpus::compact_index_exact_bytes(unique_values.iter());
+            let lower = PreparedCatalogCorpus::compact_index_lower_bytes(count);
+            let upper = PreparedCatalogCorpus::compact_index_upper_bytes(count);
+            assert_eq!(unique_index.heap_bytes(), exact as u64);
+            assert!(lower <= exact && exact <= upper);
+
+            let collided_index =
+                CompactIndex::build_with_hasher(unique_values.iter(), constant_hash);
+            let collided_bytes = collided_index.heap_bytes() as usize;
+            assert!(lower <= collided_bytes && collided_bytes <= upper);
+        }
     }
 }

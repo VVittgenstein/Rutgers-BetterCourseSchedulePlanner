@@ -426,48 +426,33 @@ fn assert_term_routes(routes: &Routes, term: &TermId) {
     assert_eq!(section.section.open.state, LiveOpenStateV1::Open);
 }
 
-fn catalog_estimates(db: &mut OperationalStorage, terms: &[TermId]) -> u64 {
-    let mut term_estimates = Vec::new();
+fn catalog_wire_bytes(db: &mut OperationalStorage, terms: &[TermId]) -> u64 {
+    let mut total = 0;
     for term in terms {
         let mut term_bytes = 0;
         for key in product_target_keys(term) {
             let bytes = target_normalized_catalog_serialized_bytes(db, &key);
-            let estimate = 4 * bytes;
             assert!(bytes >= CAPACITY_NOTE_BYTES as u64);
-            eprintln!(
-                "{term}/{} catalog_json_bytes={bytes} estimate={estimate}",
-                key.campus()
-            );
+            eprintln!("{term}/{} catalog_serialized_bytes={bytes}", key.campus());
             term_bytes += bytes;
         }
-        let estimate = 4 * term_bytes;
         assert!(
-            (264 * MIB..BUDGET).contains(&estimate),
-            "{term}: {estimate}"
+            (66 * MIB..67 * MIB).contains(&term_bytes),
+            "{term}: {term_bytes}"
         );
-        for other in &term_estimates {
-            assert!(
-                estimate + other >= 528 * MIB,
-                "two terms must exceed the 512 MiB budget"
-            );
-        }
-        term_estimates.push(estimate);
-        eprintln!("{term} catalog_json_bytes={term_bytes} estimate={estimate}");
+        total += term_bytes;
+        eprintln!("{term} catalog_serialized_bytes={term_bytes}");
     }
-    term_estimates.iter().sum()
+    total
 }
 
 fn exercise_window(terms: &[TermId], notes: usize) {
     let fixture = Fixture::seeded(terms, notes);
     let targets = window_targets(terms);
     let total = (notes == CAPACITY_NOTE_BYTES).then(|| {
-        let total = catalog_estimates(&mut fixture.storage.lock().unwrap(), terms);
-        let minimum = match targets.len() {
-            9 => 792 * MIB,
-            15 => 1320 * MIB,
-            n => panic!("{n} targets"),
-        };
-        assert!(total >= minimum && total > 719_804_097, "{total}");
+        let total = catalog_wire_bytes(&mut fixture.storage.lock().unwrap(), terms);
+        assert!(matches!(targets.len(), 9 | 15));
+        assert!(total >= targets.len() as u64 * CAPACITY_NOTE_BYTES as u64 && total < BUDGET);
         total
     });
     fixture.assert_residency(&targets, None);
@@ -485,6 +470,12 @@ fn exercise_window(terms: &[TermId], notes: usize) {
 
     for (i, term) in terms.iter().chain(&terms[..1]).enumerate() {
         assert_term_routes(&fixture.routes, term);
+        if notes == CAPACITY_NOTE_BYTES {
+            let bytes = fixture.metrics().resident_estimated_bytes;
+            // The three note buffers account for 66 MiB. The small catalog,
+            // dictionary and window fixtures together occupy less than 1 MiB.
+            assert!((66 * MIB..67 * MIB).contains(&bytes), "{term}: {bytes}");
+        }
         fixture.assert_residency(&targets, Some(term));
         assert_eq!(fixture.builds(), (i as u64 + 1, i as u64 + 1));
     }
@@ -516,11 +507,10 @@ fn exercise_window(terms: &[TermId], notes: usize) {
     );
     if let Some(total) = total {
         let metrics = fixture.metrics();
-        assert!(metrics.peak_estimated_bytes >= 264 * MIB);
+        assert!((66 * MIB..67 * MIB).contains(&metrics.peak_estimated_bytes));
         eprintln!(
-            "{} targets catalog_json_bytes={} estimate={total} peak_estimated_bytes={}",
+            "{} targets catalog_serialized_bytes={total} peak_estimated_bytes={}",
             targets.len(),
-            total / 4,
             metrics.peak_estimated_bytes
         );
     }
@@ -615,7 +605,7 @@ fn raw_generation_and_older_open_overlay_block_the_next_heavy_build() {
     };
     let mut fixture = Fixture::new(observed_now, |db| {
         seed_full_window(db, fixture_now(), &terms[..2], CAPACITY_NOTE_BYTES);
-        assert!(catalog_estimates(db, &terms[..2]) >= 528 * MIB);
+        assert!(catalog_wire_bytes(db, &terms[..2]) >= 132 * MIB);
     });
     options(&fixture.routes, t1, &product_campuses());
     assert_eq!(fixture.builds(), (1, 1));
@@ -1158,5 +1148,43 @@ async fn offline_official_runtime_serves_foreground_term_switches() {
     official.shutdown().await;
     if let Err(panic) = result {
         resume_unwind(panic);
+    }
+}
+
+#[test]
+fn public_eager_window_serves_two_large_terms_within_resident_budget() {
+    let terms = nine_target_terms();
+    let public_terms = &terms[..2];
+    let targets = window_targets(public_terms);
+    let runtime = runtime(ServiceRuntimeV1::Public, fixture_now);
+    let open_runtime = Arc::new(bcsp_application::OpenRuntimeSnapshotRegistry::default());
+
+    let mut storage = OperationalStorage::open_in_memory().unwrap();
+    seed_full_window(
+        &mut storage,
+        fixture_now(),
+        public_terms,
+        CAPACITY_NOTE_BYTES,
+    );
+    let shared = Arc::new(Mutex::new(storage));
+    let status = Arc::new(ServiceStatusRegistry::new(ServiceRuntimeV1::Public));
+    let routes = SharedProductRoutes::new_with_service_status(
+        CountedStorage {
+            db: shared,
+            accesses: Arc::default(),
+        },
+        runtime,
+        open_runtime,
+        status,
+    );
+    let binding = routes.prepared_serving_registry().snapshot().unwrap();
+    let estimated = binding.generation().resident_estimated_bytes();
+    assert!(
+        (132 * MIB..134 * MIB).contains(&estimated),
+        "6-target 22 MiB/target eager snapshot must fit within 132..134 MiB: {estimated}"
+    );
+    assert_discovery(&routes, &targets);
+    for term in public_terms {
+        assert_term_routes(&routes, term);
     }
 }

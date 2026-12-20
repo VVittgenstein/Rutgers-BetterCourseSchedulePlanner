@@ -173,20 +173,7 @@ impl<'a> Monitor<'a> {
         p.check_cancelled()?;
         let service = q.service_status(p)?;
         p.check_cancelled()?;
-        for key in &self.keys {
-            if !service
-                .term_window
-                .visible_terms
-                .iter()
-                .any(|t| &t.term == key.term() && t.watchable)
-            {
-                return Err(CliError::cli(
-                    CliErrorCode::NotWatchable,
-                    format!("Term {} is outside the watchable window.", key.term()),
-                )
-                .with_detail(json!({"section":key})));
-            }
-        }
+        watch::require_watchable(&self.keys, &service.term_window, CliErrorCode::NotWatchable)?;
         let mut candidates = BTreeSet::new();
         for request in open::batch_requests(&self.keys) {
             p.check_cancelled()?;

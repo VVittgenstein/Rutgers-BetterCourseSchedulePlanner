@@ -449,7 +449,7 @@ impl ColdReference {
 async fn check_service_status(
     http: &PublicSession,
     cold: &ColdReference,
-    terms: &[SeededTerm; 2],
+    terms: &[SeededTerm; 3],
     scope: Option<&SeededTarget>,
 ) -> WindowResult<()> {
     let query = scope.map(|t| {
@@ -482,6 +482,21 @@ async fn check_service_status(
     assert_eq!(actual.runtime, ServiceRuntimeV1::Public);
     assert_eq!(actual.term_window.current_term, terms[0].term);
     assert_eq!(actual.term_window.next_term, terms[1].term);
+    assert_eq!(actual.targets.len(), 9);
+    assert_eq!(actual.term_window.visible_terms.len(), 3);
+    assert_eq!(actual.automatic_term_summaries.len(), 3);
+    for (i, seeded) in terms.iter().enumerate() {
+        let visible = &actual.term_window.visible_terms[i];
+        assert_eq!(visible.term, seeded.term);
+        assert_eq!(visible.relative_offset, i as i8);
+        assert!(visible.auto_managed && visible.watchable && !visible.manual_pull_allowed);
+        let summary = &actual.automatic_term_summaries[i];
+        assert_eq!(summary.term, seeded.term);
+        assert_eq!(
+            (summary.ready_target_count, summary.total_target_count),
+            (2, 3)
+        );
+    }
     assert_eq!(
         actual
             .targets
@@ -500,7 +515,7 @@ async fn check_service_status(
 async fn check_discovery(
     http: &PublicSession,
     cold: &mut ColdReference,
-    terms: &[SeededTerm; 2],
+    terms: &[SeededTerm; 3],
 ) -> WindowResult<()> {
     let before = OffsetDateTime::now_utc();
     let actual: CatalogDiscoveryResponseV1 = http
@@ -1164,7 +1179,7 @@ async fn check_open(
 async fn check_public_window(
     http: &PublicSession,
     path: &Path,
-    terms: &[SeededTerm; 2],
+    terms: &[SeededTerm; 3],
     keys: &[TermCampusKey],
 ) -> WindowResult<()> {
     let build_at = OffsetDateTime::now_utc();
@@ -1194,7 +1209,11 @@ async fn check_public_window(
     }
     check_discovery(http, &mut cold, terms).await?;
     check_service_status(http, &cold, terms, None).await?;
-    for (term, other) in [(&terms[0], &terms[1]), (&terms[1], &terms[0])] {
+    for (term, other) in [
+        (&terms[0], &terms[1]),
+        (&terms[1], &terms[0]),
+        (&terms[2], &terms[1]),
+    ] {
         check_service_status(http, &cold, terms, Some(&term.targets[0])).await?;
         check_options(http, &mut cold, &term.targets).await?;
         check_validation(http, &cold, term, other).await?;
@@ -1205,7 +1224,7 @@ async fn check_public_window(
             check_open(http, &mut cold, target).await?;
         }
     }
-    // Revisit current after every next-term endpoint has run.
+    // Revisit current after querying both later terms.
     check_term_searches(http, &cold, &terms[0], fresh_until).await
 }
 
@@ -1395,7 +1414,7 @@ async fn run_public_window_attempt(root: &Path, start: OffsetDateTime) -> Window
     let initial = registry.snapshot();
 
     let config =
-        PublicHostConfig::try_new("127.0.0.1:0".parse().unwrap(), ORIGIN, "two-terms").unwrap();
+        PublicHostConfig::try_new("127.0.0.1:0".parse().unwrap(), ORIGIN, "three-terms").unwrap();
     let routes = Arc::new(TracedPublicRoutes {
         routes,
         dispatch: dispatch.clone(),
@@ -1521,11 +1540,11 @@ async fn run_public_window_attempt(root: &Path, start: OffsetDateTime) -> Window
     directory
         .close()
         .expect("release both serving and cold SQLite handles");
-    shutdown.expect("drain the two-term Public host");
+    shutdown.expect("drain the three-term Public host");
     assert!(drained, "{STORAGE_DRAIN_FAILURE}");
     assert_eq!(
         startup_publishes, 1,
-        "both terms in one startup publication"
+        "all three terms in one startup publication"
     );
     assert_eq!(service_runtime, ServiceRuntimeV1::Public);
     let publishes = count.load(Ordering::Relaxed);
@@ -1560,9 +1579,9 @@ fn public_window_closes_the_attempt_when_the_rutgers_day_changes() {
 }
 
 #[test]
-fn public_two_term_publication_matches_reference() {
+fn public_three_term_publication_matches_reference() {
     isolated_window_test(
-        "public_two_term_publication_matches_reference",
+        "public_three_term_publication_matches_reference",
         async |root| {
             if let Err(ReseedWindow::CalendarRollover) =
                 run_public_window_attempt(root, OffsetDateTime::now_utc()).await

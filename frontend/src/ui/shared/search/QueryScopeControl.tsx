@@ -218,6 +218,7 @@ const QUERY_SCOPE_CSS = String.raw`
 .query-scope[data-scope-layout='local-2x5'] [data-scope-cell='search'] { grid-column: 2; grid-row: 5; }
 .query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='term-0'] { grid-column: 1; grid-row: 1; }
 .query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='term-1'] { grid-column: 1; grid-row: 2; }
+.query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='term-2'] { grid-column: 1; grid-row: 3; }
 .query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='campus-NB'] { grid-column: 2; grid-row: 1; }
 .query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='campus-NK'] { grid-column: 2; grid-row: 2; }
 .query-scope[data-scope-layout='public-2x3-search'] [data-scope-cell='campus-CM'] { grid-column: 2; grid-row: 3; }
@@ -279,7 +280,7 @@ function visibleTerms(status: ServiceStatus | null): readonly ServiceVisibleTerm
   if (status === null || !isServiceStatusV2(status)) return [];
   const requiredOffsets = status.runtime === 'LOCAL'
     ? new Set([-2, -1, 0, 1, 2])
-    : new Set([0, 1]);
+    : new Set([0, 1, 2]);
   return [...status.termWindow.visibleTerms]
     .filter(({ relativeOffset }) => requiredOffsets.has(relativeOffset))
     .sort((left, right) => left.relativeOffset - right.relativeOffset);

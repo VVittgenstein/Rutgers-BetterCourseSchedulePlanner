@@ -137,8 +137,11 @@ fn watch_target_supported(section: &SectionKey) -> bool {
 }
 
 fn watch_term_in_range(section: &SectionKey, now: OffsetDateTime) -> bool {
-    RutgersTermWindow::at(now, RutgersTermWindowScope::Public).is_ok_and(|window| {
-        section.term() == window.current_term() || section.term() == window.next_term()
+    RutgersTermWindow::at(now, RutgersTermWindowScope::Local).is_ok_and(|window| {
+        window
+            .visible_terms()
+            .iter()
+            .any(|term| term.watchable() && term.term() == section.term())
     })
 }
 
@@ -466,6 +469,23 @@ mod tests {
             admission_from_projection(Err(OpenProjectionError::TargetNotPublished)),
             WatchStartAdmission::TargetUnavailable
         );
+    }
+
+    #[test]
+    fn watch_admission_excludes_past_terms_and_terms_beyond_offset_two() {
+        let now = time::macros::datetime!(2026-07-17 12:00 UTC);
+        for (term, expected) in [
+            ("92025", false),
+            ("02026", false),
+            ("12026", false),
+            ("72026", true),
+            ("92026", true),
+            ("02027", true),
+            ("12027", false),
+        ] {
+            let section = SectionKey::try_new(term, "NB", "12345").unwrap();
+            assert_eq!(watch_term_in_range(&section, now), expected, "{term}");
+        }
     }
 
     #[test]

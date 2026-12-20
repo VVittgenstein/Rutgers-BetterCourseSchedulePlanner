@@ -622,19 +622,13 @@ function ReadyRuntime({
     undefined,
     searchSession.state.appliedScope ?? undefined,
   );
-  const watchableTermKey = service.snapshot !== null && isServiceStatusV2(service.snapshot)
-    ? `${service.snapshot.termWindow.currentTerm}\u0000${service.snapshot.termWindow.nextTerm}`
-    : '';
+  const watchableTerms = service.snapshot !== null && isServiceStatusV2(service.snapshot)
+    ? service.snapshot.termWindow.visibleTerms.filter((term) => term.watchable).map((term) => term.term)
+    : [];
+  const watchableTermKey = watchableTerms.join('\u0000');
   useEffect(() => {
-    if (service.snapshot !== null && isServiceStatusV2(service.snapshot)) {
-      updateWatchableTerms([
-        service.snapshot.termWindow.currentTerm,
-        service.snapshot.termWindow.nextTerm,
-      ]);
-    } else {
-      updateWatchableTerms([]);
-    }
-  }, [service.snapshot, updateWatchableTerms, watchableTermKey]);
+    updateWatchableTerms(watchableTerms);
+  }, [updateWatchableTerms, watchableTermKey]);
   const { retry, state } = useShellDataState(runtime, service.revision, service.snapshot);
   if (state.status === 'LOADING') {
     return <><ServiceStatusPublisher resource={service} /><InitialState detail={t('app.loading_body')} heading={t('app.loading_title')} kind="loading" /></>;

@@ -438,17 +438,18 @@ async fn unassigned_fts_row_keeps_the_damaged_targets_recovery_ticket() {
 async fn unreadable_fts_keeps_a_damaged_targets_ticket_across_term_windows() {
     let f = fixture();
     let nb = target_key("92026", "NB");
-    let nk = target_key("02027", "NK");
+    // Spring 2027 enters the three-term Public window in September (offset +3 to +2).
+    let nk = target_key("12027", "NK");
     publish_discovery_targets(
         &mut f.storage.lock().unwrap(),
-        &[("92026", true), ("02027", true)],
-        &[("92026", "NB", true), ("02027", "NK", true)],
+        &[("92026", true), ("12027", true)],
+        &[("92026", "NB", true), ("12027", "NK", true)],
         20,
     );
     publish_ready_target(&f.storage, &nb, 21);
     publish_ready_target(&f.storage, &nk, 24);
     let raw = Connection::open(fixture_database(&f)).unwrap();
-    let (row, fingerprint) = fts_row(&raw, "02027/NK");
+    let (row, fingerprint) = fts_row(&raw, "12027/NK");
     let now = Arc::new(Mutex::new(window_now()));
     let clock = {
         let now = now.clone();

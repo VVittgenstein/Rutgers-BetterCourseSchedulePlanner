@@ -158,10 +158,14 @@ const readyStatus = {
       { term: '12026', relativeOffset: -1, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
       { term: TERM, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
       { term: NEXT_TERM, relativeOffset: 1, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-      { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
+      { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
     ],
   },
-  automaticTermSummaries: [{ term: TERM, readyTargetCount: 1, totalTargetCount: 3 }],
+  automaticTermSummaries: [
+    { term: TERM, readyTargetCount: 1, totalTargetCount: 3 },
+    { term: NEXT_TERM, readyTargetCount: 0, totalTargetCount: 0 },
+    { term: '02027', readyTargetCount: 0, totalTargetCount: 0 },
+  ],
   operations: [],
   targets: [{
     target: { campus: 'NB', term: TERM }, primary: true,

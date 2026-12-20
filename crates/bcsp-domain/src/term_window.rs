@@ -16,7 +16,7 @@ pub enum RutgersTermWindowScope {
 impl RutgersTermWindowScope {
     const fn offset_bounds(self) -> (i8, i8) {
         match self {
-            Self::Public => (0, 1),
+            Self::Public => (0, 2),
             Self::Local => (-2, 2),
         }
     }
@@ -142,11 +142,11 @@ impl RutgersVisibleTerm {
     }
 
     pub const fn watchable(&self) -> bool {
-        matches!(self.relative_offset, 0 | 1)
+        matches!(self.relative_offset, 0..=2)
     }
 
     pub const fn auto_managed(&self) -> bool {
-        matches!(self.relative_offset, 0 | 1)
+        matches!(self.relative_offset, 0..=2)
     }
 }
 
@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn public_window_only_exposes_current_and_next() {
+    fn public_window_exposes_three_watchable_auto_managed_terms() {
         let window = RutgersTermWindow::at(
             at_utc(2026, Month::July, 17, 12),
             RutgersTermWindowScope::Public,
@@ -564,13 +564,18 @@ mod tests {
                 .iter()
                 .map(|term| (term.term().as_str(), term.relative_offset()))
                 .collect::<Vec<_>>(),
-            vec![("72026", 0), ("92026", 1)]
+            vec![("72026", 0), ("92026", 1), ("02027", 2)]
         );
-        assert!(window.visible_terms().iter().all(|term| term.watchable()));
+        assert!(
+            window
+                .visible_terms()
+                .iter()
+                .all(|term| term.watchable() && term.auto_managed())
+        );
     }
 
     #[test]
-    fn local_watchability_and_auto_management_only_cover_current_and_next() {
+    fn local_watchability_and_auto_management_exclude_only_past_terms() {
         let window = RutgersTermWindow::at(
             at_utc(2026, Month::July, 17, 12),
             RutgersTermWindowScope::Local,
@@ -592,7 +597,7 @@ mod tests {
                 (-1, false, false),
                 (0, true, true),
                 (1, true, true),
-                (2, false, false),
+                (2, true, true),
             ]
         );
     }
@@ -685,6 +690,30 @@ mod tests {
                 .map(|source| source.academic_year),
             Some("2030-2031")
         );
+    }
+
+    #[test]
+    fn third_term_requires_published_dates_at_the_winter_rollover() {
+        for scope in [
+            RutgersTermWindowScope::Public,
+            RutgersTermWindowScope::Local,
+        ] {
+            let fall = RutgersTermWindow::at(at_utc(2027, Month::December, 23, 4), scope)
+                .expect("December 22 in New York still includes Spring 2028");
+            assert_eq!(
+                fall.visible_terms().last().unwrap().term().as_str(),
+                "12028"
+            );
+
+            let error = RutgersTermWindow::at(at_utc(2027, Month::December, 23, 5), scope)
+                .expect_err("Winter 2028 requires the unpublished Summer 2028 dates");
+            assert_eq!(
+                error,
+                RutgersTermWindowError::CalendarOutOfRange {
+                    rutgers_day: Date::constant(2027, 12, 23),
+                }
+            );
+        }
     }
 
     #[test]

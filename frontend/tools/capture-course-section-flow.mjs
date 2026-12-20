@@ -1,4 +1,7 @@
-import { assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
+import {
+  assertPointer, browserLaunchOptions, captureLivePage, fixtureReadyTargets, fixtureTargetVersions, fixtureTermSummaries,
+  fixtureTermWindow, installCaptureBuild, touchOptions, useOfflineFixture,
+} from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -16,7 +19,7 @@ const filterSchema = JSON.parse(await readFile(
 ));
 const observedAt = '2026-07-15T03:09:30.000Z';
 const currentTerm = '72026';
-const nextTerm = '92026';
+const automaticTerms = [currentTerm, '92026', '02027'];
 const campuses = ['NB', 'NK', 'CM'];
 const known = (value) => ({ knowledge: 'KNOWN', presence: { presence: 'PRESENT', value } });
 const success = (data) => ({ protocolVersion: 1, data });
@@ -57,7 +60,7 @@ const discovery = {
       target: { campus: 'NB', term: currentTerm },
     };
   }),
-  targets: [currentTerm, nextTerm].flatMap((term) => campuses.map((campus) => ({
+  targets: automaticTerms.flatMap((term) => campuses.map((campus) => ({
     campusLabel: known(campus),
     key: { campus, term },
     provenance,
@@ -65,40 +68,22 @@ const discovery = {
   }))),
 };
 
-const visibleTerms = [
-  { term: '02026', relativeOffset: -2, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-  { term: '12026', relativeOffset: -1, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-  { term: currentTerm, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-  { term: nextTerm, relativeOffset: 1, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-  { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-];
+const termWindow = fixtureTermWindow({
+  historical: ['02026', '12026'],
+  automatic: automaticTerms,
+  published: ['02026', '12026', ...automaticTerms],
+});
+const targets = fixtureReadyTargets(termWindow, campuses, point);
 const serviceStatus = {
   contractVersion: 2,
   observedAt,
   runtime: 'LOCAL',
   level: 'READY',
   discovery: discovery.status,
-  termWindow: { currentTerm, nextTerm, visibleTerms },
-  automaticTermSummaries: [
-    { term: currentTerm, readyTargetCount: 3, totalTargetCount: 3 },
-    { term: nextTerm, readyTargetCount: 3, totalTargetCount: 3 },
-  ],
+  termWindow,
+  automaticTermSummaries: fixtureTermSummaries(termWindow, targets),
   operations: [],
-  targets: visibleTerms.flatMap(({ term, relativeOffset }) => campuses.map((campus, index) => {
-    const usable = relativeOffset === 0 || relativeOffset === 1;
-    return {
-      target: { campus, term },
-      primary: relativeOffset === 0 && index === 0,
-      snapshotAvailability: usable ? 'READY' : 'UNREQUESTED',
-      workState: 'IDLE',
-      stage: null,
-      usable,
-      catalogContentVersion: usable ? point.contentVersion : null,
-      lastCompleteAt: usable ? observedAt : null,
-      nextRetryAt: null,
-      error: null,
-    };
-  })),
+  targets,
   issues: [],
 };
 
@@ -269,7 +254,7 @@ async function installApi(page, requests) {
         body: JSON.stringify(success({
           contractVersion: 3,
           field: request.field,
-          targetVersions: [],
+          targetVersions: fixtureTargetVersions(request, point),
           options,
           truncated: false,
         })),

@@ -7,13 +7,16 @@ import { act, within, cleanup, fireEvent, render, screen, waitFor } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { lookupMessage } from '../src/ui/shared/i18n/contract';
+import { BcspI18nProvider } from '../src/ui/shared/i18n/runtime';
+import { SharedApplication } from '../src/ui/shared/SharedApplication';
+import { ProductRuntimeProvider } from '../src/ui/shared/product';
 import { PublicCompositionRoot } from '../src/ui/public/PublicCompositionRoot';
 import { BCSP_SHELL_CSS, ShellStyles } from '../src/ui/shared/application';
 import { ActionButton, BCSP_DESIGN_SYSTEM_CSS, DesignSystemStyles } from '../src/ui/shared/design-system';
 import { SEARCH_WORKSPACE_CSS } from '../src/ui/shared/search';
 import { FILTER_PANEL_CSS } from '../src/ui/shared/search/filters/FilterPanel';
 import { SEARCH_RESULTS_CSS } from '../src/ui/shared/search/results';
-import { WATCH_WORKSPACE_CSS } from '../src/ui/shared/watch';
+import { WATCH_WORKSPACE_CSS, type WatchIntentPort } from '../src/ui/shared/watch';
 import type {
   CatalogDiscoveryResponseV1,
   FilterSchemaV1,
@@ -29,6 +32,7 @@ const BOOTSTRAP = {
 const OBSERVED_AT = '2026-07-14T16:30:00.000Z';
 const TERM = '72026';
 const NEXT_TERM = '92026';
+const FUTURE_TERM = '02027';
 
 const filterSchema = JSON.parse(readFileSync(
   resolve(process.cwd(), '../crates/bcsp-contracts/tests/golden/filter-schema-v1.json'),
@@ -134,6 +138,14 @@ function hydratedDiscovery(version = 7): CatalogDiscoveryResponseV1 {
       provenance: { kind: 'CATALOG' as const, contentVersion: item.contentVersion, catalog: item.provenance } })) };
 }
 
+function automaticTermSummaries(readyTargetCount: number, totalTargetCount: number) {
+  return [
+    { term: TERM, readyTargetCount, totalTargetCount },
+    { term: NEXT_TERM, readyTargetCount: 0, totalTargetCount: 0 },
+    { term: FUTURE_TERM, readyTargetCount: 0, totalTargetCount: 0 },
+  ];
+}
+
 function serviceStatus(
   level: ServiceStatusV2['level'] = 'READY',
   availability: 'CURRENT' | 'STALE' | 'UNAVAILABLE' = 'CURRENT',
@@ -175,12 +187,10 @@ function serviceStatus(
       visibleTerms: [
         { term: TERM, relativeOffset: 0, publication: targetCount > 0 ? 'PUBLISHED' : 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
         { term: NEXT_TERM, relativeOffset: 1, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
+        { term: FUTURE_TERM, relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
       ],
     },
-    automaticTermSummaries: [
-      { term: TERM, readyTargetCount, totalTargetCount: targetCount || 3 },
-      { term: NEXT_TERM, readyTargetCount: 0, totalTargetCount: 0 },
-    ],
+    automaticTermSummaries: automaticTermSummaries(readyTargetCount, targetCount || 3),
     targets,
   };
 }
@@ -273,7 +283,9 @@ describe('P7.2 responsive product shell', () => {
 
     expect(view.container.querySelectorAll('[data-filter-row]')).toHaveLength(16);
     expect(screen.getByText('All course data is ready', { selector: '.bcsp-service-status__headline' })).toBeTruthy();
-    expect(screen.getAllByText('2/2', { selector: '.bcsp-service-status__counts dd' })).toHaveLength(1);
+    expect([...view.container.querySelectorAll('.bcsp-service-status__counts div')]
+      .map((row) => [row.querySelector('dt')?.textContent, row.querySelector('dd')?.textContent]))
+      .toEqual([[TERM, '2/2'], [NEXT_TERM, '0/0'], [FUTURE_TERM, '0/0']]);
     expect(screen.getByRole('group', { name: 'Interface language' })).toBeTruthy();
     expect(screen.queryByRole('link', { name: /Sections/u })).toBeNull();
     expect(screen.getAllByRole('link', { name: /Courses|Watch desk/u })).toHaveLength(2);
@@ -291,10 +303,7 @@ describe('P7.2 responsive product shell', () => {
     const second = complete.targets[1]!;
     const partial: ServiceStatusV2 = {
       ...complete,
-      automaticTermSummaries: [
-        { term: TERM, readyTargetCount: 1, totalTargetCount: 2 },
-        { term: NEXT_TERM, readyTargetCount: 0, totalTargetCount: 0 },
-      ],
+      automaticTermSummaries: automaticTermSummaries(1, 2),
       targets: [complete.targets[0]!, {
         ...second,
         catalogContentVersion: null,
@@ -432,7 +441,7 @@ describe('P7.2 responsive product shell', () => {
       async () => serviceStatus('INITIALIZING', 'UNAVAILABLE', 0),
     ));
     expect(await screen.findByRole('heading', { name: 'Search courses' })).toBeTruthy();
-    expect(screen.getAllByRole('radio', { name: /Summer 2026|Fall 2026/u })).toHaveLength(2);
+    expect(screen.getAllByRole('radio', { name: /Summer 2026|Fall 2026|Winter 2027/u })).toHaveLength(3);
     expect(document.querySelector('.query-scope')?.textContent).toContain('Not loaded 0/3');
     expect(screen.getByRole('button', { name: 'Apply' }).hasAttribute('disabled')).toBe(true);
     expect(document.querySelector('.bcsp-service-status')?.hasAttribute('data-expanded')).toBe(false);
@@ -560,6 +569,63 @@ describe('P7.2 responsive product shell', () => {
     expect(searchCourses).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['PUBLIC', 'LOCAL'] as const)('starts only watchable selections from the %s term window', async (mode) => {
+    const base = serviceStatus();
+    const visibleTerms: ServiceStatusV2['termWindow']['visibleTerms'] = mode === 'PUBLIC'
+      ? base.termWindow.visibleTerms
+      : [
+          { term: '02026', relativeOffset: -2, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
+          { term: '12026', relativeOffset: -1, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
+          ...base.termWindow.visibleTerms,
+        ];
+    const status = { ...base, runtime: mode, termWindow: { ...base.termWindow, visibleTerms } };
+    let snapshot = status;
+    const port = runtimeWith(async () => discovery(), undefined, async () => snapshot);
+    const runtime = { ...port, watch: { ...port.watch, state: 'OPEN' as const } };
+    const submitBatch = vi.fn<NonNullable<WatchIntentPort['submitBatch']>>().mockResolvedValue({
+      outcome: 'COMMITTED', maximum: null, snapshot: null,
+    });
+    const watchIntent: WatchIntentPort = {
+      read: async () => ({ generation: 1, entries: [] }), submit: vi.fn(), submitBatch,
+    };
+    const initialSelectedSections = ['02026', '12026', TERM, NEXT_TERM, FUTURE_TERM].map((term, index) => ({
+      term, campus: 'NB', index: String(10001 + index),
+    }));
+    render(<BcspI18nProvider initialLocale="en-US">
+      <ProductRuntimeProvider state={{ status: 'READY', runtime }}>
+        <SharedApplication experience={{ initialSelectedSections, watchIntent: mode === 'LOCAL' ? watchIntent : undefined }} />
+      </ProductRuntimeProvider>
+    </BcspI18nProvider>);
+    await screen.findByRole('heading', { name: 'Filters' });
+    fireEvent.click(screen.getByRole('link', { name: /Watch desk/u }));
+    const row = (index: string) => within(screen.getByRole('link', { name: index }).closest('li')!);
+    for (const index of ['10001', '10002']) {
+      expect(row(index).getByText('Outside watch range').dataset.state).toBe('OUT_OF_RANGE');
+      expect(row(index).getByRole('button', { name: 'Remove' }).hasAttribute('disabled')).toBe(false);
+    }
+    expect(row('10005').queryByText('Outside watch range')).toBeNull();
+
+    // A status poll can change eligibility without changing the current or next term IDs.
+    snapshot = { ...status, termWindow: { ...status.termWindow, visibleTerms: visibleTerms.map((term) =>
+      term.relativeOffset === 2 ? { ...term, watchable: false } : term) } };
+    await act(async () => { window.dispatchEvent(new Event('online')); });
+    expect(row('10005').getByText('Outside watch range')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Start selected · 2' })).toBeTruthy();
+    snapshot = status;
+    await act(async () => { window.dispatchEvent(new Event('online')); });
+    const start = screen.getByRole('button', { name: 'Start selected · 3' });
+    await act(async () => { fireEvent.click(start); });
+    const expected = initialSelectedSections.slice(2);
+    if (mode === 'LOCAL') {
+      expect(submitBatch.mock.calls[0]?.[0].map(({ section }) => section)).toEqual(expected);
+    } else {
+      expect(runtime.watch.send).toHaveBeenCalledWith({
+        type: 'START_WATCH', items: expected.map((sectionKey) => ({ sectionKey, policy: expect.any(Object) })),
+      });
+    }
+    fireEvent.click(screen.getByRole('link', { name: /Courses/u }));
+  });
+
   it('renders the Rust V2 term summaries, operation and diagnostic code', async () => {
     const status: ServiceStatusV2 = JSON.parse(readFileSync(resolve(process.cwd(), '../crates/bcsp-contracts/tests/golden/service-status-v2.json'), 'utf8'));
     const original = structuredClone(status);
@@ -567,7 +633,9 @@ describe('P7.2 responsive product shell', () => {
     await screen.findByRole('heading', { name: 'Filters' });
     const card = screen.getByRole('region', { name: 'System status' });
     expect(card.querySelector('.bcsp-service-status__operation')?.textContent).toContain('Loading the course catalog');
-    expect([...card.querySelectorAll('dd')].map((dd) => dd.textContent)).toEqual(['1/12', '0/12']);
+    expect([...card.querySelectorAll('dd')].map((dd) => dd.textContent)).toEqual(
+      status.automaticTermSummaries.map(({ readyTargetCount, totalTargetCount }) => `${readyTargetCount}/${totalTargetCount}`),
+    );
     expect(card.querySelector('details')?.textContent).toContain('OPEN_UPSTREAM_TRANSPORT');
     expect(screen.getByRole('radio', { name: /Spring 2026/u })).toBeTruthy();
     expect(status).toEqual(original);
@@ -639,14 +707,14 @@ describe('P7.2 responsive product shell', () => {
 
   it('announces only the interruption or service level while both visible term descriptions track progress', async () => {
     const base = serviceStatus('PARTIALLY_READY', 'CURRENT', 3);
-    let state = { ...base, automaticTermSummaries: [{ term: TERM, readyTargetCount: 1, totalTargetCount: 3 }] };
+    let state = { ...base, automaticTermSummaries: automaticTermSummaries(1, 3) };
     const view = renderShell(runtimeWith(async () => discovery(), undefined, async () => state));
     await screen.findByRole('heading', { name: 'Filters' });
     const live = view.container.querySelector('.bcsp-service-status [role="status"]')!;
     const mutations = vi.fn(); const observer = new MutationObserver(mutations);
     observer.observe(live, { subtree: true, characterData: true, childList: true });
     try {
-      state = { ...state, automaticTermSummaries: [{ term: TERM, readyTargetCount: 2, totalTargetCount: 3 }] };
+      state = { ...state, automaticTermSummaries: automaticTermSummaries(2, 3) };
       await act(async () => { window.dispatchEvent(new Event('online')); });
       expect(mutations).not.toHaveBeenCalled();
       expect(view.container.querySelector('.bcsp-service-status__headline')?.textContent).toContain('Partially available 2/3');
@@ -760,7 +828,7 @@ describe('P7.2 responsive product shell', () => {
     const base = serviceStatus('PARTIALLY_READY', 'CURRENT', kind === 'no targets' ? 0 : 3);
     const scheduled = kind === 'scheduled' || kind === 'retry timestamp' || kind === 'issue retry';
     const state: ServiceStatusV2 = { ...base,
-      automaticTermSummaries: [{ term: TERM, readyTargetCount: kind === 'partial' ? 1 : 0, totalTargetCount: base.targets.length }],
+      automaticTermSummaries: automaticTermSummaries(kind === 'partial' ? 1 : 0, base.targets.length),
       targets: base.targets.map((target, i) => ({ ...target, usable: kind === 'partial' && i === 0,
         snapshotAvailability: kind === 'unrequested' ? 'UNREQUESTED' : 'NO_COMPLETE_SNAPSHOT',
         workState: kind === 'scheduled' || kind === 'terminal' ? 'RETRY_WAIT' : 'IDLE',

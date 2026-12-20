@@ -1,4 +1,7 @@
-import { assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
+import {
+  assertPointer, browserLaunchOptions, captureLivePage, fixtureTargetVersions, fixtureTermSummaries, fixtureTermWindow,
+  installCaptureBuild, touchOptions, useOfflineFixture,
+} from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -15,6 +18,7 @@ const filterSchema = JSON.parse(await readFile(
   'utf8',
 ));
 const observedAt = '2026-07-14T16:30:00.000Z';
+const currentTerm = '72026';
 
 const point = {
   contentVersion: 7,
@@ -40,9 +44,9 @@ function discovery(availability, targetCount = 5) {
   ];
   const targets = campus.slice(0, targetCount).map(([code, label]) => ({
     campusLabel: known(label),
-    key: { campus: code, term: '2026-9' },
+    key: { campus: code, term: currentTerm },
     provenance,
-    termLabel: known('Fall 2026'),
+    termLabel: known('Summer 2026'),
   }));
   return {
     contractVersion: 1,
@@ -72,18 +76,28 @@ function discovery(availability, targetCount = 5) {
 }
 
 function serviceStatus(level, phase, availability, targetCount = 5) {
-  const discoveryStatus = discovery(availability, targetCount).status;
-  const catalogAvailable = level === 'INITIALIZING' || level === 'ERROR' ? 0 : targetCount;
-  const openAvailable = level === 'READY' || level === 'DEGRADED' ? targetCount : 0;
-  const stale = level === 'DEGRADED';
-  const targets = discovery(availability, targetCount).targets.map(({ key }, index) => ({
-    catalogAvailability: catalogAvailable === 0 ? 'UNAVAILABLE' : stale ? 'STALE' : 'CURRENT',
-    catalogContentVersion: catalogAvailable === 0 ? null : point.contentVersion,
-    openAvailability: openAvailable === 0 ? 'UNAVAILABLE' : stale ? 'STALE' : 'CURRENT',
-    primary: index === 0,
-    searchAvailable: catalogAvailable > 0,
-    target: key,
-  }));
+  const catalog = discovery(availability, targetCount);
+  const termWindow = fixtureTermWindow({
+    historical: ['02026', '12026'],
+    automatic: [currentTerm, '92026', '02027'],
+    published: [currentTerm],
+  });
+  const targets = catalog.targets.map(({ key }, index) => {
+    const loading = phase === 'OPEN_FETCH' && index === 0;
+    const usable = !loading && level !== 'INITIALIZING' && level !== 'ERROR';
+    return {
+      target: key,
+      primary: index === 0,
+      usable,
+      snapshotAvailability: usable ? 'READY' : 'NO_COMPLETE_SNAPSHOT',
+      catalogContentVersion: usable ? point.contentVersion : null,
+      lastCompleteAt: usable ? observedAt : null,
+      workState: loading ? 'RUNNING' : phase === 'RETRY_WAIT' ? 'RETRY_WAIT' : 'IDLE',
+      stage: loading ? phase : null,
+      nextRetryAt: phase === 'RETRY_WAIT' ? '2026-07-14T16:31:00.000Z' : null,
+      error: null,
+    };
+  });
   const issues = level === 'DEGRADED' || level === 'ERROR'
     ? [{
       code: level === 'DEGRADED' ? 'OPEN_LKG_STALE' : 'DISCOVERY_UNAVAILABLE',
@@ -95,33 +109,14 @@ function serviceStatus(level, phase, availability, targetCount = 5) {
     }]
     : [];
   return {
-    catalog: {
-      availableTargetCount: catalogAvailable,
-      currentTargetCount: stale ? 0 : catalogAvailable,
-      staleTargetCount: stale ? catalogAvailable : 0,
-      totalTargetCount: targetCount,
-      unavailableTargetCount: targetCount - catalogAvailable,
-    },
-    contractVersion: 1,
-    discovery: discoveryStatus,
+    contractVersion: 2,
+    discovery: catalog.status,
+    termWindow,
+    automaticTermSummaries: fixtureTermSummaries(termWindow, targets),
     issues: level === 'DEGRADED' ? Array.from({ length: 60 }, (_, index) => ({ ...issues[0], code: 'DIAGNOSTIC_' + index })) : issues,
     level,
     observedAt,
-    open: {
-      availableTargetCount: openAvailable,
-      currentTargetCount: stale ? 0 : openAvailable,
-      staleTargetCount: stale ? openAvailable : 0,
-      totalTargetCount: targetCount,
-      unavailableTargetCount: targetCount - openAvailable,
-    },
-    operation: {
-      nextRetryAt: phase === 'RETRY_WAIT' ? '2026-07-14T16:31:00.000Z' : null,
-      phase,
-      startedAt: observedAt,
-      target: ['CATALOG_FETCH', 'CATALOG_PROCESS', 'CATALOG_PUBLISH', 'OPEN_FETCH'].includes(phase)
-        ? targets[0]?.target ?? null
-        : null,
-    },
+    operations: targets.filter(({ stage }) => stage !== null).map(({ target, stage }) => ({ target, stage, startedAt: observedAt })),
     runtime: 'LOCAL',
     targets,
   };
@@ -195,7 +190,7 @@ try {
           contractVersion: 3,
           field: request.field,
           options,
-          targetVersions: [],
+          targetVersions: fixtureTargetVersions(request, point),
           truncated: false,
         })),
         contentType: 'application/json',

@@ -16,6 +16,7 @@ use bcsp_public_operations::PublicOperationalStore;
 use bcsp_public_runtime::{
     PUBLIC_WATCH_PATH, PUBLIC_WS_SUBPROTOCOL, PublicHostConfig, build_runtime_for,
 };
+use bcsp_watch::WatchStartAdmission;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -49,7 +50,9 @@ async fn production_composition_serves_seeded_catalog_and_section_data() {
     let dir = tempfile::tempdir().unwrap();
     let now = OffsetDateTime::now_utc();
     let window = RutgersTermWindow::at(now, RutgersTermWindowScope::Public).unwrap();
-    let target = TermCampusKey::try_new(window.next_term().as_str(), "NB").unwrap();
+    let third = &window.visible_terms()[2];
+    assert_eq!(third.relative_offset(), 2);
+    let target = TermCampusKey::try_new(third.term().as_str(), "NB").unwrap();
     let section = {
         let mut store = PublicOperationalStore::open_for_state_root(dir.path()).unwrap();
         support::seed(store.storage_mut(), &target, now)
@@ -59,6 +62,17 @@ async fn production_composition_serves_seeded_catalog_and_section_data() {
     let config =
         PublicHostConfig::try_new("127.0.0.1:0".parse().unwrap(), ORIGIN, "seeded").unwrap();
     let runtime = build_runtime_for(config, dir.path()).await.unwrap();
+    assert!(matches!(
+        runtime.watch_socket().admission_for(&section),
+        WatchStartAdmission::Admitted { .. }
+    ));
+    assert!(matches!(
+        runtime
+            .watch_socket()
+            .admissions_for(std::slice::from_ref(&section))
+            .as_slice(),
+        [WatchStartAdmission::Admitted { .. }]
+    ));
     let client = Client::builder().no_proxy().build().unwrap();
     let url = |path: &str| format!("http://{}{path}", runtime.address());
     let doc = client
@@ -98,6 +112,15 @@ async fn production_composition_serves_seeded_catalog_and_section_data() {
         .json()
         .await
         .unwrap();
+    let visible = &status["data"]["termWindow"]["visibleTerms"][2];
+    assert_eq!(visible["term"], json!(third.term()));
+    assert_eq!(visible["watchable"], true);
+    assert_eq!(visible["autoManaged"], true);
+    assert_eq!(visible["manualPullAllowed"], false);
+    assert_eq!(
+        status["data"]["automaticTermSummaries"][2]["readyTargetCount"],
+        1
+    );
     assert!(
         status["data"]["targets"]
             .as_array()

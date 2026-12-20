@@ -223,6 +223,19 @@ impl Query<'_, '_> {
         Ok(status)
     }
 
+    pub(super) fn term_window(
+        &mut self,
+        progress: &mut Progress<'_>,
+    ) -> Result<&ServiceTermWindowV2, CliError> {
+        if self.window.is_none() {
+            self.service_status(progress)?;
+        }
+        Ok(self
+            .window
+            .as_ref()
+            .expect("the term window was read above"))
+    }
+
     /// The term `term` names: itself, or the current or next term of the
     /// instance's term window, read once for the whole command.
     pub(super) fn term(
@@ -233,14 +246,7 @@ impl Query<'_, '_> {
         if let TermArg::Id(id) = term {
             return Ok(id.clone());
         }
-        if self.window.is_none() {
-            self.service_status(progress)?;
-        }
-        let window = self
-            .window
-            .as_ref()
-            .expect("the term window was read above");
-        let resolved = resolve_term(term, window);
+        let resolved = resolve_term(term, self.term_window(progress)?);
         progress.note(format_args!("{term} is term {resolved}"));
         Ok(resolved)
     }
@@ -773,10 +779,10 @@ pub(super) fn section_sort(args: &ParsedArgs) -> SectionSortV1 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use bcsp_contracts::{
-        CatalogDiscoveryStatusV1, ServiceLevelV1, ServiceRuntimeV1, ServiceSnapshotAvailabilityV2,
-        ServiceVisibleTermV2,
+        CatalogDiscoveryStatusV1, ServiceAutomaticTermSummaryV2, ServiceLevelV1, ServiceRuntimeV1,
+        ServiceSnapshotAvailabilityV2, ServiceVisibleTermV2,
     };
     use time::macros::datetime;
 
@@ -815,16 +821,15 @@ mod tests {
         }
     }
 
-    /// A window of the summer term (-1), fall (current), winter (next) and
-    /// spring (+2, not yet published), with the instance's targets on NB.
-    fn status() -> ServiceStatusV2 {
+    /// Fall 2026 with two historical terms and an unpublished spring at offset 2.
+    pub(in crate::cli) fn status() -> ServiceStatusV2 {
         let visible = |text: &str, offset: i8, publication| ServiceVisibleTermV2 {
             term: term(text),
             relative_offset: offset,
             publication,
-            auto_managed: matches!(offset, 0 | 1),
-            manual_pull_allowed: !matches!(offset, 0 | 1),
-            watchable: matches!(offset, 0 | 1),
+            auto_managed: matches!(offset, 0..=2),
+            manual_pull_allowed: !matches!(offset, 0..=2),
+            watchable: matches!(offset, 0..=2),
         };
         ServiceStatusV2 {
             contract_version: 2,
@@ -842,15 +847,29 @@ mod tests {
                 current_term: term("92026"),
                 next_term: term("02027"),
                 visible_terms: vec![
+                    visible("12026", -2, ServiceTermPublicationV2::Published),
                     visible("72026", -1, ServiceTermPublicationV2::Published),
                     visible("92026", 0, ServiceTermPublicationV2::Published),
                     visible("02027", 1, ServiceTermPublicationV2::Published),
                     visible("12027", 2, ServiceTermPublicationV2::Unpublished),
                 ],
             },
-            automatic_term_summaries: Vec::new(),
+            automatic_term_summaries: ["92026", "02027", "12027"]
+                .into_iter()
+                .map(|id| ServiceAutomaticTermSummaryV2 {
+                    term: term(id),
+                    ready_target_count: u64::from(id == "92026"),
+                    total_target_count: 3,
+                })
+                .collect(),
             operations: Vec::new(),
             targets: vec![
+                entry(
+                    target("12026", "NB"),
+                    false,
+                    ServiceWorkStateV2::RetryWait,
+                    false,
+                ),
                 entry(
                     target("72026", "NB"),
                     false,
@@ -893,14 +912,23 @@ mod tests {
         // Not prepared by the instance itself, not usable, and idle: a pull
         // is what it waits for; so does one whose retries have ended.
         assert_eq!(
-            awaiting_pull(&status, &[target("72026", "NB"), target("12027", "NB")]),
-            [target("72026", "NB"), target("12027", "NB")]
+            awaiting_pull(&status, &[target("72026", "NB"), target("12026", "NB")]),
+            [target("72026", "NB"), target("12026", "NB")]
         );
         // Being downloaded, or with a retry due: waiting can help.
         assert!(awaiting_pull(&status, &[target("72026", "NK"), target("72026", "CM")]).is_empty());
-        // The current and next terms are prepared by the instance itself,
-        // usable or not.
-        assert!(awaiting_pull(&status, &[target("92026", "NB"), target("02027", "NB")]).is_empty());
+        // An automatic term never needs a pull, even after retries end.
+        assert!(
+            awaiting_pull(
+                &status,
+                &[
+                    target("92026", "NB"),
+                    target("02027", "NB"),
+                    target("12027", "NB")
+                ]
+            )
+            .is_empty()
+        );
         // A target the status does not list, or of a term outside the
         // window, is not judged to wait for a pull.
         assert!(awaiting_pull(&status, &[target("72026", "XX"), target("92020", "NB")]).is_empty());

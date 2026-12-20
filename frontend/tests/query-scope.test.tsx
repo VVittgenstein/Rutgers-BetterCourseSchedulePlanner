@@ -120,20 +120,16 @@ function status(
   visibleTerms: readonly ServiceVisibleTermV2[],
   targets: readonly ServiceTargetStatusV2[],
 ): ServiceStatusV2 {
-  const currentTerm = visibleTerms.find(({ relativeOffset }) => relativeOffset === 0)?.term
-    ?? visibleTerms[0]?.term
-    ?? '72026';
-  const nextTerm = visibleTerms.find(({ relativeOffset }) => relativeOffset === 1)?.term
-    ?? visibleTerms[1]?.term
-    ?? currentTerm;
+  const currentTerm = visibleTerms.find(({ relativeOffset }) => relativeOffset === 0)!.term;
+  const nextTerm = visibleTerms.find(({ relativeOffset }) => relativeOffset === 1)!.term;
   return {
     contractVersion: 2,
     observedAt: '2026-07-17T00:00:00Z',
     runtime,
     level: targets.some(({ usable }) => usable) ? 'PARTIALLY_READY' : 'INITIALIZING',
-    discovery: discovery([currentTerm, nextTerm]).status,
+    discovery: discovery(visibleTerms.map(({ term }) => term)).status,
     termWindow: { currentTerm, nextTerm, visibleTerms },
-    automaticTermSummaries: [currentTerm, nextTerm].map((term) => ({
+    automaticTermSummaries: visibleTerms.filter(({ autoManaged }) => autoManaged).map(({ term }) => ({
       term,
       readyTargetCount: targets.filter((entry) => entry.target.term === term && entry.usable).length,
       totalTargetCount: targets.filter((entry) => entry.target.term === term).length || 3,
@@ -147,17 +143,20 @@ function status(
 function visible(
   term: string,
   relativeOffset: -2 | -1 | 0 | 1 | 2,
-  manualPullAllowed = false,
+  publication: ServiceVisibleTermV2['publication'] = 'PUBLISHED',
 ): ServiceVisibleTermV2 {
   return {
     term,
     relativeOffset,
-    publication: 'PUBLISHED',
-    autoManaged: relativeOffset === 0 || relativeOffset === 1,
-    manualPullAllowed,
-    watchable: relativeOffset === 0 || relativeOffset === 1,
+    publication,
+    autoManaged: relativeOffset >= 0,
+    manualPullAllowed: relativeOffset < 0,
+    watchable: relativeOffset >= 0,
   };
 }
+
+const publicTerms = [visible('72026', 0), visible('92026', 1), visible('02027', 2)];
+const localTerms = [visible('02026', -2), visible('12026', -1), ...publicTerms];
 
 function ScopeHarness({
   serviceStatus,
@@ -331,10 +330,8 @@ afterEach(cleanup);
 
 describe('RC3 query scope contract', () => {
   it('uses one pure resolver for Apply, Applied, Pull, publication, activity, and 0/3–3/3 readiness', () => {
-    const past = visible('12026', -1, true);
-    const current = visible('72026', 0);
-    const next = visible('92026', 1);
-    const terms = [past, current, next];
+    const terms = localTerms;
+    const past = terms[1]!;
     const baseInput = {
       actionPending: false,
       applied: null,
@@ -407,20 +404,20 @@ describe('RC3 query scope contract', () => {
       status: threeReady,
     })).toMatchObject({ enabled: false, kind: 'APPLY', reason: 'VALIDATING' });
 
-    for (const autoManagedTerm of [current, next]) {
+    for (const autoManagedTerm of publicTerms) {
       expect(resolveQueryScopeAction({
         ...baseInput,
         candidate: { term: autoManagedTerm.term, campuses: [] },
-        pullAllowed: false,
+        pullAllowed: autoManagedTerm.manualPullAllowed,
         term: autoManagedTerm,
       }).kind).toBe('APPLY');
     }
     expect(resolveQueryScopeAction({
-      ...baseInput, status: status('PUBLIC', terms, []),
+      ...baseInput, status: status('PUBLIC', publicTerms, []),
     }).kind).toBe('APPLY');
   });
   it('exposes pending Apply and Search operations through aria-busy without changing button labels', () => {
-    const terms = [visible('72026', 0), visible('92026', 1)];
+    const terms = publicTerms;
     const serviceStatus = status('PUBLIC', terms, [
       target('72026', 'NB'), target('72026', 'NK'), target('72026', 'CM'),
     ]);
@@ -480,28 +477,37 @@ describe('RC3 query scope contract', () => {
     expect(screen.getByText('Waiting for the authoritative Rutgers term window.')).toBeTruthy();
   });
 
-  it('renders exactly two Public terms, five Local terms, and never auto-selects a Campus', () => {
-    const publicTerms = [visible('72026', 0), visible('92026', 1)];
+  it('aligns three Public terms with the campuses and never auto-selects a campus', () => {
     const publicStatus = status('PUBLIC', publicTerms, [
       target('72026', 'NB'), target('72026', 'NK'), target('72026', 'CM'), target('92026', 'NB'),
     ]);
-    const first = render(
+    render(
       <ScopeHarness
         catalogDiscovery={discovery(publicTerms.map(({ term }) => term))}
         serviceStatus={publicStatus}
       />,
     );
-    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expect(screen.getAllByRole('radio')).toHaveLength(3);
     expect(screen.getAllByRole('checkbox')).toHaveLength(3);
     expect(document.querySelector('[data-scope-layout="public-2x3-search"]')).not.toBeNull();
     expect([...document.querySelectorAll('[data-scope-cell]')].map((cell) => cell.getAttribute('data-scope-cell'))).toEqual([
-      'term-0', 'term-1', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search',
+      'term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search',
     ]);
     expect(document.querySelector('[data-scope-cell="search"]')?.getAttribute('data-span')).toBe('true');
     expect([...document.querySelectorAll('.query-scope input, .query-scope button')]
       .map((control) => control.closest('[data-scope-cell]')?.getAttribute('data-scope-cell'))).toEqual([
-      'term-0', 'term-1', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search',
+      'term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action', 'search',
     ]);
+    const gridPosition = (cell: string) => {
+      const style = getComputedStyle(document.querySelector(`[data-scope-cell="${cell}"]`)!);
+      return [style.gridColumn, style.gridRow];
+    };
+    for (const [index, campus] of ['NB', 'NK', 'CM'].entries()) {
+      expect(gridPosition(`term-${index}`)).toEqual(['1', String(index + 1)]);
+      expect(gridPosition(`campus-${campus}`)).toEqual(['2', String(index + 1)]);
+    }
+    expect(gridPosition('scope-action')).toEqual(['1 / -1', '4']);
+    expect(gridPosition('search')).toEqual(['1 / -1', '5']);
     expect(screen.getAllByRole('checkbox').every((input) => !(input as HTMLInputElement).checked)).toBe(true);
     const disabledApply = screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement;
     expect(disabledApply.disabled).toBe(true);
@@ -511,15 +517,37 @@ describe('RC3 query scope contract', () => {
     expect(document.getElementById(disabledApplyDescription ?? '')?.textContent).toContain(
       'Select at least one ready Campus',
     );
-    first.unmount();
+  });
 
-    const localTerms = [
-      visible('02026', -2, true),
-      visible('12026', -1, true),
-      visible('72026', 0),
-      visible('92026', 1),
-      visible('02027', 2, true),
-    ];
+  it.each(['NB', 'NK', 'CM'])('applies ready campus %s in the third Public term without offering Pull', (campus) => {
+    render(<ScopeHarness
+      catalogDiscovery={discovery(['72026', '92026', '02027'], [campus])}
+      serviceStatus={status('PUBLIC', publicTerms, [target('02027', campus)])}
+    />);
+    fireEvent.click(screen.getByRole('radio', { name: /Winter 2027.*Future term/u }));
+    expect(screen.queryByRole('button', { name: 'Pull' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: new RegExp('^' + campus) }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(JSON.parse(screen.getByTestId('applied').textContent!)).toEqual({ term: '02027', campuses: [campus] });
+    expect((screen.getByRole('button', { name: 'Search' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('never offers Pull for unready or unpublished Public terms even with the Local renderer', () => {
+    render(<ScopeHarness
+      catalogDiscovery={discovery(['72026', '92026'])}
+      local
+      serviceStatus={status('PUBLIC', [
+        visible('72026', 0), visible('92026', 1), visible('02027', 2, 'UNPUBLISHED'),
+      ], [])}
+    />);
+    for (const radio of screen.getAllByRole('radio')) {
+      fireEvent.click(radio);
+      expect(screen.queryByRole('button', { name: 'Pull' })).toBeNull();
+      expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
+    }
+  });
+
+  it('renders five Local terms and only offers Pull for the two historical terms', () => {
     render(
       <ScopeHarness
         catalogDiscovery={discovery(localTerms.map(({ term }) => term))}
@@ -542,12 +570,22 @@ describe('RC3 query scope contract', () => {
     expect(screen.getAllByRole('checkbox').every((input) => !(input as HTMLInputElement).checked)).toBe(true);
     expect(document.querySelector('.query-scope')?.textContent).toContain('Not loaded 0/3');
     expect(document.querySelector('[data-scope-cell="term--2"]')?.textContent).toContain('Not loaded 0/3');
+    for (const name of [/Winter 2026.*Previous term/u, /Spring 2026.*Previous term/u]) {
+      fireEvent.click(screen.getByRole('radio', { name }));
+      expect((screen.getByRole('button', { name: 'Pull' }) as HTMLButtonElement).disabled).toBe(false);
+    }
+    for (const name of [/Summer 2026.*Current term/u, /Fall 2026.*Next term/u, /Winter 2027.*Future term/u]) {
+      fireEvent.click(screen.getByRole('radio', { name }));
+      expect(screen.queryByRole('button', { name: 'Pull' })).toBeNull();
+      expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
+    }
   });
 
   it('uses a localized term label when an unpublished visible term has no Discovery target', () => {
     const terms = [
       visible('72026', 0),
-      { ...visible('92026', 1), publication: 'UNPUBLISHED' as const },
+      visible('92026', 1, 'UNPUBLISHED'),
+      visible('02027', 2, 'UNPUBLISHED'),
     ];
     render(
       <ScopeHarness
@@ -564,7 +602,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('distinguishes publication unknown, active, retry, and terminal term states', () => {
-    const terms = [visible('72026', 0), visible('92026', 1)];
+    const terms = publicTerms;
     const activeAndTerminal = status('PUBLIC', terms, [
       target('72026', 'NB', {
         snapshotAvailability: 'NO_COMPLETE_SNAPSHOT', workState: 'RUNNING', stage: 'OPEN_FETCH', usable: false,
@@ -581,7 +619,8 @@ describe('RC3 query scope contract', () => {
 
     const retryAndUnknownTerms = [
       visible('72026', 0),
-      { ...visible('92026', 1), publication: 'UNKNOWN' as const },
+      visible('92026', 1, 'UNKNOWN'),
+      visible('02027', 2, 'UNKNOWN'),
     ];
     const retryAndUnknown = status('PUBLIC', retryAndUnknownTerms, [target('72026', 'NB', {
       snapshotAvailability: 'NO_COMPLETE_SNAPSHOT', workState: 'RETRY_WAIT', usable: false,
@@ -714,8 +753,9 @@ describe('RC3 query scope contract', () => {
 
   it('keeps READY and LKG targets usable when publication is UNKNOWN', () => {
     const terms = [
-      { ...visible('72026', 0), publication: 'UNKNOWN' as const },
+      visible('72026', 0, 'UNKNOWN'),
       visible('92026', 1),
+      visible('02027', 2),
     ];
     const serviceStatus = status('PUBLIC', terms, [
       target('72026', 'NB'),
@@ -777,7 +817,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('blocks Search with every unavailable applied target and ignores unselected targets', () => {
-    const terms = [visible('72026', 0), visible('92026', 1)];
+    const terms = publicTerms;
     const ready = status('PUBLIC', terms, [
       target('72026', 'NB'), target('72026', 'NK'), target('72026', 'CM'),
     ]);
@@ -799,10 +839,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('uses one button for Apply or Local Pull and disables it while the term is already requested', async () => {
-    const terms = [
-      visible('02026', -2, true), visible('12026', -1, true), visible('72026', 0),
-      visible('92026', 1), visible('02027', 2, true),
-    ];
+    const terms = localTerms;
     const onPull = vi.fn(async () => undefined);
     const ready = status('LOCAL', terms, [
       target('72026', 'NB'),
@@ -871,10 +908,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('keeps term Pull enabled when one Campus is active but other targets still need work', () => {
-    const terms = [
-      visible('02026', -2, true), visible('12026', -1, true), visible('72026', 0),
-      visible('92026', 1), visible('02027', 2, true),
-    ];
+    const terms = localTerms;
     render(<ScopeHarness
       catalogDiscovery={discovery(terms.map(({ term }) => term), ['NB', 'NK', 'CM'])}
       initialCandidate={{ term: '12026', campuses: [] }}
@@ -888,10 +922,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('deduplicates a terminal retry until active work or genuinely new terminal evidence arrives', async () => {
-    const terms = [
-      visible('02026', -2, true), visible('12026', -1, true), visible('72026', 0),
-      visible('92026', 1), visible('02027', 2, true),
-    ];
+    const terms = localTerms;
     const terminalTargets = ['NB', 'NK', 'CM'].map((campus) => target('12026', campus, {
       snapshotAvailability: 'NO_COMPLETE_SNAPSHOT',
       workState: 'RETRY_WAIT',
@@ -951,7 +982,7 @@ describe('RC3 query scope contract', () => {
   });
 
   it('never projects ONLINE aliases into the Campus UI', () => {
-    const terms = [visible('72026', 0), visible('92026', 1)];
+    const terms = publicTerms;
     render(
       <ScopeHarness
         catalogDiscovery={discovery(['72026', '92026'], ['NB', 'ONLINE_NB', 'ONLINE_NK', 'ONLINE_CM'])}
@@ -969,13 +1000,12 @@ describe('RC3 query scope contract', () => {
 
   it('keeps unpublished and unknown Local Pull visible and disabled without a nearby reason', () => {
     const terms = [
-      visible('02026', -2, true), visible('12026', -1, true), visible('72026', 0),
-      visible('92026', 1), { ...visible('02027', 2, true), publication: 'UNPUBLISHED' as const },
+      visible('02026', -2), visible('12026', -1, 'UNPUBLISHED'), ...publicTerms,
     ];
     const view = render(
       <ScopeHarness
         catalogDiscovery={discovery(['72026', '92026'], ['NB', 'NK', 'CM'])}
-        initialCandidate={{ term: '02027', campuses: [] }}
+        initialCandidate={{ term: '12026', campuses: [] }}
         local
         serviceStatus={status('LOCAL', terms, [target('72026', 'NB')])}
       />,
@@ -988,12 +1018,12 @@ describe('RC3 query scope contract', () => {
     expect(pull.getAttribute('title')).toBeNull();
     expect(document.querySelector('[data-scope-cell="scope-action"] .query-scope__status')).toBeNull();
 
-    const unknownTerms = terms.map((term) => term.term === '02027'
+    const unknownTerms = terms.map((term) => term.term === '12026'
       ? { ...term, publication: 'UNKNOWN' as const }
       : term);
     view.rerender(<ScopeHarness
       catalogDiscovery={discovery(['72026', '92026'], ['NB', 'NK', 'CM'])}
-      initialCandidate={{ term: '02027', campuses: [] }}
+      initialCandidate={{ term: '12026', campuses: [] }}
       local
       serviceStatus={status('LOCAL', unknownTerms, [target('72026', 'NB')])}
     />);

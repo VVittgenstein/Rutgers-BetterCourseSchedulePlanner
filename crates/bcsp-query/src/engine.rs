@@ -16,6 +16,7 @@ use bcsp_contracts::{
 use thiserror::Error;
 use time::OffsetDateTime;
 
+use crate::corpus::CompactIndex;
 use crate::predicates::{
     EvaluatedFilters, evaluate_course_filter_matches, evaluate_section_filter_matches,
     matched_explanation, section_filters_active,
@@ -70,14 +71,8 @@ pub enum QueryError {
 pub struct PreparedOpenOverlay {
     target: TermCampusKey,
     content_version: CatalogContentVersion,
-    evidence: Vec<OpenEvidence>,
-    index: BTreeMap<u64, OpenIndexBucket>,
-}
-
-#[derive(Debug)]
-enum OpenIndexBucket {
-    One(usize),
-    Many(Vec<usize>),
+    evidence: Box<[OpenEvidence]>,
+    index: CompactIndex,
 }
 
 impl PreparedOpenOverlay {
@@ -89,16 +84,21 @@ impl PreparedOpenOverlay {
         let content_version = corpus
             .content_version(target)
             .ok_or(QueryError::PreparedTargetSetMismatch)?;
-        let mut evidence = Vec::<OpenEvidence>::new();
-        for item in open {
+        let iter = open.into_iter();
+        let mut evidence = Vec::<OpenEvidence>::with_capacity(iter.size_hint().0);
+        for item in iter {
             if item.section_key.term() != target.term()
                 || item.section_key.campus() != target.campus()
                 || corpus.section(&item.section_key).is_none()
             {
                 return Err(QueryError::ForeignOpenEvidence);
             }
-            evidence.push(item);
+            evidence.push(OpenEvidence {
+                section_key: item.section_key.clone(),
+                evidence: item.evidence,
+            });
         }
+        let evidence = evidence.into_boxed_slice();
         let index = build_open_index_with_hasher(&evidence, open_key_hash)?;
         Ok(Self {
             target: target.clone(),
@@ -125,27 +125,15 @@ impl PreparedOpenOverlay {
             .saturating_add(usize_to_u64(self.target.term().as_str().len()))
             .saturating_add(usize_to_u64(self.target.campus().as_str().len()))
             .saturating_add(
-                usize_to_u64(self.evidence.capacity())
+                usize_to_u64(self.evidence.len())
                     .saturating_mul(usize_to_u64(std::mem::size_of::<OpenEvidence>())),
             )
-            .saturating_add(usize_to_u64(self.index.len()).saturating_mul(usize_to_u64(
-                std::mem::size_of::<u64>()
-                    + std::mem::size_of::<OpenIndexBucket>()
-                    + 3 * std::mem::size_of::<usize>(),
-            )));
+            .saturating_add(self.index.heap_bytes());
         for item in &self.evidence {
             bytes = bytes
                 .saturating_add(usize_to_u64(item.section_key.term().as_str().len()))
                 .saturating_add(usize_to_u64(item.section_key.campus().as_str().len()))
                 .saturating_add(usize_to_u64(item.section_key.index().as_str().len()));
-        }
-        for bucket in self.index.values() {
-            if let OpenIndexBucket::Many(entities) = bucket {
-                bytes = bytes.saturating_add(
-                    usize_to_u64(entities.capacity())
-                        .saturating_mul(usize_to_u64(std::mem::size_of::<usize>())),
-                );
-            }
         }
         bytes
     }
@@ -154,52 +142,43 @@ impl PreparedOpenOverlay {
 fn build_open_index_with_hasher(
     evidence: &[OpenEvidence],
     hash: impl Fn(&SectionKey) -> u64,
-) -> Result<BTreeMap<u64, OpenIndexBucket>, QueryError> {
-    let mut index = BTreeMap::<u64, OpenIndexBucket>::new();
-    for (entity, item) in evidence.iter().enumerate() {
-        match index.entry(hash(&item.section_key)) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(OpenIndexBucket::One(entity));
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let duplicate = match entry.get() {
-                    OpenIndexBucket::One(existing) => {
-                        evidence[*existing].section_key == item.section_key
+) -> Result<CompactIndex, QueryError> {
+    CompactIndex::build_checked_with_hasher(
+        evidence.iter().map(|item| &item.section_key),
+        hash,
+        |entities| {
+            if entities.len() <= 8 {
+                for (offset, &left) in entities.iter().enumerate() {
+                    for &right in &entities[offset + 1..] {
+                        if evidence[left as usize].section_key
+                            == evidence[right as usize].section_key
+                        {
+                            return Err(QueryError::DuplicateOpenEvidence);
+                        }
                     }
-                    OpenIndexBucket::Many(existing) => existing
-                        .iter()
-                        .any(|existing| evidence[*existing].section_key == item.section_key),
-                };
-                if duplicate {
-                    return Err(QueryError::DuplicateOpenEvidence);
                 }
-                match entry.get_mut() {
-                    OpenIndexBucket::One(first) => {
-                        *entry.get_mut() = OpenIndexBucket::Many(vec![*first, entity]);
+            } else {
+                let mut seen = BTreeSet::new();
+                for &entity in entities {
+                    if !seen.insert(&evidence[entity as usize].section_key) {
+                        return Err(QueryError::DuplicateOpenEvidence);
                     }
-                    OpenIndexBucket::Many(existing) => existing.push(entity),
                 }
             }
-        }
-    }
-    Ok(index)
+            Ok(())
+        },
+    )
 }
 
 fn lookup_open_evidence_with_hasher<'evidence>(
-    index: &BTreeMap<u64, OpenIndexBucket>,
+    index: &CompactIndex,
     evidence: &'evidence [OpenEvidence],
     key: &SectionKey,
     hash: impl Fn(&SectionKey) -> u64,
 ) -> Option<&'evidence LiveOpenEvidenceV1> {
-    let bucket = index.get(&hash(key))?;
-    let entity = match bucket {
-        OpenIndexBucket::One(entity) => (evidence[*entity].section_key == *key).then_some(*entity),
-        OpenIndexBucket::Many(entities) => entities
-            .iter()
-            .copied()
-            .find(|entity| evidence[*entity].section_key == *key),
-    }?;
-    Some(&evidence[entity].evidence)
+    index
+        .lookup_with_hasher(evidence, key, |item| &item.section_key, hash)
+        .map(|entity| &evidence[entity].evidence)
 }
 
 enum EngineCorpus<'a> {
@@ -1283,7 +1262,8 @@ mod tests {
         let evidence = vec![open_evidence("10001"), open_evidence("10002")];
         let index = build_open_index_with_hasher(&evidence, constant_open_hash)
             .expect("distinct colliding keys");
-        assert!(matches!(index.get(&11), Some(OpenIndexBucket::Many(values)) if values == &[0, 1]));
+        assert_eq!(index.bucket_entities(11), Some(vec![0, 1]));
+        assert_eq!(index.heap_bytes(), 24);
         for item in &evidence {
             assert_eq!(
                 lookup_open_evidence_with_hasher(
@@ -1297,7 +1277,7 @@ mod tests {
         }
         let missing = SectionKey::try_new("92026", "NB", "10003").expect("missing key");
         assert_eq!(
-            lookup_open_evidence_with_hasher(&index, &evidence, &missing, constant_open_hash,),
+            lookup_open_evidence_with_hasher(&index, &evidence, &missing, constant_open_hash),
             None
         );
 

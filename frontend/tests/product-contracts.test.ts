@@ -194,9 +194,16 @@ describe('cross-language wire contracts', () => {
 
   it('projects the V2 term window, automatic counts, active work and target errors', () => {
     const status = readGolden('service-status-v2.json');
-    expect(status.termWindow.visibleTerms.map((term) => term.term)).toEqual(['12026', '72026', '92026']);
-    expect(searchDataProgress(status)).toMatchObject({ current: 1, total: 24, ready: false });
-    const term = status.termWindow.visibleTerms[1]!;
+    const { currentTerm, nextTerm, visibleTerms } = status.termWindow;
+    const automatic = visibleTerms.filter(({ autoManaged }) => autoManaged);
+    expect(visibleTerms.find(({ relativeOffset }) => relativeOffset === -1))
+      .toMatchObject({ term: '12026', watchable: false, manualPullAllowed: true });
+    expect(automatic.map(({ term }) => term)).toEqual(status.automaticTermSummaries.map(({ term }) => term));
+    expect(automatic.every(({ watchable, manualPullAllowed }) => watchable && !manualPullAllowed)).toBe(true);
+    expect(searchDataProgress(status)).toMatchObject({ current: 1, total: 12 * automatic.length, ready: false });
+    const term = visibleTerms.find(({ relativeOffset }) => relativeOffset === 0)!;
+    expect(term.term).toBe(currentTerm);
+    expect(visibleTerms.find(({ relativeOffset }) => relativeOffset === 1)?.term).toBe(nextTerm);
     const scope = { term: term.term, campuses: ['NB'] };
     expect(isSearchDataReady(status, scope)).toBe(true);
     expect(resolveQueryScopeAction({ actionPending: false, applied: null, candidate: scope, status, term }))

@@ -165,7 +165,7 @@ pub struct StoredCourseVariant {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StoredSection {
+pub struct StoredSection<F = Value> {
     pub key: SectionKey,
     pub variant_key: CourseVariantKey,
     pub section_number: Option<String>,
@@ -173,13 +173,13 @@ pub struct StoredSection {
     pub section_course_type: Option<String>,
     pub delivery_modality: String,
     pub synchronicity: String,
-    pub canonical_facts: Value,
+    pub canonical_facts: F,
     pub canonical_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StoredOccurrence {
+pub struct StoredOccurrence<F = Value> {
     pub section_key: SectionKey,
     pub occurrence_key: String,
     pub ordinal: u32,
@@ -197,7 +197,7 @@ pub struct StoredOccurrence {
     pub building: Option<String>,
     pub room: Option<String>,
     pub raw_sha256: String,
-    pub canonical_facts: Value,
+    pub canonical_facts: F,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -240,15 +240,17 @@ pub struct StoredCanonicalFacts {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogSnapshot {
+pub struct CatalogSnapshot<F = Value> {
     pub course_groups: Vec<StoredCourseGroup>,
     pub course_variants: Vec<StoredCourseVariant>,
-    pub sections: Vec<StoredSection>,
-    pub occurrences: Vec<StoredOccurrence>,
+    /// Prepared readers hold section and occurrence JSON as text until each
+    /// row is projected. Other consumers retain the decoded Value representation.
+    pub sections: Vec<StoredSection<F>>,
+    pub occurrences: Vec<StoredOccurrence<F>>,
     pub provenance: Vec<StoredProvenance>,
 }
 
-impl CatalogSnapshot {
+impl<F> CatalogSnapshot<F> {
     pub fn is_empty(&self) -> bool {
         self.course_groups.is_empty()
             && self.course_variants.is_empty()
@@ -267,11 +269,11 @@ impl CatalogSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PublishedCatalogSnapshot {
+pub struct PublishedCatalogSnapshot<F = Value> {
     pub target: TermCampusKey,
     pub content_version: u64,
     pub publication: RefreshObservation,
-    pub snapshot: CatalogSnapshot,
+    pub snapshot: CatalogSnapshot<F>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

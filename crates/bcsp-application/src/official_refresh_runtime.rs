@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bcsp_contracts::{
-    ServiceOperationPhaseV1, ServiceOperationV1, SystemTraceIdSource, TermCampusKey, TraceId,
-    TraceIdSource,
+    ServiceOperationPhaseV1, ServiceOperationV1, SystemTraceIdSource, TermCampusKey, TermId,
+    TraceId, TraceIdSource,
 };
 use bcsp_domain::{RutgersTermWindow, RutgersTermWindowError, RutgersTermWindowScope};
 use bcsp_open::OpenCounterAudience;
@@ -208,7 +208,7 @@ impl OfficialRefreshRuntime {
             let mut active_window_terms =
                 RutgersTermWindow::at(OffsetDateTime::now_utc(), term_window_scope)
                     .ok()
-                    .map(|window| (window.current_term().clone(), window.next_term().clone()));
+                    .map(|window| automatic_terms(&window).cloned().collect::<Vec<_>>());
 
             loop {
                 let mut wait_remaining = wait_before_attempt;
@@ -235,16 +235,15 @@ impl OfficialRefreshRuntime {
                                     tracing::error!(code = "TERM_CALENDAR_UNAVAILABLE");
                                     continue;
                                 };
-                                let window_terms =
-                                    (window.current_term().clone(), window.next_term().clone());
-                                if active_window_terms
-                                    .as_ref()
-                                    .is_some_and(|active| active != &window_terms)
-                                {
-                                    active_window_terms = Some(window_terms);
-                                    break;
+                                if active_window_terms.as_ref().is_none_or(|active| {
+                                    active.iter().ne(automatic_terms(&window))
+                                }) {
+                                    let rolled_over = active_window_terms.is_some();
+                                    active_window_terms = Some(automatic_terms(&window).cloned().collect());
+                                    if rolled_over {
+                                        break;
+                                    }
                                 }
-                                active_window_terms = Some(window_terms);
                                 let pending_manual_targets = pending_manual_refresh_targets(
                                     &storage,
                                     &current_targets,
@@ -572,6 +571,14 @@ impl Drop for OfficialRefreshRuntime {
     }
 }
 
+fn automatic_terms(window: &RutgersTermWindow) -> impl Iterator<Item = &TermId> {
+    window
+        .visible_terms()
+        .iter()
+        .filter(|term| term.auto_managed())
+        .map(|term| term.term())
+}
+
 fn selected_refresh_targets(
     available: &[crate::ScheduledRefreshTarget],
     demanded: &[TermCampusKey],
@@ -583,14 +590,12 @@ fn selected_refresh_targets(
         .iter()
         .map(|term| term.term().clone())
         .collect::<BTreeSet<_>>();
-    let automatic_terms =
-        BTreeSet::from([window.current_term().clone(), window.next_term().clone()]);
     let demanded = demanded.iter().cloned().collect::<BTreeSet<_>>();
     available
         .iter()
         .filter(|registration| {
             is_product_campus(registration.target().campus().as_str())
-                && (automatic_terms.contains(registration.target().term())
+                && (is_automatically_managed_target(registration.target(), window)
                     || (visible_terms.contains(registration.target().term())
                         && (demanded.contains(registration.target())
                             || pending_manual_targets.contains(registration.target()))))
@@ -629,13 +634,13 @@ fn retain_authoritative_refresh_targets<E>(
 }
 
 fn is_automatically_managed_target(target: &TermCampusKey, window: &RutgersTermWindow) -> bool {
-    target.term() == window.current_term() || target.term() == window.next_term()
+    automatic_terms(window).any(|term| term == target.term())
 }
 
 fn pending_manual_refresh_targets<S>(
     storage: &S,
     available: &[crate::ScheduledRefreshTarget],
-    manual_terms: &[bcsp_contracts::TermId],
+    manual_terms: &[TermId],
 ) -> BTreeSet<TermCampusKey>
 where
     S: ProductStorageAccess,
@@ -866,71 +871,89 @@ mod tests {
     }
 
     #[test]
-    fn default_refresh_selects_current_and_next_terms_only() {
+    fn default_refresh_selects_all_three_automatic_terms_only() {
         let available = vec![
-            registration("12027", "NWK", 2027, "1"),
+            registration("12027", "NB", 2027, "1"),
+            registration("02026", "NB", 2026, "0"),
+            registration("12026", "NB", 2026, "1"),
+            registration("02027", "NB", 2027, "0"),
+            registration("02027", "NWK", 2027, "0"),
             registration("92026", "NB", 2026, "9"),
             registration("72026", "NB", 2026, "7"),
             registration("92026", "CM", 2026, "9"),
         ];
 
-        let selected =
-            selected_refresh_targets(&available, &[], &BTreeSet::new(), &summer_2026_window())
-                .into_iter()
-                .map(|registration| registration.target().clone())
-                .collect::<BTreeSet<_>>();
-        assert_eq!(selected.len(), 3);
-        assert!(
-            selected
-                .iter()
-                .all(|target| matches!(target.term().as_str(), "72026" | "92026"))
-        );
-        assert!(
-            selected
-                .iter()
-                .all(|target| matches!(target.campus().as_str(), "NB" | "NK" | "CM"))
-        );
+        for scope in [
+            RutgersTermWindowScope::Public,
+            RutgersTermWindowScope::Local,
+        ] {
+            let window = RutgersTermWindow::at(
+                OffsetDateTime::parse("2026-07-17T12:00:00Z", &Rfc3339).expect("timestamp"),
+                scope,
+            );
+            let (selected, manual) =
+                authoritative_refresh_targets(&available, &[], &BTreeSet::new(), window)
+                    .expect("covered Rutgers calendar");
+            assert!(manual.is_empty());
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|registration| {
+                        let target = registration.target();
+                        (target.term().as_str(), target.campus().as_str())
+                    })
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([
+                    ("72026", "NB"),
+                    ("92026", "NB"),
+                    ("92026", "CM"),
+                    ("02027", "NB")
+                ])
+            );
+        }
     }
 
     #[test]
-    fn explicit_local_demand_can_add_one_visible_nonautomatic_term() {
-        let demanded_target = TermCampusKey::try_new("02027", "NB").expect("target");
+    fn explicit_local_demand_can_add_both_historical_terms_only_within_the_window() {
+        let demanded_target = TermCampusKey::try_new("12026", "NB").expect("target");
+        let pending = TermCampusKey::try_new("02026", "NB").expect("pending target");
         let unavailable_target = TermCampusKey::try_new("12025", "NB").expect("target");
         let available = vec![
             registration("72026", "NB", 2026, "7"),
             registration("92026", "NB", 2026, "9"),
             registration("02027", "NB", 2027, "0"),
+            registration("12026", "NB", 2026, "1"),
+            registration("02026", "NB", 2026, "0"),
             registration("12025", "NB", 2025, "1"),
         ];
 
-        let selected = selected_refresh_targets(
+        let (selected, manual) = authoritative_refresh_targets(
             &available,
-            &[demanded_target.clone(), unavailable_target],
-            &BTreeSet::new(),
-            &summer_2026_window(),
+            &[demanded_target.clone(), unavailable_target.clone()],
+            &BTreeSet::from([pending.clone()]),
+            Ok(summer_2026_window()),
         )
-        .into_iter()
-        .map(|registration| registration.target().clone())
-        .collect::<BTreeSet<_>>();
+        .expect("covered Rutgers calendar");
 
-        assert_eq!(selected.len(), 3);
-        assert!(selected.contains(&demanded_target));
+        assert_eq!(selected.len(), 5);
+        assert_eq!(manual, BTreeSet::from([demanded_target, pending]));
         assert!(
-            !selected
+            selected
                 .iter()
-                .any(|target| target.term().as_str() == "12025")
+                .all(|registration| registration.target() != &unavailable_target)
         );
     }
 
     #[test]
     fn requested_manual_term_only_requeues_targets_without_a_complete_snapshot() {
-        let ready = TermCampusKey::try_new("02027", "NB").expect("ready target");
-        let newly_discovered = TermCampusKey::try_new("02027", "CM").expect("new target");
+        let ready = TermCampusKey::try_new("12026", "NB").expect("ready target");
+        let newly_discovered = TermCampusKey::try_new("12026", "CM").expect("new target");
         let available = vec![
             registration("72026", "NB", 2026, "7"),
             registration("92026", "NB", 2026, "9"),
             registration("02027", "NB", 2027, "0"),
-            registration("02027", "CM", 2027, "0"),
+            registration("12026", "NB", 2026, "1"),
+            registration("12026", "CM", 2026, "1"),
         ];
         let selected = selected_refresh_targets(
             &available,
@@ -973,10 +996,12 @@ mod tests {
         let window = summer_2026_window();
         let current = TermCampusKey::try_new("72026", "NB").expect("current target");
         let next = TermCampusKey::try_new("92026", "NB").expect("next target");
-        let local_manual = TermCampusKey::try_new("02027", "NB").expect("manual target");
+        let third = TermCampusKey::try_new("02027", "NB").expect("third term target");
+        let local_manual = TermCampusKey::try_new("12026", "NB").expect("manual target");
 
         assert!(is_automatically_managed_target(&current, &window));
         assert!(is_automatically_managed_target(&next, &window));
+        assert!(is_automatically_managed_target(&third, &window));
         assert!(!is_automatically_managed_target(&local_manual, &window));
     }
 

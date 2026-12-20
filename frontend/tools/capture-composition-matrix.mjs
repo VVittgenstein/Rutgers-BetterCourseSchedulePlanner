@@ -1,4 +1,7 @@
-import { assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, installCaptureBuild, touchOptions, useOfflineFixture } from './visual-fixture.mjs';
+import {
+  assertTwoSelectedStart, assertPointer, browserLaunchOptions, captureLivePage, fixtureReadyTargets,
+  fixtureTargetVersions, fixtureTermSummaries, fixtureTermWindow, installCaptureBuild, touchOptions, useOfflineFixture,
+} from './visual-fixture.mjs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -21,7 +24,7 @@ const [filterSchema, axeSource] = await Promise.all([
 
 const observedAt = '2026-07-17T15:00:00.000Z';
 const currentTerm = '72026';
-const nextTerm = '92026';
+const automaticTerms = [currentTerm, '92026', '02027'];
 const campuses = ['NB', 'NK', 'CM'];
 const success = (data) => ({ protocolVersion: 1, data });
 const known = (value) => ({ knowledge: 'KNOWN', presence: { presence: 'PRESENT', value } });
@@ -55,7 +58,7 @@ const discovery = {
     provenance: { kind: 'DISCOVERY', discovery: provenance },
     target: { campus: 'NB', term: currentTerm },
   }],
-  targets: [currentTerm, nextTerm].flatMap((term) => campuses.map((campus) => ({
+  targets: automaticTerms.flatMap((term) => campuses.map((campus) => ({
     campusLabel: known(campus),
     key: { campus, term },
     provenance,
@@ -63,44 +66,21 @@ const discovery = {
   }))),
 };
 
-const visibleTermDefinitions = [
-  { term: '02026', relativeOffset: -2, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-  { term: '12026', relativeOffset: -1, publication: 'PUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-  { term: currentTerm, relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-  { term: nextTerm, relativeOffset: 1, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
-  { term: '02027', relativeOffset: 2, publication: 'UNPUBLISHED', autoManaged: false, manualPullAllowed: true, watchable: false },
-];
-
 function serviceStatus(runtime) {
-  const visibleTerms = runtime === 'LOCAL'
-    ? visibleTermDefinitions
-    : visibleTermDefinitions.filter(({ relativeOffset }) => relativeOffset === 0 || relativeOffset === 1);
-  const targets = visibleTerms.flatMap(({ term, relativeOffset }) => campuses.map((campus, index) => {
-    const usable = relativeOffset === 0 || relativeOffset === 1;
-    return {
-      target: { campus, term },
-      primary: relativeOffset === 0 && index === 0,
-      snapshotAvailability: usable ? 'READY' : 'UNREQUESTED',
-      workState: 'IDLE',
-      stage: null,
-      usable,
-      catalogContentVersion: usable ? point.contentVersion : null,
-      lastCompleteAt: usable ? observedAt : null,
-      nextRetryAt: null,
-      error: null,
-    };
-  }));
+  const termWindow = fixtureTermWindow({
+    historical: runtime === 'LOCAL' ? ['02026', '12026'] : [],
+    automatic: automaticTerms,
+    published: ['02026', ...automaticTerms],
+  });
+  const targets = fixtureReadyTargets(termWindow, campuses, point);
   return {
     contractVersion: 2,
     observedAt,
     runtime,
     level: 'READY',
     discovery: discovery.status,
-    termWindow: { currentTerm, nextTerm, visibleTerms },
-    automaticTermSummaries: [
-      { term: currentTerm, readyTargetCount: 3, totalTargetCount: 3 },
-      { term: nextTerm, readyTargetCount: 3, totalTargetCount: 3 },
-    ],
+    termWindow,
+    automaticTermSummaries: fixtureTermSummaries(termWindow, targets),
     operations: [],
     targets,
     issues: [],
@@ -232,7 +212,7 @@ async function installApi(page, scenario) {
           contractVersion: 3,
           field: request.field,
           options,
-          targetVersions: [],
+          targetVersions: fixtureTargetVersions(request, point),
           truncated: false,
         })),
         contentType: 'application/json',
@@ -260,16 +240,16 @@ async function installApi(page, scenario) {
   });
 }
 
-function replaceFuturePublication(page, publication) {
+function replacePreviousPublication(page, publication) {
   const routes = installedApiDocuments.get(page);
   const current = routes?.get('/api/v1/service/status');
   if (routes === undefined || current === undefined) {
     throw new Error('composition API documents are unavailable');
   }
   const replacement = structuredClone(current);
-  const future = replacement.termWindow.visibleTerms.find(({ term }) => term === '02027');
-  if (future === undefined) throw new Error('Winter 2027 is missing from Local status');
-  future.publication = publication;
+  const previous = replacement.termWindow.visibleTerms.find(({ relativeOffset }) => relativeOffset === -1);
+  if (previous === undefined) throw new Error('Spring 2026 is missing from Local status');
+  previous.publication = publication;
   routes.set('/api/v1/service/status', replacement);
 }
 
@@ -375,7 +355,7 @@ async function assertQueryScope(page, scenario) {
     elements.map((element) => element.getAttribute('data-scope-cell')));
   const expectedCells = scenario.target === 'local'
     ? ['term--2', 'term--1', 'term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action']
-    : ['term-0', 'term-1', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action'];
+    : ['term-0', 'term-1', 'term-2', 'campus-NB', 'campus-NK', 'campus-CM', 'scope-action'];
   if (JSON.stringify(actualCells) !== JSON.stringify(expectedCells)) {
     throw new Error(`${scenario.name}: QueryScope matrix mismatch ${JSON.stringify(actualCells)}`);
   }
@@ -387,11 +367,18 @@ async function assertQueryScope(page, scenario) {
     const oneColumn = boxes.every((box) => Math.abs(box.left - (boxes[0]?.left ?? box.left)) <= 1)
       && boxes.every((box, index) => index === 0 || box.top > (boxes[index - 1]?.top ?? -1));
     if (!oneColumn) throw new Error(`${scenario.name}: narrow QueryScope is not one semantic column ${JSON.stringify(boxes)}`);
+  } else if (scenario.target === 'public' && scenario.viewport.width >= 1440) {
+    const aligned = await scope.evaluate((element) => ['NB', 'NK', 'CM'].every((campus, index) => {
+      const termBox = element.querySelector(`[data-scope-cell="term-${index}"]`).getBoundingClientRect();
+      const campusBox = element.querySelector(`[data-scope-cell="campus-${campus}"]`).getBoundingClientRect();
+      return termBox.right <= campusBox.left && Math.abs(termBox.top - campusBox.top) <= 1;
+    }));
+    if (!aligned) throw new Error(`${scenario.name}: Public terms and campuses are misaligned`);
   }
   const termIds = await scope.locator('[data-scope-cell^="term-"] samp').allTextContents();
   const expectedTerms = scenario.target === 'local'
-    ? ['02026', '12026', currentTerm, nextTerm, '02027']
-    : [currentTerm, nextTerm];
+    ? ['02026', '12026', ...automaticTerms]
+    : automaticTerms;
   if (JSON.stringify(termIds) !== JSON.stringify(expectedTerms)) {
     throw new Error(`${scenario.name}: authoritative term order mismatch ${JSON.stringify(termIds)}`);
   }
@@ -506,10 +493,17 @@ async function assertNarrowDocumentKeyboard(page, name) {
     }
   }
 
-  await page.evaluate(() => window.scrollTo(0, 0));
+  await settle(page);
+  // Wait for the keyboard scroll to finish before resetting the page for the scope capture.
+  const scrollEnd = page.evaluate(() => new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(0), 3000);
+    document.addEventListener('scrollend', () => {
+      clearTimeout(timeout);
+      resolve(window.scrollY);
+    }, { once: true });
+  }));
   await page.keyboard.press('PageDown');
-  await page.waitForTimeout(50);
-  const documentScroll = await page.evaluate(() => window.scrollY);
+  const documentScroll = await scrollEnd;
   if (documentScroll <= 0) {
     throw new Error(`${name}: PageDown did not continue scrolling the document (${documentScroll})`);
   }
@@ -588,10 +582,10 @@ async function captureQueryScope(page, path) {
   const scope = page.locator('.query-scope');
   const originalViewport = page.viewportSize();
   if (originalViewport === null) throw new Error('QueryScope evidence requires a fixed viewport');
-  await page.evaluate(() => globalThis.scrollTo(0, 0));
+  await settle(page);
   const geometry = await scope.evaluate((element) => {
     const box = element.getBoundingClientRect();
-    return { bottom: box.bottom, height: box.height };
+    return { bottom: box.bottom + window.scrollY, height: box.height };
   });
   const evidenceHeight = Math.min(4096, Math.max(
     originalViewport.height,
@@ -600,9 +594,19 @@ async function captureQueryScope(page, path) {
   ));
   if (evidenceHeight !== originalViewport.height) {
     await page.setViewportSize({ width: originalViewport.width, height: evidenceHeight });
-    await page.evaluate(() => globalThis.scrollTo(0, 0));
+    await settle(page);
   }
-  await scope.screenshot({ animations: 'disabled', path });
+  // Capture the visible rectangle without scrolling the first term behind the sticky navigation.
+  if (originalViewport.width < 768) {
+    const clip = await scope.boundingBox();
+    const navBottom = await page.locator('.bcsp-navigation').evaluate((nav) => nav.getBoundingClientRect().bottom);
+    if (!clip || clip.y < navBottom || clip.y + clip.height > evidenceHeight) {
+      throw new Error(`QueryScope is not fully visible in ${path}: ${JSON.stringify({ clip, navBottom, evidenceHeight })}`);
+    }
+    await page.screenshot({ animations: 'disabled', clip, path });
+  } else {
+    await scope.screenshot({ animations: 'disabled', path });
+  }
   if (evidenceHeight !== originalViewport.height) await page.setViewportSize(originalViewport);
   await page.evaluate(() => globalThis.scrollTo(0, 0));
 }
@@ -629,7 +633,7 @@ async function captureFigureOneStates(page, scenario) {
       || pullTitle !== null
       || forbiddenPublicationCopy.test(scopeText)
       || actionText.toLocaleLowerCase(scenario.locale) !== pullName.toLocaleLowerCase(scenario.locale)) {
-      throw new Error(`${scenario.name}: ${publication} Winter 2027 Pull must be disabled without a visible publication explanation while retaining its screen-reader description; disabled=${await pull.isDisabled()} describedby=${reasonId} reason=${accessibleReasonText} reasonVisible=${accessibleReasonVisible} title=${pullTitle} action=${JSON.stringify(actionText)} scope=${JSON.stringify(scopeText)}`);
+      throw new Error(`${scenario.name}: ${publication} Spring 2026 Pull must be disabled without a visible publication explanation while retaining its screen-reader description; disabled=${await pull.isDisabled()} describedby=${reasonId} reason=${accessibleReasonText} reasonVisible=${accessibleReasonVisible} title=${pullTitle} action=${JSON.stringify(actionText)} scope=${JSON.stringify(scopeText)}`);
     }
     await assertAxe(page, `${scenario.name}/${publication.toLocaleLowerCase('en-US')}-pull`);
     await settle(page);
@@ -644,22 +648,22 @@ async function captureFigureOneStates(page, scenario) {
   await settle(page);
   await captureQueryScope(page, resolve(outputDirectory, `${scenario.name}-figure1-published-pull.png`));
 
-  await page.locator('[data-scope-cell="term-2"] input[type="radio"]').check();
+  await page.locator('[data-scope-cell="term--1"] input[type="radio"]').check();
   await assertDisabledPullWithoutVisibleReason(
     'UNPUBLISHED',
     `${scenario.name}-figure1-unpublished-pull.png`,
   );
 
-  replaceFuturePublication(page, 'UNKNOWN');
+  replacePreviousPublication(page, 'UNKNOWN');
   await page.reload({ waitUntil: 'domcontentloaded' });
   await waitForComposition(page, scenario);
-  await page.locator('[data-scope-cell="term-2"] input[type="radio"]').check();
+  await page.locator('[data-scope-cell="term--1"] input[type="radio"]').check();
   await assertDisabledPullWithoutVisibleReason(
     'UNKNOWN',
     `${scenario.name}-figure1-unknown-pull.png`,
   );
 
-  for (const cell of ['term-0', 'term-1']) {
+  for (const cell of ['term-0', 'term-1', 'term-2']) {
     await page.locator(`[data-scope-cell="${cell}"] input[type="radio"]`).check();
     if (await page.getByRole('button', { name: pullName, exact: true }).count() !== 0) {
       throw new Error(`${scenario.name}: ${cell} exposed a forbidden Pull action`);

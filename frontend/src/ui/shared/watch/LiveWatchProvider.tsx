@@ -932,8 +932,8 @@ export function LiveWatchProvider({
    * of Sections the user is looking at, and re-arming from it would start
    * watching things they never pressed Start on. Entries go in on an explicit
    * Start and come out on an explicit Stop or Remove, on a `WATCH_STOPPED`
-   * frame, and when the page goes away. Nothing else edits it -- a transient
-   * arm failure is not the user changing their mind.
+   * frame, when the term leaves the watchable window, or on a term-range
+   * rejection. Transient failures keep the entry for reconnect.
    */
   const connectionIntents = useRef(new Map<string, WatchStartItemV1>());
   /**
@@ -1443,19 +1443,31 @@ export function LiveWatchProvider({
   }, [addNotice, runtime]);
 
   const sendQueuedStart = useCallback(() => {
-    const items = queuedStart.current;
-    if (items === null || items.length === 0 || runtime.watch.state !== 'OPEN') return;
-    const sent = send({ type: 'START_WATCH', items });
+    const queued = queuedStart.current;
+    if (queued === null || queued.length === 0 || runtime.watch.state !== 'OPEN') return;
+    // Both a first connection and a reconnect can open after a window change.
+    const cleared = new Set<string>();
+    const terms = watchableTermsRef.current;
+    const items = terms === null ? queued : queued.filter(({ sectionKey }) => {
+      if (terms.has(sectionKey.term)) return true;
+      const key = sectionIdentity(sectionKey);
+      connectionIntents.current.delete(key);
+      cleared.add(key);
+      return false;
+    });
+    if (cleared.size > 0) bumpConnectionPlan();
     queuedStart.current = null;
-    if (sent) return;
-    const failedKeys = new Set(items.map((item) => sectionIdentity(item.sectionKey)));
-    for (const key of failedKeys) pendingPolicies.current.delete(key);
+    if (items.length > 0 && !send({ type: 'START_WATCH', items })) {
+      for (const item of items) cleared.add(sectionIdentity(item.sectionKey));
+    }
+    if (cleared.size === 0) return;
+    for (const key of cleared) pendingPolicies.current.delete(key);
     setPending((current) => {
-      const next = current.filter((key) => !failedKeys.has(sectionIdentity(key)));
+      const next = current.filter((key) => !cleared.has(sectionIdentity(key)));
       pendingRef.current = next;
       return next;
     });
-  }, [runtime, send]);
+  }, [bumpConnectionPlan, runtime, send]);
 
   const isBatchRelevant = useCallback((batch: TermCampusKey): boolean =>
     selectedRef.current.some((section) => sameBatch(section, batch))
@@ -1696,6 +1708,10 @@ export function LiveWatchProvider({
             policy,
           }, (value) => sectionIdentity(value.sectionKey)));
         } else {
+          if (intent === undefined && item.reason === 'TERM_OUT_OF_RANGE'
+            && connectionIntents.current.delete(identity)) {
+            bumpConnectionPlan();
+          }
           addNotice('START_REJECTED', 'ALERT', item.sectionKey, item.reason);
         }
         pendingPolicies.current.delete(identity);
@@ -2267,6 +2283,8 @@ export function LiveWatchProvider({
     if (notificationsEnabledRef.current) {
       void notificationPort.requestPermission().then(setNotificationPermission);
     }
+    const watchableSelections = selectedRef.current.filter((sectionKey) =>
+      watchableTermsRef.current?.has(sectionKey.term) !== false);
     // With durable intent, starting is a change to what the user WANTS
     // watched. The socket does not carry it: the server decides what is
     // running from the stored rows, so a page that also sent a START would
@@ -2281,18 +2299,19 @@ export function LiveWatchProvider({
         await refreshIntent();
         return;
       }
-      const wanted = selectedRef.current.filter((sectionKey) => {
-        const entry = findIntentEntry(basis, sectionKey);
-        return canStartIntent(entry);
-      });
+      const wanted = watchableSelections.filter((sectionKey) =>
+        canStartIntent(findIntentEntry(basis, sectionKey)));
       if (wanted.length === 0) return;
       startingRef.current = true;
       setStarting(true);
       try {
         if (audioStateRef.current !== 'READY') await enableSound();
+        const stillWatchable = wanted.filter((sectionKey) =>
+          watchableTermsRef.current?.has(sectionKey.term) !== false);
+        if (stillWatchable.length === 0) return;
         await runIntentBatch(
           basis,
-          wanted.map((sectionKey) => ({ sectionKey, policy })),
+          stillWatchable.map((sectionKey) => ({ sectionKey, policy })),
         );
         // The submission can take seconds, and the user may have pressed
         // Disconnect while it was in flight. Connecting here would undo that
@@ -2307,9 +2326,7 @@ export function LiveWatchProvider({
       }
       return;
     }
-    const inactive = selectedRef.current.filter((sectionKey) =>
-      watchableTermsRef.current?.has(sectionKey.term) !== false
-      &&
+    const inactive = watchableSelections.filter((sectionKey) =>
       !activeRef.current.some((watch) => sameSection(watch.sectionKey, sectionKey))
       && !pendingRef.current.some((pendingKey) => sameSection(pendingKey, sectionKey)));
     if (inactive.length === 0) return;

@@ -575,7 +575,7 @@
         "description": [
           "Reads the service status the browser page shows: the overall level; whether the instance has listed the terms and campuses it offers; the term window, with the current term, the next term and every term the instance offers; and for each term and campus (a target) whether its search data can be used, what is being fetched, when it was last complete and when the next attempt is due.",
           "The instance keeps its listing in its data folder, so discovery.availability is UNAVAILABLE_NO_FIRST_SUCCESS only until the first listing in a data folder that has never had one, as in a new package. Until then the instance serves no term, and the other query commands wait for the listing for --wait-ready and end with DISCOVERY_NOT_READY (exit 6).",
-          "After it, a command on a target that is not usable waits for --wait-ready and ends with SEARCH_DATA_NOT_READY (exit 6). The instance prepares by itself only the terms whose autoManaged is true, the current and the next; a target of another term of the window is usable only after the term is pulled, and while nothing is downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a term ID as a season and year, such as Fall 2026 for 92026."
+          "After it, a command on a target that is not usable waits for --wait-ready and ends with SEARCH_DATA_NOT_READY (exit 6). The instance prepares the current term and the next two terms automatically (autoManaged is true). A target of an earlier term in the window is usable only after the term is pulled, and while nothing is downloading it a command ends at once with TERM_NOT_PULLED (exit 4). label writes a term ID as a season and year, such as Fall 2026 for 92026."
         ],
         "usage": "RBCSP.exe service status [options]",
         "arguments": [
@@ -592,7 +592,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -715,7 +715,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -882,7 +882,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1086,7 +1086,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1245,7 +1245,7 @@
             "min": null,
             "max": null,
             "filterFieldId": "FLT-C01",
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -1948,7 +1948,7 @@
             "min": null,
             "max": null,
             "filterFieldId": "FLT-C01",
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -2844,7 +2844,9 @@
         "path": "watch add",
         "phase": "P2",
         "summary": "Save a watch policy for one or more sections.",
-        "description": [],
+        "description": [
+          "Every section must belong to a watchable term. If any term is outside the watchable window, the command saves no changes."
+        ],
         "usage": "RBCSP.exe watch add <KEY...> [options]",
         "arguments": [
           {
@@ -2929,6 +2931,7 @@
         "outputFormat": "json",
         "output": "Mutation outcome, changed rows and polling note.",
         "mapsTo": [
+          "GET /api/v1/service/status",
           "GET and PUT /api/v1/local/desired-watch",
           "PUT /api/v1/local/desired-watch/batch"
         ],
@@ -2936,6 +2939,10 @@
           "RBCSP.exe watch add current/NB/09223 --mode continuous"
         ],
         "errorCodes": [
+          {
+            "code": "TERM_OUT_OF_RANGE",
+            "codeSet": "CLI"
+          },
           {
             "code": "INSTANCE_PACKAGE_UNVERIFIED",
             "codeSet": "CLI"
@@ -3422,7 +3429,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           }
         ],
         "globalOptions": [
@@ -3600,7 +3607,7 @@
             "min": null,
             "max": null,
             "filterFieldId": "FLT-C01",
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -4194,7 +4201,7 @@
             "min": null,
             "max": null,
             "filterFieldId": null,
-            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current and the next term by itself; another term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
+            "description": "The term: a term ID such as 92026, current or next as the instance's term window names them, or a season and year such as fall-2026. The instance prepares the course data of the current term and the next two terms by itself; an earlier term of its window can be requested with RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then)."
           },
           {
             "name": "--campus",
@@ -5503,7 +5510,7 @@
         "httpStatus": 422,
         "exitCode": 4,
         "retryable": false,
-        "hint": "Choose a manual term in the local window. The current and next terms are managed automatically and require no manual pull."
+        "hint": "Choose a manual term in the local window. The current term and the next two terms are managed automatically and require no manual pull."
       },
       {
         "code": "TERM_NOT_PUBLISHED",
@@ -5666,6 +5673,15 @@
         "exitCode": 5,
         "retryable": false,
         "hint": "Find the missing sections with RBCSP.exe sections search and repeat the command with their current keys."
+      },
+      {
+        "code": "TERM_OUT_OF_RANGE",
+        "source": "CLI",
+        "codeSet": "CLI",
+        "httpStatus": null,
+        "exitCode": 4,
+        "retryable": false,
+        "hint": "Choose a watchable term from RBCSP.exe service status."
       },
       {
         "code": "NOT_WATCHABLE",

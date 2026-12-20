@@ -11,6 +11,16 @@
     "nextTerm": "02027",
     "visibleTerms": [
       {
+        "term": "12026",
+        "label": "Spring 2026",
+        "relativeOffset": -2,
+        "publication": "PUBLISHED",
+        "autoManaged": false,
+        "manualPullAllowed": true,
+        "watchable": false,
+        "unknownFields": []
+      },
+      {
         "term": "72026",
         "label": "Summer 2026",
         "relativeOffset": -1,
@@ -45,9 +55,9 @@
         "label": null,
         "relativeOffset": 2,
         "publication": "UNPUBLISHED",
-        "autoManaged": false,
-        "manualPullAllowed": true,
-        "watchable": false,
+        "autoManaged": true,
+        "manualPullAllowed": false,
+        "watchable": true,
         "unknownFields": [
           "label"
         ]

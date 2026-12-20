@@ -2,6 +2,9 @@ RBCSP.exe watch add <KEY...> [options]
 
 Save a watch policy for one or more sections.
 
+Every section must belong to a watchable term. If any term is outside the
+watchable window, the command saves no changes.
+
 Arguments:
   KEY...  A section written TERM/CAMPUS/INDEX, such as 92026/NB/09223; TERM
           takes every form --term takes and CAMPUS is read in upper case.
@@ -47,6 +50,7 @@ Output:
   Mutation outcome, changed rows and polling note.
 
 Maps to:
+  - GET /api/v1/service/status
   - GET and PUT /api/v1/local/desired-watch
   - PUT /api/v1/local/desired-watch/batch
 
@@ -54,6 +58,8 @@ Examples:
   RBCSP.exe watch add current/NB/09223 --mode continuous
 
 Error codes:
+  TERM_OUT_OF_RANGE            Exit 4. Choose a watchable term from RBCSP.exe
+                               service status.
   INSTANCE_PACKAGE_UNVERIFIED  Exit 3. Close the older instance from its own
                                console and start the executable in this
                                package.

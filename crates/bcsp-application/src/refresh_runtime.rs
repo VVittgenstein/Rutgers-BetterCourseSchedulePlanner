@@ -1127,8 +1127,7 @@ enum GlobalWorkflowClass {
     ActiveWatchOpen,
     ManualCompleteSnapshot,
     AppliedOpen,
-    CurrentInitialSnapshot,
-    NextInitialSnapshot,
+    InitialSnapshot(i8),
     AppliedCatalog,
     LowFrequencyMaintenance,
 }
@@ -1151,14 +1150,14 @@ fn global_workflow_priority(
         GlobalWorkflowClass::AppliedOpen
     } else if hint.key.kind == OriginJobKind::Catalog
         && hint.generation_pending
-        && term_window.is_some_and(|window| target.term() == window.current_term())
+        && let Some(term) = term_window.and_then(|window| {
+            window
+                .visible_terms()
+                .iter()
+                .find(|term| term.auto_managed() && term.term() == target.term())
+        })
     {
-        GlobalWorkflowClass::CurrentInitialSnapshot
-    } else if hint.key.kind == OriginJobKind::Catalog
-        && hint.generation_pending
-        && term_window.is_some_and(|window| target.term() == window.next_term())
-    {
-        GlobalWorkflowClass::NextInitialSnapshot
+        GlobalWorkflowClass::InitialSnapshot(term.relative_offset())
     } else if product_demand_active && hint.key.kind == OriginJobKind::Catalog {
         GlobalWorkflowClass::AppliedCatalog
     } else {
@@ -1463,6 +1462,41 @@ mod tests {
             global_workflow_priority(&target, &catalog, true, false, None)
                 < global_workflow_priority(&other, &catalog, true, false, None)
         );
+    }
+
+    #[test]
+    fn initial_catalog_snapshots_prioritize_term_offset_then_nb_before_maintenance() {
+        let window = RutgersTermWindow::at(
+            time::macros::datetime!(2026-07-17 12:00 UTC),
+            RutgersTermWindowScope::Public,
+        )
+        .expect("summer window");
+        let priority = |term, campus, pending, applied| {
+            let target = TermCampusKey::try_new(term, campus).expect("target");
+            let hint = OriginDispatchHint {
+                key: bcsp_open::OriginJobKey::catalog(target.clone()),
+                lane: OriginSchedulerLane::Catalog,
+                scheduled_due: MonotonicTime::ZERO,
+                active_watch_count: 0,
+                generation_pending: pending,
+                failure_streak: 0,
+            };
+            global_workflow_priority(&target, &hint, false, applied, Some(&window))
+        };
+        let mut last = None;
+        for (offset, term) in [(0, "72026"), (1, "92026"), (2, "02027")] {
+            let nb = priority(term, "NB", true, false);
+            let cm = priority(term, "CM", true, true);
+            assert_eq!(nb.0, GlobalWorkflowClass::InitialSnapshot(offset));
+            assert_eq!(cm.0, nb.0);
+            assert!(last.is_none_or(|previous| previous < nb));
+            assert!(nb < cm);
+            last = Some(cm);
+        }
+        let applied = priority("72026", "NB", false, true);
+        let maintenance = priority("72026", "NB", false, false);
+        assert!(last.unwrap() < applied);
+        assert!(applied < maintenance);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

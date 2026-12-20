@@ -152,10 +152,11 @@ headless instance. A headless instance exits by itself when, for 10 minutes,
 no page has been open, no watch connection has been open and no request has
 arrived; every command that reaches it starts the 10 minutes again.
 `RBCSP.exe instance stop` does not stop an instance while an RBCSP page is
-open on it unless `--force` is given. Only the current and the next term are
-prepared automatically; another term becomes usable after it is pulled in the
-RBCSP page or requested with `RBCSP.exe terms pull <TERM>`. `QUICKSTART.md` describes first use, the local instance and
-open-Section status in more detail.
+open on it unless `--force` is given. The instance prepares the current term
+and the next two terms automatically. To pull an earlier term in the window,
+use the Pull button on the RBCSP page or run `RBCSP.exe terms pull <TERM>`.
+`QUICKSTART.md` describes first use, the local instance and open-Section
+status in more detail.
 
 ### Watching a section
 

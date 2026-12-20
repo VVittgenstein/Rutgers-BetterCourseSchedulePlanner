@@ -652,6 +652,28 @@ impl OperationalStorage {
         &mut self,
         target: &TermCampusKey,
     ) -> StorageResult<Option<PublishedCatalogSnapshot>> {
+        self.read_catalog_snapshot(target, |json| Ok(serde_json::from_str(&json)?))
+    }
+
+    /// Keep section and occurrence documents encoded until projection. This
+    /// avoids retaining every meeting twice in two expanded JSON trees.
+    pub fn published_catalog_for_projection(
+        &mut self,
+        target: &TermCampusKey,
+    ) -> StorageResult<Option<PublishedCatalogSnapshot<String>>> {
+        self.read_catalog_snapshot(target, |json| {
+            // Discovery can reuse a catalog without projecting these rows.
+            // Apply the full reader's syntax and nesting checks before reuse.
+            let _: serde_json::Value = serde_json::from_str(&json)?;
+            Ok(json.into_owned())
+        })
+    }
+
+    fn read_catalog_snapshot<F>(
+        &mut self,
+        target: &TermCampusKey,
+        decode_facts: impl Fn(Cow<'_, str>) -> StorageResult<F>,
+    ) -> StorageResult<Option<PublishedCatalogSnapshot<F>>> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -674,9 +696,14 @@ impl OperationalStorage {
                 entity_kind: "publication observation",
             });
         }
-        let snapshot = load_catalog_snapshot(&transaction, target, state.current_content_version)?;
+        let snapshot = load_catalog_snapshot(
+            &transaction,
+            target,
+            state.current_content_version,
+            decode_facts,
+        )?;
         require_catalog_counts(state.counts, snapshot.counts())?;
-        let recomputed_semantic_sha256 = catalog_content_sha256_v1(target, &snapshot)?;
+        let recomputed_semantic_sha256 = snapshot_content_sha256(target, &snapshot)?;
         require_catalog_hash(
             state.accepted_semantic_sha256.as_deref(),
             &recomputed_semantic_sha256,
@@ -2400,11 +2427,12 @@ pub(crate) fn stored_sha256(
     Ok(())
 }
 
-fn load_catalog_snapshot(
+fn load_catalog_snapshot<F>(
     connection: &Connection,
     target: &TermCampusKey,
     content_version: u64,
-) -> StorageResult<CatalogSnapshot> {
+    decode_facts: impl Fn(Cow<'_, str>) -> StorageResult<F>,
+) -> StorageResult<CatalogSnapshot<F>> {
     let target_id = target_id(target);
     let mut group_statement = connection.prepare_cached(
         "SELECT course_string, canonical_facts_json, content_version
@@ -2517,7 +2545,7 @@ fn load_catalog_snapshot(
                 section_course_type: row.5,
                 delivery_modality: row.6,
                 synchronicity: row.7,
-                canonical_facts: serde_json::from_str(&row.8)?,
+                canonical_facts: decode_facts(Cow::Owned(row.8))?,
                 canonical_sha256: row.9,
             })
         })
@@ -2557,7 +2585,7 @@ fn load_catalog_snapshot(
             location: row.get(15)?,
             building: row.get(16)?,
             room: row.get(17)?,
-            canonical_facts: serde_json::from_str(row_text(row, 18)?)?,
+            canonical_facts: decode_facts(Cow::Borrowed(row_text(row, 18)?))?,
         });
     }
 
@@ -2706,7 +2734,7 @@ impl CatalogEntityKeys {
     }
 }
 
-fn validate_loaded_catalog_ownership(snapshot: &CatalogSnapshot) -> StorageResult<()> {
+fn validate_loaded_catalog_ownership<F>(snapshot: &CatalogSnapshot<F>) -> StorageResult<()> {
     let mut keys = CatalogEntityKeys::default();
     for group in &snapshot.course_groups {
         keys.add_group(&group.key);
@@ -2764,6 +2792,13 @@ fn prepare_catalog_refresh(
 pub fn catalog_content_sha256_v1(
     target: &TermCampusKey,
     snapshot: &CatalogSnapshot,
+) -> StorageResult<String> {
+    snapshot_content_sha256(target, snapshot)
+}
+
+fn snapshot_content_sha256<F>(
+    target: &TermCampusKey,
+    snapshot: &CatalogSnapshot<F>,
 ) -> StorageResult<String> {
     catalog_rows_sha256_v1(
         target,

@@ -1585,6 +1585,6 @@ it('translates the service reason on an affected row', async () => {
   const view = desk(server.fetchImplementation);
   await waitFor(() => expect(view.value().intentStatus).toBe('READY'));
   const row = deskRow(SECTION);
-  expect(row.textContent).toContain('current-or-next-term watch range');
+  expect(row.textContent).toContain('three-term watch range (the current term and the next two terms)');
   expect(row.textContent).not.toContain('TERM_OUT_OF_RANGE');
 });

@@ -11,6 +11,7 @@ import {
   FILTER_FIELD_IDS,
   createNeutralFilterState,
   isSearchDataReady,
+  searchDataProgress,
   type CatalogDiscoveryResponseV1,
   type FilterOptionsFieldV2,
   type FilterSchemaV1,
@@ -148,19 +149,45 @@ describe('RC3 course workspace contract', () => {
   });
 
   it('gates only the exact applied V2 targets and keeps READY plus retry usable', () => {
-    const status = {
+    const status: ServiceStatusV2 = {
       contractVersion: 2,
-      automaticTermSummaries: [{ term: '92026', readyTargetCount: 1, totalTargetCount: 2 }],
-      targets: [
-        { target: { term: '92026', campus: 'NB' }, usable: true, workState: 'RETRY_WAIT' },
-        { target: { term: '92026', campus: 'NK' }, usable: false, workState: 'RETRY_WAIT' },
+      runtime: 'PUBLIC',
+      observedAt: discovery.observedAt,
+      discovery: discovery.status,
+      level: 'PARTIALLY_READY',
+      termWindow: {
+        currentTerm: '92026', nextTerm: '02027',
+        visibleTerms: [
+          { term: '92026', relativeOffset: 0, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
+          { term: '02027', relativeOffset: 1, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
+          { term: '12027', relativeOffset: 2, publication: 'PUBLISHED', autoManaged: true, manualPullAllowed: false, watchable: true },
+        ],
+      },
+      automaticTermSummaries: [
+        { term: '92026', readyTargetCount: 1, totalTargetCount: 2 },
+        { term: '02027', readyTargetCount: 1, totalTargetCount: 1 },
+        { term: '12027', readyTargetCount: 1, totalTargetCount: 1 },
       ],
+      operations: [],
+      targets: [
+        { term: '92026', campus: 'NB' }, { term: '92026', campus: 'NK' },
+        { term: '02027', campus: 'NB' }, { term: '12027', campus: 'NB' },
+      ].map((target) => ({
+        target, primary: target.campus === 'NB', usable: target.campus === 'NB',
+        snapshotAvailability: target.campus === 'NB' ? 'READY' : 'NO_COMPLETE_SNAPSHOT',
+        catalogContentVersion: target.campus === 'NB' ? 1 : null,
+        lastCompleteAt: target.campus === 'NB' ? discovery.observedAt : null,
+        workState: target.term === '92026' ? 'RETRY_WAIT' : 'IDLE',
+        nextRetryAt: target.term === '92026' ? '2026-07-16T00:01:00Z' : null, stage: null, error: null,
+      })),
       issues: [],
-    } as unknown as ServiceStatusV2;
+    };
+    expect(searchDataProgress(status)).toMatchObject({ current: 3, total: 4, ready: false });
     expect(isSearchDataReady(undefined)).toBe(false);
     expect(isSearchDataReady(status)).toBe(false);
     expect(isSearchDataReady(status, { term: '92026', campuses: ['NB'] })).toBe(true);
     expect(isSearchDataReady(status, { term: '92026', campuses: ['NB', 'NK'] })).toBe(false);
+    expect(isSearchDataReady(status, { term: '12027', campuses: ['NB'] })).toBe(true);
     expect(SEARCH_WORKSPACE_CSS).toContain('clamp(26rem, 28vw, 34rem)');
   });
 });

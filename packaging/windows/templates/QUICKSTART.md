@@ -247,12 +247,12 @@ offers, and it serves no term until that has succeeded. In that state
 `DISCOVERY_NOT_READY` and exit code 6. `service status` also reports for each
 term and campus whether its data is `usable`.
 
-The instance prepares the data of the current and the next term by itself; a
-command on one of them whose data is not usable yet waits in the same way and
-ends with `SEARCH_DATA_NOT_READY` and exit code 6. Other terms in the term
-window become usable only after you pull them with the Pull button in the
-RBCSP page or run `RBCSP.exe terms pull <TERM>`. A
-command on such a term ends at once with `TERM_NOT_PULLED` and exit code 4.
+The instance prepares the current term and the next two terms automatically.
+If the data is still unavailable after the same wait, the command ends with
+`SEARCH_DATA_NOT_READY` and exit code 6. To pull an earlier term in the window,
+use the Pull button on the RBCSP page or run `RBCSP.exe terms pull <TERM>`.
+Before you request that term, a query ends at once with `TERM_NOT_PULLED`
+and exit code 4.
 
 ### Open seats
 

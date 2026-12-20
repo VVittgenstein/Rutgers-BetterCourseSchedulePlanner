@@ -836,6 +836,42 @@ describe('LiveWatchProvider', () => {
     expect(harness.watch.commands).toContainEqual(expect.objectContaining({ type: 'START_WATCH' }));
   });
 
+  it.each([false, true])('rechecks local intent after sound unlock (one still watchable: %s)', async (keepOne) => {
+    const unlock = deferred<WatchAudioUnlockResult>();
+    const basis: WatchIntentSnapshot = { generation: 7, entries: [] };
+    const result = { outcome: 'COMMITTED' as const, snapshot: basis, maximum: null };
+    const intent: WatchIntentPort = {
+      read: vi.fn(async () => basis),
+      submit: vi.fn(async () => result),
+      submitBatch: vi.fn(async () => result),
+    };
+    const harness = createHarness('IDLE', false, {}, 70, { intent });
+    const second = { ...SECTION_C, term: 'T2031S' };
+    await waitFor(() => expect(harness.value().intentStatus).toBe('READY'));
+    harness.audio.unlock.mockImplementationOnce(() => unlock.promise);
+    act(() => {
+      harness.value().updateWatchableTerms([SECTION_A.term, second.term]);
+      harness.value().select(SECTION_A);
+      harness.value().select(second);
+    });
+    let start!: Promise<void>;
+    act(() => { start = harness.value().startSelected(DEFAULT_WATCH_POLICY); });
+    expect(harness.audio.unlock).toHaveBeenCalledOnce();
+    act(() => harness.value().updateWatchableTerms(keepOne ? [second.term] : []));
+    await act(async () => {
+      unlock.resolve('READY');
+      await start;
+    });
+    expect(intent.submitBatch).not.toHaveBeenCalled();
+    expect(intent.submit).toHaveBeenCalledTimes(keepOne ? 1 : 0);
+    if (keepOne) {
+      expect(intent.submit).toHaveBeenCalledWith({ section: second, policy: DEFAULT_WATCH_POLICY }, basis);
+    }
+    expect(harness.watch.connect).toHaveBeenCalledTimes(keepOne ? 1 : 0);
+    expect(harness.value().starting).toBe(false);
+    expect(harness.value().selected).toEqual([SECTION_A, second]);
+  });
+
   it('settles the user-gesture audio unlock before sending START_WATCH', async () => {
     const unlock = deferred<WatchAudioUnlockResult>();
     const harness = createHarness();
@@ -1876,6 +1912,48 @@ describe('LiveWatchProvider', () => {
       type: 'START_WATCH',
       items: [{ sectionKey: SECTION_A, policy: DEFAULT_WATCH_POLICY }],
     });
+  });
+
+  it('drops an expired queued start without forgetting the selection or retrying it later', async () => {
+    const harness = createHarness('IDLE');
+    await selectAndStart(harness, [SECTION_A]);
+    expect(harness.value().pending).toEqual([SECTION_A]);
+    act(() => harness.value().updateWatchableTerms([]));
+    act(() => harness.watch.transition('OPEN'));
+    expect(harness.value().pending).toEqual([]);
+    expect(harness.value().selected).toEqual([SECTION_A]);
+    act(() => harness.watch.transition('CLOSED'));
+    act(() => harness.value().updateWatchableTerms([SECTION_A.term]));
+    act(() => harness.watch.transition('OPEN'));
+    expect(harness.watch.commands).toEqual([]);
+  });
+
+  it('forgets only a term-range rejection when reconnecting before the next status update', async () => {
+    const harness = createHarness('OPEN');
+    const next = { ...SECTION_C, term: 'T2031S' };
+    await selectAndStart(harness, [SECTION_A, next]);
+    await emit(harness, {
+      type: 'START_RESULT',
+      result: {
+        contractVersion: 1,
+        activeWatchCount: 0,
+        items: [
+          { sectionKey: SECTION_A, status: 'REJECTED', reason: 'TERM_OUT_OF_RANGE' },
+          { sectionKey: next, status: 'REJECTED', reason: 'TARGET_UNAVAILABLE' },
+        ],
+      },
+    });
+    expect(harness.value().pending).toEqual([]);
+    expect(harness.value().notices).toContainEqual(expect.objectContaining({
+      code: 'START_REJECTED', detail: 'TERM_OUT_OF_RANGE', sectionKey: SECTION_A,
+    }));
+    act(() => harness.watch.transition('CLOSED'));
+    act(() => harness.watch.transition('OPEN'));
+    const starts = harness.watch.commands.filter((cmd) => cmd.type === 'START_WATCH');
+    expect(starts.map((cmd) => cmd.items.map((item) => item.sectionKey)))
+      .toEqual([[SECTION_A, next], [next]]);
+    expect(harness.value().selected).toEqual([SECTION_A, next]);
+    expect(harness.value().isRemovable(SECTION_A)).toBe(true);
   });
 
   it('does not re-arm a Section the user stopped before the connection came back', async () => {

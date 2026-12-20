@@ -683,6 +683,28 @@ fn transport_bytes(db: &OperationalStorage, target: &TermCampusKey) -> u64 {
 }
 
 #[test]
+fn deferred_catalog_rows_match_full_projection_and_reject_damage() -> TestResult {
+    let mut db = OperationalStorage::open_in_memory()?;
+    let key = TermCampusKey::try_new("92026", "NB")?;
+    publish_target_catalog(&mut db, fixture_now(), &key, SMALL_NOTES, &[]);
+    let full = db.published_catalog_snapshot(&key)?.unwrap();
+    let mut deferred = db.published_catalog_for_projection(&key)?.unwrap();
+    assert_eq!(deferred.publication, full.publication);
+    assert_eq!(
+        to_normalized_catalog_v1(&deferred)?,
+        to_normalized_catalog_v1(&full)?
+    );
+
+    let section = &mut deferred.snapshot.sections[0];
+    let original = std::mem::replace(&mut section.canonical_facts, "{".to_owned());
+    assert!(to_normalized_catalog_v1(&deferred).is_err());
+    deferred.snapshot.sections[0].canonical_facts = original;
+    deferred.snapshot.occurrences[0].canonical_facts = "{}".to_owned();
+    assert!(to_normalized_catalog_v1(&deferred).is_err());
+    Ok(())
+}
+
+#[test]
 fn catalog_body_matches_serde_bytes_and_sizes_an_in_memory_publication() -> TestResult {
     let target = TermCampusKey::try_new("92026", "NB")?;
     let extras = [ExtraCourseSpec {
@@ -751,7 +773,7 @@ fn capacity_notes_scale_the_catalog_estimate_across_the_local_window() {
     let heavy_target = TermCampusKey::try_new("92026", "NB").unwrap();
     let mut totals = Vec::new();
     for term in &terms {
-        let mut term_4x = 0;
+        let mut term_wire = 0;
         for target in targets.iter().filter(|target| target.term() == term) {
             let note_bytes = if target == &heavy_target {
                 CAPACITY_NOTE_BYTES
@@ -771,30 +793,26 @@ fn capacity_notes_scale_the_catalog_estimate_across_the_local_window() {
             // The other changed values (digests, fingerprints, and UUIDs) have fixed widths.
             let full = zero + CAPACITY_NOTE_BYTES as u64;
             assert!(raw_base + CAPACITY_NOTE_BYTES as u64 <= CATALOG_MAX_DECODED_BYTES as u64);
-            assert!(full > 22 * MIB && 4 * full >= 88 * MIB);
-            term_4x += 4 * full;
+            assert!(full > 22 * MIB && full < 23 * MIB);
+            term_wire += full;
             if target == &heavy_target {
                 assert_eq!(full, measured);
                 eprintln!(
-                    "{}/{} transport_zero={raw_base} transport={raw} normalized_zero={zero} normalized_22mib={measured} catalog_4x={}",
+                    "{}/{} transport_zero={raw_base} transport={raw} normalized_zero={zero} normalized_22mib={measured}",
                     target.term(),
                     target.campus(),
-                    4 * measured
                 );
             }
         }
-        assert!((264 * MIB..512 * MIB).contains(&term_4x));
-        assert!(512 * MIB - term_4x > 240 * MIB);
-        assert!(2 * term_4x >= 528 * MIB);
-        assert!(3 * term_4x >= 792 * MIB);
-        assert!(5 * term_4x >= 1320 * MIB);
-        totals.push(term_4x);
+        assert!((66 * MIB..67 * MIB).contains(&term_wire));
+        assert!(512 * MIB - term_wire > 440 * MIB);
+        totals.push(term_wire);
     }
-    assert!(totals[2] + totals[3] > 512 * MIB);
-    assert!(totals[2..].iter().sum::<u64>() >= 792 * MIB);
-    assert!(totals.iter().sum::<u64>() >= 1320 * MIB);
+    assert!((132 * MIB..134 * MIB).contains(&(totals[2] + totals[3])));
+    assert!((198 * MIB..201 * MIB).contains(&totals[2..].iter().sum::<u64>()));
+    assert!((330 * MIB..335 * MIB).contains(&totals.iter().sum::<u64>()));
     eprintln!(
-        "Catalog 4x bytes per term {totals:?}, elapsed {:?}",
+        "Catalog JSON bytes per term {totals:?}, elapsed {:?}",
         start.elapsed()
     );
 }

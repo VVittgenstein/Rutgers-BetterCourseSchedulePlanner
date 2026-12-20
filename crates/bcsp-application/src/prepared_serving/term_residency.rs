@@ -490,7 +490,7 @@ impl PreparedServingSnapshot {
             SnapshotData::Eager(s) => Ok(&s.foundation.fts),
         }
     }
-    pub(super) fn resident_estimated_bytes(&self) -> u64 {
+    pub fn resident_estimated_bytes(&self) -> u64 {
         match &self.0 {
             SnapshotData::Local(s) => s.resident_estimated_bytes,
             SnapshotData::Eager(s) => s.resident_estimated_bytes,
@@ -1867,7 +1867,7 @@ impl LiveLocalBytes {
         if self.catalogs.insert(Arc::as_ptr(&entry.catalog)) {
             self.bytes = self
                 .bytes
-                .saturating_add(entry.catalog_json_bytes.saturating_mul(4) + arc_header_bytes());
+                .saturating_add(entry.catalog_estimated_bytes + arc_header_bytes());
         }
         if self.dictionaries.insert(Arc::as_ptr(&entry.dictionary)) {
             self.bytes = self
@@ -1925,7 +1925,7 @@ impl LiveLocalBytes {
             if self.foundations.insert(Arc::as_ptr(&r.foundation)) {
                 for entry in r.foundation.catalogs.values() {
                     bytes = bytes.saturating_sub(
-                        entry.catalog_json_bytes.saturating_mul(4)
+                        entry.catalog_estimated_bytes
                             + entry.dictionary_estimated_bytes
                             + 2 * arc_header_bytes(),
                     );
@@ -2514,7 +2514,7 @@ impl BuildBudget {
             let cat = if shared.is_some_and(|v| s.catalogs.contains(&Arc::as_ptr(v))) {
                 0
             } else {
-                bytes.saturating_mul(4) + arc_header_bytes()
+                bytes + arc_header_bytes()
             };
             let dict = if shared_dict.is_some_and(|v| s.dictionaries.contains(&Arc::as_ptr(v))) {
                 0
@@ -2536,7 +2536,7 @@ impl BuildBudget {
     ) -> Result<(), PreparedServingError> {
         self.catalog(
             key,
-            e.catalog_json_bytes,
+            e.catalog_estimated_bytes,
             Some(&e.catalog),
             e.dictionary_estimated_bytes,
             Some(&e.dictionary),
@@ -2584,1114 +2584,8 @@ fn overlay_container_bytes(key: &TermCampusKey) -> u64 {
     key_bytes(key) + size_of::<PreparedOpenOverlay>() as u64
 }
 
-// Count the escaped wire data, including the identities repeated in parent/child lists.
-// Structured arrays can expand into knowledge records and derived text (e.g. comments).
-fn catalog_json_upper(raw: &PublishedCatalogSnapshot) -> Result<u64, PreparedServingError> {
-    fn array_members(value: &serde_json::Value) -> u64 {
-        match value {
-            serde_json::Value::Array(items) => {
-                items.len() as u64 + items.iter().map(array_members).sum::<u64>()
-            }
-            serde_json::Value::Object(fields) => fields.values().map(array_members).sum(),
-            _ => 0,
-        }
-    }
-    fn facts(value: &serde_json::Value) -> Result<u64, PreparedServingError> {
-        let mut n = serialized_bytes(value)?;
-        if let Some(fields) = value.as_object() {
-            for list in fields.values().filter(|v| v.is_array() || v.is_object()) {
-                n = n
-                    .saturating_add(3 * serialized_bytes(list)?)
-                    .saturating_add(1024 * array_members(list));
-            }
-        }
-        Ok(n)
-    }
-    let publication = bcsp_catalog::to_catalog_refresh_observation_v1(&raw.publication)?;
-    let mut n = 2048
-        + serialized_bytes(&(&raw.target, raw.content_version, publication))?
-        + serialized_bytes(&raw.target)?;
-    for g in &raw.snapshot.course_groups {
-        n += 512 + serialized_bytes(&g.key)?;
-    }
-    for v in &raw.snapshot.course_variants {
-        n += 4096 + 2 * serialized_bytes(&v.key)? + facts(&v.canonical_facts)?;
-    }
-    for s in &raw.snapshot.sections {
-        n += 4096
-            + 2 * serialized_bytes(&s.key)?
-            + serialized_bytes(&s.variant_key)?
-            + facts(&s.canonical_facts)?;
-    }
-    for o in &raw.snapshot.occurrences {
-        n +=
-            2048 + 2 * serialized_bytes(&(&o.section_key, o.ordinal))? + facts(&o.canonical_facts)?;
-    }
-    Ok(n)
-}
-
-// Count the normalized wire representation using borrowed facts. The production Catalog
-// projector still performs all integrity checks after this reservation. Even a single
-// oversized section or meeting can therefore be rejected without constructing its DTO.
-mod catalog_size {
-    use super::*;
-    use bcsp_contracts::{CatalogFieldKnowledge as Knowledge, CatalogUnknownReason as Unknown};
-    use bcsp_operational_storage::{StoredCourseVariant, StoredOccurrence, StoredSection};
-    use serde::Serialize;
-    use serde_json::Value;
-
-    type Size = Result<u64, PreparedServingError>;
-
-    const VARIANT_TEXT: &[(&str, &str)] = &[
-        ("title", "title"),
-        ("expandedTitle", "expandedTitle"),
-        ("courseDescription", "description"),
-        ("courseNotes", "notes"),
-        ("subjectGroupNotes", "subjectGroupNotes"),
-        ("subjectNotes", "subjectNotes"),
-        ("unitNotes", "unitNotes"),
-        ("synopsisUrl", "synopsisUrl"),
-        ("preReqNotes", "prerequisiteNotes"),
-        ("level", "level"),
-        ("subject", "subjectCode"),
-        ("subjectDescription", "subjectDescription"),
-        ("courseNumber", "courseNumber"),
-        ("supplementCode", "supplementCode"),
-        ("offeringUnitCode", "offeringUnit"),
-        ("offeringUnitTitle", "offeringUnitTitle"),
-    ];
-    const SECTION_TEXT: &[(&str, &str)] = &[
-        ("number", "sectionNumber"),
-        ("subtitle", "subtitle"),
-        ("subtopic", "subtopic"),
-        ("sectionNotes", "sectionNotes"),
-        ("sessionDates", "sessionDates"),
-        ("sessionDatePrintIndicator", "sessionDatePrintIndicator"),
-        ("crossListedSectionType", "crossListedSectionType"),
-        ("sectionCourseType", "rawSectionCourseType"),
-        ("examCode", "examCode"),
-        ("examCodeText", "examCodeText"),
-        ("specialPermissionAddCode", "specialPermissionAddCode"),
-        (
-            "specialPermissionAddCodeDescription",
-            "specialPermissionAddDescription",
-        ),
-        ("specialPermissionDropCode", "specialPermissionDropCode"),
-        (
-            "specialPermissionDropCodeDescription",
-            "specialPermissionDropDescription",
-        ),
-        ("sectionEligibility", "eligibilityText"),
-        ("openToText", "openToText"),
-    ];
-    const MEETING_TEXT: &[(&str, &str)] = &[
-        ("meetingModeCode", "rawCode"),
-        ("meetingModeDesc", "rawDescription"),
-        ("meetingDay", "rawDay"),
-        ("startTimeMilitary", "rawStartTime"),
-        ("endTimeMilitary", "rawEndTime"),
-        ("campusLocation", "campus"),
-        ("campusName", "campusName"),
-        ("buildingCode", "building"),
-        ("roomNumber", "room"),
-    ];
-
-    fn strings(facts: &Value, names: &[(&str, &str)], trim: bool) -> Size {
-        names
-            .iter()
-            .filter_map(|(k, _)| facts.get(k)?.as_str())
-            .try_fold(0u64, |n, v| {
-                Ok(n + serialized_bytes(&if trim { v.trim() } else { v })?)
-            })
-    }
-    pub(super) fn scalar_floor(raw: &PublishedCatalogSnapshot) -> Size {
-        let mut n = 0;
-        for v in &raw.snapshot.course_variants {
-            n += strings(&v.canonical_facts, VARIANT_TEXT, false)?;
-        }
-        for s in &raw.snapshot.sections {
-            n += strings(&s.canonical_facts, SECTION_TEXT, true)?;
-        }
-        for o in &raw.snapshot.occurrences {
-            n += strings(&o.canonical_facts, MEETING_TEXT, false)?;
-        }
-        Ok(n)
-    }
-
-    // A nonempty JSON object starts with '{'. For each ASCII field name, count both
-    // quotes, the colon and one delimiter (the final delimiter is the closing brace).
-    struct Record(u64);
-    impl Record {
-        fn new() -> Self {
-            Self(1)
-        }
-        fn sized(&mut self, name: &str, bytes: u64) {
-            self.0 += name.len() as u64 + 4 + bytes;
-        }
-        fn field<T: Serialize>(
-            &mut self,
-            name: &str,
-            value: &T,
-        ) -> Result<(), PreparedServingError> {
-            self.sized(name, serialized_bytes(value)?);
-            Ok(())
-        }
-        fn text(
-            &mut self,
-            facts: &Value,
-            fields: &[(&str, &str)],
-            trim: bool,
-        ) -> Result<(), PreparedServingError> {
-            for &(input, output) in fields {
-                self.field(
-                    output,
-                    &knowledge(facts.get(input), |v| {
-                        v.as_str().map(|s| if trim { s.trim() } else { s })
-                    }),
-                )?;
-            }
-            Ok(())
-        }
-    }
-
-    fn knowledge<'a, T>(
-        raw: Option<&'a Value>,
-        get: impl FnOnce(&'a Value) -> Option<T>,
-    ) -> Knowledge<T> {
-        match raw {
-            None => Knowledge::absent(),
-            Some(Value::Null) => Knowledge::explicit_null(),
-            Some(v) => get(v).map_or_else(
-                || Knowledge::unknown(Unknown::Malformed),
-                Knowledge::present,
-            ),
-        }
-    }
-    fn array<'a, T: Ord>(
-        raw: Option<&'a Value>,
-        item: impl Fn(&'a Value) -> Option<T>,
-    ) -> Knowledge<BTreeSet<T>> {
-        knowledge(raw, |v| v.as_array()?.iter().map(item).collect())
-    }
-    // Substitute a counted JSON value for the four bytes of a present null placeholder.
-    fn known_bytes(raw: Option<&Value>, bytes: Option<u64>) -> Size {
-        Ok(
-            serialized_bytes(&knowledge(raw, |_| bytes.map(|_| ())))? + bytes.unwrap_or(0)
-                - if bytes.is_some() { 4 } else { 0 },
-        )
-    }
-    #[derive(Default, Clone, Copy)]
-    struct ArrayBytes {
-        members: u64,
-        count: u64,
-    }
-    impl ArrayBytes {
-        fn push(&mut self, n: u64) {
-            self.members += n;
-            self.count += 1;
-        }
-        fn bytes(self) -> u64 {
-            2 + self.members + self.count.saturating_sub(1)
-        }
-    }
-
-    fn variant_bytes(v: &StoredCourseVariant, sections: ArrayBytes) -> Size {
-        let f = &v.canonical_facts;
-        let mut r = Record::new();
-        r.field("key", &v.key)?;
-        r.text(f, VARIANT_TEXT, false)?;
-        let prereq = match f.get("preReqNotes").and_then(Value::as_str) {
-            None => "UNKNOWN",
-            Some("") => "NONE_REPORTED",
-            Some(_) => "HAS",
-        };
-        r.field("prerequisiteState", &prereq)?;
-        let nested_text = |name, field| {
-            let value = f.get(name);
-            if value.is_some_and(|v| v.is_object() && v.get("$malformed").is_none()) {
-                knowledge(value.and_then(|v| v.get(field)), Value::as_str)
-            } else {
-                knowledge(value, |_| None)
-            }
-        };
-        r.field("schoolCode", &nested_text("school", "code"))?;
-        let credits = f.get("creditsObject");
-        if credits.is_none()
-            || credits.is_some_and(|v| {
-                v.is_object() && v.get("$malformed").is_none() && v.get("code").is_none()
-            })
-        {
-            r.field(
-                "credits",
-                &knowledge(f.get("credits"), |v| v.as_number().map(ToString::to_string)),
-            )?;
-        } else {
-            r.field("credits", &nested_text("creditsObject", "code"))?;
-        }
-        r.field(
-            "campusLocations",
-            &array(f.get("campusLocations"), |v| v.get("code")?.as_str()),
-        )?;
-        let core_code =
-            |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
-        r.field(
-            "coreCodes",
-            &array(f.get("coreCodes"), |v| {
-                [
-                    v.as_str(),
-                    v.get("coreCode").and_then(Value::as_str),
-                    v.get("code").and_then(Value::as_str),
-                ]
-                .into_iter()
-                .flatten()
-                .map(str::trim)
-                .find(|s| core_code(s))
-            }),
-        )?;
-        r.sized("sectionKeys", sections.bytes());
-        Ok(r.0)
-    }
-    fn code(v: &Value) -> Option<&str> {
-        v.as_str()
-            .or_else(|| v.get("code")?.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-    fn joined<'a>(values: impl IntoIterator<Item = &'a str>) -> Size {
-        let mut len = 2;
-        for (i, value) in values.into_iter().enumerate() {
-            len += serialized_bytes(&value)? - 2 + if i > 0 { 2 } else { 0 };
-        }
-        Ok(len)
-    }
-    fn use_structured(derived: Option<&Value>, empty: bool) -> bool {
-        derived.is_none()
-            || derived
-                .and_then(Value::as_str)
-                .is_some_and(|s| !empty || s.trim().is_empty())
-    }
-    #[derive(Ord, PartialOrd, Eq, PartialEq, Copy, Clone)]
-    enum CommentText<'a> {
-        Absent,
-        Null,
-        Malformed,
-        Text(&'a str),
-    }
-    impl<'a> CommentText<'a> {
-        fn read(v: Option<&'a Value>) -> Self {
-            match v {
-                None => Self::Absent,
-                Some(Value::Null) => Self::Null,
-                Some(Value::String(s)) => Self::Text(s.trim()),
-                Some(_) => Self::Malformed,
-            }
-        }
-        fn knowledge(self) -> Knowledge<&'a str> {
-            match self {
-                Self::Absent => Knowledge::absent(),
-                Self::Null => Knowledge::explicit_null(),
-                Self::Malformed => Knowledge::unknown(Unknown::Malformed),
-                Self::Text(s) => Knowledge::present(s),
-            }
-        }
-        fn nonempty(self) -> Option<&'a str> {
-            match self {
-                Self::Text(s) if !s.is_empty() => Some(s),
-                _ => None,
-            }
-        }
-    }
-    fn comments(r: &mut Record, f: &Value) -> Result<(), PreparedServingError> {
-        let raw = f.get("comments");
-        let rows: Option<BTreeSet<_>> = raw.and_then(Value::as_array).and_then(|a| {
-            a.iter()
-                .map(|v| {
-                    let (code, description) = if let Some(s) = v.as_str() {
-                        (CommentText::Absent, CommentText::Text(s.trim()))
-                    } else {
-                        let obj = v.as_object()?;
-                        (
-                            CommentText::read(obj.get("code")),
-                            CommentText::read(obj.get("description")),
-                        )
-                    };
-                    (code.nonempty().is_some() || description.nonempty().is_some())
-                        .then_some((code, description))
-                })
-                .collect()
-        });
-        let mut items = ArrayBytes::default();
-        if let Some(rows) = &rows {
-            for &(code, description) in rows {
-                let mut item = Record::new();
-                item.field("code", &code.knowledge())?;
-                item.field("description", &description.knowledge())?;
-                items.push(item.0);
-            }
-        }
-        r.sized(
-            "comments",
-            known_bytes(raw, rows.as_ref().map(|_| items.bytes()))?,
-        );
-        if let Some(rows) = rows.filter(|s| use_structured(f.get("commentsText"), s.is_empty())) {
-            let n = joined(
-                rows.into_iter()
-                    .filter_map(|(c, d)| d.nonempty().or(c.nonempty())),
-            )?;
-            r.sized("commentsText", known_bytes(raw, Some(n))?);
-        } else {
-            r.text(f, &[("commentsText", "commentsText")], true)?;
-        }
-        Ok(())
-    }
-
-    fn section_bytes(section: &StoredSection, occurrences: ArrayBytes) -> Size {
-        let f = &section.canonical_facts;
-        let mut r = Record::new();
-        r.field("key", &section.key)?;
-        r.field("variantKey", &section.variant_key)?;
-        r.text(f, SECTION_TEXT, true)?;
-        r.field("deliveryModality", &section.delivery_modality)?;
-        r.field("synchronicity", &section.synchronicity)?;
-        r.field("instructorReliability", &"NAME_ONLY")?;
-        let raw = f.get("instructors");
-        let names = match raw.and_then(Value::as_array) {
-            Some(rows) if rows.iter().all(Value::is_object) => {
-                let mut values = Vec::new();
-                let mut invalid = None;
-                for row in rows {
-                    match row.get("name") {
-                        Some(Value::String(s)) if !s.trim().is_empty() => values.push(s.trim()),
-                        None | Some(Value::Null | Value::String(_)) => {
-                            invalid = Some(Unknown::SparseEvidence);
-                            break;
-                        }
-                        _ => {
-                            invalid = Some(Unknown::Malformed);
-                            break;
-                        }
-                    }
-                }
-                invalid.map_or_else(|| Knowledge::present(values), Knowledge::unknown)
-            }
-            _ => knowledge(raw, |_| None),
-        };
-        r.field("instructors", &names)?;
-        comments(&mut r, f)?;
-        let listings = f.get("crossListedSections");
-        let codes: Option<BTreeSet<_>> = listings
-            .and_then(Value::as_array)
-            .and_then(|a| a.iter().map(code).collect());
-        if let Some(unique) =
-            codes.filter(|s| use_structured(f.get("crossListedSectionsText"), s.is_empty()))
-        {
-            r.sized(
-                "crossListedSectionsText",
-                known_bytes(listings, Some(joined(unique)?))?,
-            );
-        } else {
-            r.text(
-                f,
-                &[("crossListedSectionsText", "crossListedSectionsText")],
-                true,
-            )?;
-        }
-        for (source, field) in [
-            ("minors", "minorCodes"),
-            ("honorPrograms", "honorProgramCodes"),
-        ] {
-            r.field(field, &array(f.get(source), code))?;
-        }
-        let majors = f.get("majors");
-        let mut major = BTreeSet::new();
-        let mut units = BTreeSet::new();
-        let valid = majors.and_then(Value::as_array).is_some_and(|rows| {
-            rows.iter().all(|v| {
-                let Some(code) = v
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return false;
-                };
-                match (
-                    v.get("isMajorCode").and_then(Value::as_bool),
-                    v.get("isUnitCode").and_then(Value::as_bool),
-                ) {
-                    (Some(true), Some(false)) => {
-                        major.insert(code);
-                        true
-                    }
-                    (Some(false), Some(true)) => {
-                        units.insert(code);
-                        true
-                    }
-                    _ => false,
-                }
-            })
-        });
-        r.field("majorCodes", &knowledge(majors, |_| valid.then_some(major)))?;
-        r.field("unitCodes", &knowledge(majors, |_| valid.then_some(units)))?;
-        #[derive(Serialize, Ord, PartialOrd, Eq, PartialEq)]
-        #[serde(rename_all = "camelCase")]
-        struct UnitMajor<'a> {
-            unit_code: &'a str,
-            major_code: &'a str,
-        }
-        r.field(
-            "unitMajors",
-            &array(f.get("unitMajors"), |v| {
-                Some(UnitMajor {
-                    unit_code: v
-                        .get("unitCode")?
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?,
-                    major_code: v.get("majorCode")?.as_str()?.trim(),
-                })
-            }),
-        )?;
-        let mut status = Record::new();
-        status.field("value", &knowledge(f.get("openStatus"), Value::as_bool))?;
-        status.field("provenance", &"CATALOG_SNAPSHOT_ONLY")?;
-        r.sized("catalogOpenStatus", status.0);
-        let meetings = f.get("meetingTimes");
-        r.sized(
-            "occurrenceKeys",
-            known_bytes(
-                meetings,
-                meetings
-                    .filter(|v| v.is_array())
-                    .map(|_| occurrences.bytes()),
-            )?,
-        );
-        Ok(r.0)
-    }
-
-    fn occurrence_bytes(
-        row: &StoredOccurrence,
-        key: &bcsp_contracts::CatalogOccurrenceKeyV1,
-    ) -> Size {
-        let f = &row.canonical_facts;
-        let mut r = Record::new();
-        r.field("key", key)?;
-        r.text(f, MEETING_TEXT, false)?;
-        let mode = f.get("meetingModeCode");
-        r.field(
-            "modality",
-            &knowledge(mode, |v| v.as_str().map(|_| &row.modality)),
-        )?;
-        r.field(
-            "synchronicity",
-            &knowledge(mode, |v| v.as_str().map(|_| &row.synchronicity)),
-        )?;
-        let days = knowledge(f.get("meetingDay"), |v| {
-            let raw = v.as_str()?;
-            if raw.trim().is_empty() {
-                Some(Vec::new())
-            } else {
-                row.weekday.as_ref().map(|s| s.split(',').collect())
-            }
-        });
-        r.field("days", &days)?;
-        let mut time = Record::new();
-        time.field("knowledge", &row.time_knowledge)?;
-        if row.time_knowledge == "KNOWN" {
-            time.field("startMinute", &row.start_minute)?;
-            time.field("endMinute", &row.end_minute)?;
-        }
-        r.sized("time", time.0);
-        let date = Knowledge::<&str>::unknown(Unknown::NotObserved);
-        r.field("startDate", &date)?;
-        r.field("endDate", &date)?;
-        r.field("requiredness", &row.requiredness)?;
-        r.field("kind", &row.occurrence_kind)?;
-        r.field("evidence", &row.evidence)?;
-        r.field("normalizationReason", &row.normalization_reason)?;
-        Ok(r.0)
-    }
-
-    pub(super) fn exact(
-        raw: &PublishedCatalogSnapshot,
-        cancellation: Option<&PreparedRebuildCancellation>,
-        reserve: &impl Fn(u64) -> Result<(), PreparedServingError>,
-    ) -> Size {
-        #[cfg(test)]
-        EXACT_SIZING.with(|targets| targets.borrow_mut().push(raw.target.clone()));
-        let rows = &raw.snapshot;
-        let counts = rows.counts();
-        if counts != raw.publication.counts {
-            return Err(StorageError::InconsistentPublishedVersion {
-                entity_kind: "Catalog counts",
-            }
-            .into());
-        }
-        let mut empty = PublishedCatalogSnapshot {
-            target: raw.target.clone(),
-            content_version: raw.content_version,
-            publication: raw.publication.clone(),
-            snapshot: Default::default(),
-        };
-        empty.publication.counts = Default::default();
-        let mut bytes = serialized_bytes(&to_normalized_catalog_v1(&empty)?)?
-            + [
-                counts.course_groups,
-                counts.course_variants,
-                counts.sections,
-                counts.occurrences,
-            ]
-            .into_iter()
-            .map(|n| n.saturating_sub(1))
-            .sum::<u64>();
-        reserve(bytes)?;
-        let mut charge = |n| {
-            check_prepared_rebuild_cancellation(cancellation)?;
-            bytes += n;
-            reserve(bytes)
-        };
-        let mut meeting_keys = BTreeMap::<_, ArrayBytes>::new();
-        for o in &rows.occurrences {
-            let key = bcsp_contracts::CatalogOccurrenceKeyV1 {
-                section: o.section_key.clone(),
-                ordinal: o.ordinal,
-            };
-            meeting_keys
-                .entry(&o.section_key)
-                .or_default()
-                .push(serialized_bytes(&key)?);
-            charge(occurrence_bytes(o, &key)?)?;
-        }
-        let mut section_keys = BTreeMap::<_, ArrayBytes>::new();
-        for s in &rows.sections {
-            section_keys
-                .entry(&s.variant_key)
-                .or_default()
-                .push(serialized_bytes(&s.key)?);
-            charge(section_bytes(
-                s,
-                meeting_keys.remove(&s.key).unwrap_or_default(),
-            )?)?;
-        }
-        let mut variant_keys = BTreeMap::<_, ArrayBytes>::new();
-        for v in &rows.course_variants {
-            variant_keys
-                .entry(v.key.group())
-                .or_default()
-                .push(serialized_bytes(&v.key)?);
-            charge(variant_bytes(
-                v,
-                section_keys.remove(&v.key).unwrap_or_default(),
-            )?)?;
-        }
-        for g in &rows.course_groups {
-            let mut group = Record::new();
-            group.field("key", &g.key)?;
-            group.sized(
-                "variantKeys",
-                variant_keys.remove(&g.key).unwrap_or_default().bytes(),
-            );
-            charge(group.0)?;
-        }
-        if !meeting_keys.is_empty() || !section_keys.is_empty() || !variant_keys.is_empty() {
-            return Err(PreparedServingError::TargetNotPrepared(raw.target.clone()));
-        }
-        Ok(bytes)
-    }
-}
-
-use catalog_size::exact as catalog_json_exact;
-
-fn reserve_catalog_projection(
-    budget: &BuildBudget,
-    raw: &PublishedCatalogSnapshot,
-    cancellation: Option<&PreparedRebuildCancellation>,
-) -> Result<(), PreparedServingError> {
-    let reserve = |bytes| budget.catalog(&raw.target, bytes, None, 0, None);
-    if reserve(catalog_json_upper(raw)?).is_err() {
-        reserve(catalog_size::scalar_floor(raw)?)?;
-        catalog_json_exact(raw, cancellation, &reserve)?;
-    }
-    Ok(())
-}
-
-// A plan entry borrows its spelling from the normalized Catalog. Ordered maps and sets
-// can therefore deduplicate and select the longest label before allocating option text.
-mod dictionary {
-    use super::*;
-    use crate::query_service::known_value;
-    use std::cmp::{Ordering as Cmp, Ordering::Equal};
-    use std::fmt::Write as _;
-    #[derive(Clone, Copy)]
-    enum Input<'a> {
-        Keyword(&'a str),
-        Band(u32),
-        Level(&'a str),
-        Instructor(&'a str),
-        Location(&'a bcsp_contracts::NormalizedOccurrenceV1),
-        Exam(&'a bcsp_contracts::NormalizedSectionV1),
-        Subject(&'a str),
-        Core(&'a str),
-    }
-    struct Decimal {
-        buffer: [u8; 24],
-        len: usize,
-    }
-    impl std::fmt::Write for Decimal {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.buffer[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
-            self.len += s.len();
-            Ok(())
-        }
-    }
-    enum Text<'a> {
-        Plain(&'a str),
-        Upper(&'a str),
-        Words(&'a str),
-        CodeLabel(&'a str, &'a str),
-        Decimal(Decimal),
-    }
-    #[derive(Clone, Copy)]
-    enum Case {
-        Display,
-        Lower,
-        AsciiLower,
-        AsciiUpper,
-    }
-    impl<'a> Input<'a> {
-        fn text(self, label: bool) -> Text<'a> {
-            let pair = |code: Option<&'a String>, desc: Option<&'a String>| {
-                let code = code.map(|v| v.trim()).filter(|v| !v.is_empty());
-                let desc = desc.map(|v| v.trim()).filter(|v| !v.is_empty());
-                match (code, desc, label) {
-                    (Some(c), Some(d), true) => Text::CodeLabel(c, d),
-                    (Some(c), _, _) => Text::Upper(c),
-                    (None, Some(d), true) => Text::Plain(d),
-                    (None, Some(d), false) => Text::Upper(d),
-                    _ => Text::Plain(""),
-                }
-            };
-            match self {
-                Self::Keyword(s) | Self::Subject(s) | Self::Core(s) => Text::Plain(s),
-                Self::Level(s) if label && s.eq_ignore_ascii_case("U") => {
-                    Text::Plain("U · Undergraduate")
-                }
-                Self::Level(s) if label && s.eq_ignore_ascii_case("G") => {
-                    Text::Plain("G · Graduate")
-                }
-                Self::Level(s) => Text::Upper(s),
-                Self::Instructor(s) => Text::Words(s),
-                Self::Location(o) => pair(known_value(&o.campus), known_value(&o.campus_name)),
-                Self::Exam(s) => pair(known_value(&s.exam_code), known_value(&s.exam_code_text)),
-                Self::Band(n) => {
-                    let mut d = Decimal {
-                        buffer: [0; 24],
-                        len: 0,
-                    };
-                    if label {
-                        write!(&mut d, "{n:03}-{:03}", n + 99)
-                    } else {
-                        write!(&mut d, "{n}")
-                    }
-                    .expect("bounded decimal label");
-                    Text::Decimal(d)
-                }
-            }
-        }
-        fn dynamic_case(self) -> Case {
-            match self {
-                Self::Keyword(_) => Case::AsciiLower,
-                Self::Subject(_) => Case::Display,
-                Self::Core(_) => Case::AsciiUpper,
-                _ => Case::Lower,
-            }
-        }
-    }
-
-    // Rust's Unicode lowercasing has one context-sensitive mapping, capital sigma.
-    // Ask the standard library about one neighboring scalar at a time, so even an
-    // arbitrarily long sequence of case-ignorable characters requires bounded storage.
-    fn adjacent_cased(chars: impl Iterator<Item = char>) -> bool {
-        for c in chars {
-            if c.is_ascii_alphabetic() {
-                return true;
-            }
-            if c.is_ascii_digit() || c.is_whitespace() {
-                return false;
-            }
-            let mut probe = String::with_capacity(8);
-            probe.push_str("AΣ");
-            probe.push(c);
-            if probe.to_lowercase().chars().nth(1) == Some('σ') {
-                return true;
-            }
-            probe.push('A');
-            if probe.to_lowercase().chars().nth(1) == Some('ς') {
-                return false;
-            }
-        }
-        false
-    }
-
-    impl Text<'_> {
-        fn parts(&self) -> impl Iterator<Item = (&str, bool)> {
-            let (head, upper, words, suffix) = match self {
-                Self::Plain(v) => (*v, false, false, None),
-                Self::Upper(v) => (*v, true, false, None),
-                Self::Words(v) => (*v, false, true, None),
-                Self::CodeLabel(c, d) => (*c, true, false, Some(*d)),
-                Self::Decimal(d) => (
-                    std::str::from_utf8(&d.buffer[..d.len]).unwrap(),
-                    false,
-                    false,
-                    None,
-                ),
-            };
-            (!words)
-                .then_some((head, upper))
-                .into_iter()
-                .chain(
-                    words
-                        .then_some(head)
-                        .into_iter()
-                        .flat_map(str::split_whitespace)
-                        .enumerate()
-                        .flat_map(|(i, w)| {
-                            (i != 0)
-                                .then_some((" ", false))
-                                .into_iter()
-                                .chain(std::iter::once((w, false)))
-                        }),
-                )
-                .chain(
-                    suffix
-                        .into_iter()
-                        .flat_map(|s| [(" · ", false), (s, false)]),
-                )
-        }
-        fn chars(&self, case: Case) -> impl Iterator<Item = char> {
-            self.parts().flat_map(move |(s, upper)| {
-                s.char_indices().flat_map(move |(i, c)| {
-                    let v = if upper { c.to_ascii_uppercase() } else { c };
-                    let direct = match case {
-                        Case::Display => Some(v),
-                        Case::AsciiLower => Some(v.to_ascii_lowercase()),
-                        Case::AsciiUpper => Some(v.to_ascii_uppercase()),
-                        Case::Lower if v == 'Σ' => Some(
-                            if adjacent_cased(s[..i].chars().rev())
-                                && !adjacent_cased(s[i + c.len_utf8()..].chars())
-                            {
-                                'ς'
-                            } else {
-                                'σ'
-                            },
-                        ),
-                        Case::Lower => None,
-                    };
-                    direct.into_iter().chain(
-                        direct
-                            .is_none()
-                            .then(|| v.to_lowercase())
-                            .into_iter()
-                            .flatten(),
-                    )
-                })
-            })
-        }
-        fn len(&self, case: Case) -> usize {
-            self.parts()
-                .map(|(s, _)| {
-                    if matches!(case, Case::Lower) && !s.is_ascii() {
-                        s.chars()
-                            .flat_map(char::to_lowercase)
-                            .map(char::len_utf8)
-                            .sum()
-                    } else {
-                        s.len()
-                    }
-                })
-                .sum()
-        }
-        fn owned(&self, case: Case) -> String {
-            let len = self.len(case);
-            #[cfg(test)]
-            DICTIONARY_TEXT_ALLOC.with(|v| v.set(v.get().max(len)));
-            let mut out = String::with_capacity(len);
-            if matches!(case, Case::Lower) {
-                for c in self.chars(case) {
-                    out.push(c);
-                }
-            } else {
-                for (s, upper) in self.parts() {
-                    let start = out.len();
-                    out.push_str(s);
-                    match case {
-                        Case::AsciiLower => out[start..].make_ascii_lowercase(),
-                        Case::AsciiUpper => out[start..].make_ascii_uppercase(),
-                        Case::Display if upper => out[start..].make_ascii_uppercase(),
-                        _ => {}
-                    }
-                }
-            }
-            out
-        }
-    }
-    #[derive(Clone, Copy)]
-    struct Key<'a, const DYNAMIC: bool>(Input<'a>);
-    impl<const D: bool> Key<'_, D> {
-        fn case(&self) -> Case {
-            if D {
-                self.0.dynamic_case()
-            } else {
-                Case::Lower
-            }
-        }
-    }
-    impl<const D: bool> Ord for Key<'_, D> {
-        fn cmp(&self, other: &Self) -> Cmp {
-            self.0
-                .text(false)
-                .chars(self.case())
-                .cmp(other.0.text(false).chars(other.case()))
-        }
-    }
-    impl<const D: bool> PartialOrd for Key<'_, D> {
-        fn partial_cmp(&self, other: &Self) -> Option<Cmp> {
-            Some(self.cmp(other))
-        }
-    }
-    impl<const D: bool> PartialEq for Key<'_, D> {
-        fn eq(&self, other: &Self) -> bool {
-            self.cmp(other) == Equal
-        }
-    }
-    impl<const D: bool> Eq for Key<'_, D> {}
-
-    struct Budget<F> {
-        bytes: u64,
-        reserve: F,
-    }
-    impl<F: Fn(u64) -> Result<(), PreparedServingError>> Budget<F> {
-        fn add(&mut self, n: usize) -> Result<(), PreparedServingError> {
-            let next = self.bytes.saturating_add(n as u64);
-            (self.reserve)(next)?;
-            self.bytes = next;
-            Ok(())
-        }
-        fn dynamic<'a>(
-            &mut self,
-            set: &mut BTreeSet<Key<'a, true>>,
-            input: Input<'a>,
-        ) -> Result<(), PreparedServingError> {
-            let key = Key(input);
-            if !set.contains(&key) {
-                self.add(
-                    size_of::<String>()
-                        + 3 * size_of::<usize>()
-                        + input.text(false).len(key.case()),
-                )?;
-                set.insert(key);
-            }
-            Ok(())
-        }
-    }
-    #[cfg(test)]
-    thread_local! {pub(super) static DICTIONARY_TEXT_ALLOC: std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
-
-    fn add_option<'a, F: Fn(u64) -> Result<(), PreparedServingError>>(
-        plan: &mut BTreeMap<Key<'a, false>, Input<'a>>,
-        dynamic: &mut BTreeSet<Key<'a, true>>,
-        budget: &mut Budget<F>,
-        input: Input<'a>,
-    ) -> Result<(), PreparedServingError> {
-        let value_len = input.text(false).len(Case::Display);
-        if value_len == 0 {
-            return Ok(());
-        }
-        budget.dynamic(dynamic, input)?;
-        let label_len = input.text(true).len(Case::Display);
-        match plan.entry(Key(input)) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                budget.add(
-                    size_of::<FilterOptionV2>() + 3 * size_of::<usize>() + value_len + label_len,
-                )?;
-                e.insert(input);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let old = e.get().text(true).len(Case::Display);
-                if label_len > old {
-                    budget.add(label_len - old)?;
-                    e.insert(input);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    use FilterOptionsFieldV2 as OptionField;
-    const FIELDS: [(OptionField, FilterFieldId); 6] = [
-        (OptionField::Keyword, FilterFieldId::CourseText),
-        (
-            OptionField::CourseNumberBand,
-            FilterFieldId::CourseNumberBand,
-        ),
-        (OptionField::CourseLevel, FilterFieldId::CourseLevel),
-        (OptionField::Instructor, FilterFieldId::SectionInstructor),
-        (
-            OptionField::MeetingLocation,
-            FilterFieldId::SectionMeetingLocation,
-        ),
-        (OptionField::ExamCode, FilterFieldId::SectionExam),
-    ];
-    pub(super) fn field_storage_bytes() -> usize {
-        let links = 3 * size_of::<usize>();
-        FIELDS.len()
-            * (size_of::<(OptionField, Arc<[FilterOptionV2]>)>()
-                + links
-                + arc_header_bytes() as usize)
-            + (FIELDS.len() + 2) * (size_of::<(FilterFieldId, BTreeSet<String>)>() + links)
-    }
-    pub(super) fn base_bytes() -> usize {
-        size_of::<PreparedTargetDictionary>() + field_storage_bytes()
-    }
-
-    pub(super) fn build(
-        catalog: &NormalizedCatalogV1,
-        terms: BTreeSet<String>,
-        cancel: Option<&PreparedRebuildCancellation>,
-        reserve: impl Fn(u64) -> Result<(), PreparedServingError>,
-    ) -> Result<(PreparedTargetDictionary, u64), PreparedServingError> {
-        let mut budget = Budget { bytes: 0, reserve };
-        budget.add(base_bytes())?;
-        let string_node = size_of::<String>() + 3 * size_of::<usize>();
-        for t in &terms {
-            budget.add(string_node + t.capacity())?;
-        }
-        let mut identifiers = BTreeSet::new();
-        for g in &catalog.course_groups {
-            let id = g.key.course_string().as_str();
-            if !identifiers.contains(id) {
-                budget.add(string_node + id.len())?;
-                identifiers.insert(id.to_owned());
-            }
-        }
-        let mut options = BTreeMap::new();
-        let mut dynamic_values = BTreeMap::new();
-        for (field, filter) in FIELDS {
-            let mut plan: BTreeMap<Key<'_, false>, Input<'_>> = BTreeMap::new();
-            let mut dynamic = BTreeSet::new();
-            let mut add = |input| {
-                check_prepared_rebuild_cancellation(cancel)?;
-                add_option(&mut plan, &mut dynamic, &mut budget, input)
-            };
-            match field {
-                OptionField::Keyword => {
-                    for t in terms.iter().chain(&identifiers) {
-                        add(Input::Keyword(t))?;
-                    }
-                }
-                OptionField::CourseNumberBand => {
-                    for v in &catalog.course_variants {
-                        if let Some(n) = known_value(&v.course_number)
-                            .and_then(|s| bcsp_contracts::course_number_band(s))
-                        {
-                            add(Input::Band(n))?;
-                        }
-                    }
-                }
-                OptionField::CourseLevel => {
-                    for v in &catalog.course_variants {
-                        if let Some(s) = known_value(&v.level) {
-                            add(Input::Level(s.trim()))?;
-                        }
-                    }
-                }
-                OptionField::Instructor => {
-                    for s in &catalog.sections {
-                        if let Some(names) = known_value(&s.instructors) {
-                            for name in names {
-                                add(Input::Instructor(name))?;
-                            }
-                        }
-                    }
-                }
-                OptionField::MeetingLocation => {
-                    for o in &catalog.occurrences {
-                        add(Input::Location(o))?;
-                    }
-                }
-                OptionField::ExamCode => {
-                    for s in &catalog.sections {
-                        add(Input::Exam(s))?;
-                    }
-                }
-            }
-            let mut values: Arc<[FilterOptionV2]> = plan
-                .into_iter()
-                .map(|(k, l)| FilterOptionV2 {
-                    value: k.0.text(false).owned(Case::Display),
-                    label: l.text(true).owned(Case::Display),
-                })
-                .collect();
-            let values_mut = Arc::get_mut(&mut values).unwrap();
-            if field == OptionField::CourseNumberBand {
-                values_mut.sort_unstable_by_key(|o| o.value.parse::<u32>().unwrap());
-            } else {
-                values_mut.sort_unstable_by(|a, b| {
-                    Text::Plain(&a.label)
-                        .chars(Case::Lower)
-                        .cmp(Text::Plain(&b.label).chars(Case::Lower))
-                        .then_with(|| a.value.cmp(&b.value))
-                });
-            }
-            options.insert(field, values);
-            dynamic_values.insert(
-                filter,
-                dynamic
-                    .into_iter()
-                    .map(|k| k.0.text(false).owned(k.case()))
-                    .collect(),
-            );
-        }
-        for filter in [FilterFieldId::CourseSubject, FilterFieldId::CourseCoreCode] {
-            let mut dynamic = BTreeSet::new();
-            for v in &catalog.course_variants {
-                check_prepared_rebuild_cancellation(cancel)?;
-                if filter == FilterFieldId::CourseSubject {
-                    if let Some(s) = known_value(&v.subject_code) {
-                        budget.dynamic(&mut dynamic, Input::Subject(s))?;
-                    }
-                } else if let Some(codes) = known_value(&v.core_codes) {
-                    for c in codes {
-                        budget.dynamic(&mut dynamic, Input::Core(c))?;
-                    }
-                }
-            }
-            dynamic_values.insert(
-                filter,
-                dynamic
-                    .into_iter()
-                    .map(|k| k.0.text(false).owned(k.case()))
-                    .collect(),
-            );
-        }
-        Ok((
-            PreparedTargetDictionary {
-                options,
-                dynamic_values,
-                keyword_fts_values: terms,
-                keyword_identifier_values: identifiers,
-            },
-            budget.bytes,
-        ))
-    }
-}
-
-// Prepared query indexes use one map bucket per distinct key hash. A collision replaces
-// several buckets with one bucket and its ordinal vector, which fits within this estimate.
-fn index_bucket_bytes() -> usize {
-    size_of::<u64>() + size_of::<Result<usize, Vec<usize>>>() + 3 * size_of::<usize>()
-}
+// Prepared query indexes store sorted `u64` hash arrays paired with `u32` slot slices,
+// spilling rare hash collisions into a compact `u32` side table (at most 12 bytes per entity).
 #[derive(Clone, Copy)]
 enum IndexSize {
     Lower,
@@ -3700,33 +2594,12 @@ enum IndexSize {
 }
 fn bucket_reservation<'a, K: std::hash::Hash + 'a>(
     keys: impl ExactSizeIterator<Item = &'a K>,
-    mode: IndexSize,
+    sizing: IndexSize,
 ) -> usize {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    match mode {
-        IndexSize::Lower => keys.len() * size_of::<usize>(),
-        IndexSize::Upper => keys.len() * index_bucket_bytes(),
-        IndexSize::Exact => {
-            let mut hashes: Vec<_> = keys
-                .map(|key| {
-                    let mut h = DefaultHasher::new();
-                    Hash::hash(key, &mut h);
-                    h.finish()
-                })
-                .collect();
-            hashes.sort_unstable();
-            hashes
-                .chunk_by(|a, b| a == b)
-                .map(|bucket| {
-                    index_bucket_bytes()
-                        + if bucket.len() > 1 {
-                            bucket.len().next_power_of_two() * size_of::<usize>()
-                        } else {
-                            0
-                        }
-                })
-                .sum()
-        }
+    match sizing {
+        IndexSize::Lower => PreparedCatalogCorpus::compact_index_lower_bytes(keys.len()),
+        IndexSize::Upper => PreparedCatalogCorpus::compact_index_upper_bytes(keys.len()),
+        IndexSize::Exact => PreparedCatalogCorpus::compact_index_exact_bytes(keys),
     }
 }
 fn reserve_index(
@@ -3735,47 +2608,34 @@ fn reserve_index(
     if estimate(IndexSize::Upper).is_ok() {
         return Ok(());
     }
-    // The lower bound also covers the temporary sorted hash vector. Only size collision
-    // buckets individually when their smaller representation can change admission.
+    // Only count collision runs individually when their smaller packed representation can change admission.
     estimate(IndexSize::Lower)?;
     estimate(IndexSize::Exact)
 }
 fn corpus_reservation(
     term: &TermId,
     catalogs: &BTreeMap<TermCampusKey, PreparedTargetCatalog>,
-    mode: IndexSize,
+    sizing: IndexSize,
 ) -> u64 {
     let mut n = size_of::<PreparedCatalogCorpus>() + term.as_str().len();
-    for (key, entry) in catalogs {
+    for entry in catalogs.values() {
         let c = &entry.catalog;
-        let buckets = bucket_reservation(c.course_groups.iter().map(|x| &x.key), mode)
-            + bucket_reservation(c.course_variants.iter().map(|x| &x.key), mode)
-            + bucket_reservation(c.sections.iter().map(|x| &x.key), mode)
-            + bucket_reservation(c.occurrences.iter().map(|x| &x.key), mode);
-        let target_index = size_of::<usize>()
-            + 2 * size_of::<Vec<usize>>()
-            + 4 * size_of::<BTreeMap<u64, usize>>();
-        n += size_of::<Arc<NormalizedCatalogV1>>()
-            + 2 * key_bytes(key) as usize
-            + size_of::<CatalogContentVersion>()
-            + target_index
-            + (c.course_groups.len() + c.sections.len()) * size_of::<usize>()
+        let buckets = bucket_reservation(c.course_groups.iter().map(|x| &x.key), sizing)
+            + bucket_reservation(c.course_variants.iter().map(|x| &x.key), sizing)
+            + bucket_reservation(c.sections.iter().map(|x| &x.key), sizing)
+            + bucket_reservation(c.occurrences.iter().map(|x| &x.key), sizing);
+        n += PreparedCatalogCorpus::target_slot_bytes()
+            + (c.course_groups.len() + c.sections.len()) * size_of::<u32>()
             + buckets;
     }
     n as u64
 }
-fn overlay_reservation(catalog: &NormalizedCatalogV1, mode: IndexSize) -> u64 {
-    let n = catalog.sections.len();
-    let capacity = if n == 0 {
-        0
-    } else {
-        n.next_power_of_two().max(4)
-    };
+fn overlay_reservation(catalog: &NormalizedCatalogV1, sizing: IndexSize) -> u64 {
     (size_of::<PreparedQueryOpenOverlay>()
         + catalog.target.term().as_str().len()
         + catalog.target.campus().as_str().len()
-        + capacity * size_of::<OpenEvidence>()
-        + bucket_reservation(catalog.sections.iter().map(|x| &x.key), mode)
+        + catalog.sections.len() * size_of::<OpenEvidence>()
+        + bucket_reservation(catalog.sections.iter().map(|x| &x.key), sizing)
         + catalog
             .sections
             .iter()
@@ -3788,7 +2648,7 @@ fn overlay_reservation(catalog: &NormalizedCatalogV1, mode: IndexSize) -> u64 {
 }
 
 #[cfg(test)]
-thread_local! {static EXACT_SIZING:std::cell::RefCell<Vec<TermCampusKey>>=const{std::cell::RefCell::new(Vec::new())};static PROJECTED_OVERLAYS:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};static NORMALIZED_TARGETS:std::cell::RefCell<Vec<TermCampusKey>>=const{std::cell::RefCell::new(Vec::new())};}
+thread_local! {pub(super) static EXACT_SIZING:std::cell::RefCell<Vec<TermCampusKey>>=const{std::cell::RefCell::new(Vec::new())};static PROJECTED_OVERLAYS:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};pub(super) static NORMALIZED_TARGETS:std::cell::RefCell<Vec<TermCampusKey>>=const{std::cell::RefCell::new(Vec::new())};}
 
 enum BuildTargets<'a> {
     Term(&'a [TermCampusKey]),
@@ -3832,9 +2692,7 @@ impl<C: ApplicationClock, P: RefreshPolicyProvider> LocalBuilder<'_, C, P> {
                 match foundation_generation(storage, key)
                     .and_then(|source| entry.publication_update(&source))
                 {
-                    Ok(Some((_, bytes))) => {
-                        budget.charge(|_| bytes.saturating_mul(4) + arc_header_bytes())?
-                    }
+                    Ok(Some((_, bytes))) => budget.charge(|_| bytes + arc_header_bytes())?,
                     Ok(None) => {}
                     Err(error) if self.isolate && error.is_source_integrity_failure() => {}
                     Err(error) => return Err(error),
@@ -4079,29 +2937,27 @@ impl<C: ApplicationClock, P: RefreshPolicyProvider> LocalBuilder<'_, C, P> {
                     });
                 let (catalog, bytes) = if let Some(entry) = old {
                     match entry.publication_update(&generation)? {
-                        None => (entry.catalog.clone(), entry.catalog_json_bytes),
-                        Some((provenance, bytes)) => {
+                        None => (entry.catalog.clone(), entry.catalog_estimated_bytes),
+                        Some((provenance, expected_bytes)) => {
                             budget.catalog(
                                 key,
-                                bytes,
+                                expected_bytes,
                                 None,
                                 entry.dictionary_estimated_bytes,
                                 Some(&entry.dictionary),
                             )?;
                             let mut catalog = entry.catalog.as_ref().clone();
                             catalog.provenance = provenance;
-                            (Arc::new(catalog), bytes)
+                            let (catalog, bytes) = catalog_size::compact(catalog);
+                            debug_assert_eq!(bytes, expected_bytes);
+                            (catalog, bytes)
                         }
                     }
                 } else {
                     let raw = load_prepared_catalog(storage, key)?;
-                    reserve_catalog_projection(&budget, &raw, self.cancellation)?;
-                    #[cfg(test)]
-                    NORMALIZED_TARGETS.with(|list| list.borrow_mut().push(key.clone()));
-                    let catalog = Arc::new(to_normalized_catalog_v1(&raw)?);
-                    drop(raw);
-                    let bytes = serialized_bytes(catalog.as_ref())?;
-                    (catalog, bytes)
+                    catalog_size::project(&raw, self.cancellation, |bytes| {
+                        budget.catalog(key, bytes, None, 0, None)
+                    })?
                 };
                 if let Some(entry) = old
                     && previous.is_some_and(|old| {
@@ -4111,44 +2967,17 @@ impl<C: ApplicationClock, P: RefreshPolicyProvider> LocalBuilder<'_, C, P> {
                 {
                     return Ok(PreparedTargetCatalog {
                         catalog,
-                        catalog_json_bytes: bytes,
+                        catalog_estimated_bytes: bytes,
                         ..entry.clone()
                     });
                 }
-                budget.catalog(
-                    key,
-                    bytes,
-                    Some(&catalog),
-                    dictionary::base_bytes() as u64,
-                    None,
-                )?;
-                let terms = if fts.healthy() {
-                    // Bound the vocabulary before collecting owned terms from the sealed index.
-                    let (count, text) = fts.term_set_size(key, catalog.content_version.get())?;
-                    let minimum = count
-                        .saturating_mul((size_of::<String>() + 3 * size_of::<usize>()) as u64)
-                        .saturating_add(text);
-                    budget.catalog(
-                        key,
-                        bytes,
-                        Some(&catalog),
-                        minimum + dictionary::base_bytes() as u64,
-                        None,
-                    )?;
-                    fts.term_set(key, catalog.content_version.get())?
-                } else {
-                    BTreeSet::new()
-                };
-                let (dictionary, dictionary_estimated_bytes) =
-                    dictionary::build(&catalog, terms, self.cancellation, |dict| {
-                        budget.catalog(key, bytes, Some(&catalog), dict, None)
-                    })?;
-                Ok(PreparedTargetCatalog {
+                PreparedTargetCatalog::build(
                     catalog,
-                    catalog_json_bytes: bytes,
-                    dictionary: Arc::new(dictionary),
-                    dictionary_estimated_bytes,
-                })
+                    bytes,
+                    fts,
+                    self.cancellation,
+                    |catalog, dict| budget.catalog(key, bytes, Some(catalog), dict, None),
+                )
             })();
             if let Some(entry) =
                 local_target_result(entry, key, self.isolate, &mut catalog_failures)?
@@ -4319,7 +3148,7 @@ impl<C: ApplicationClock, P: RefreshPolicyProvider> LocalBuilder<'_, C, P> {
                 size_of::<PreparedTermFoundation>() as u64 + arc_header_bytes(),
                 |sum, (k, e)| {
                     sum.saturating_add(BuildBudget::entry_bytes(k))
-                        .saturating_add(e.catalog_json_bytes.saturating_mul(4))
+                        .saturating_add(e.catalog_estimated_bytes)
                         .saturating_add(e.dictionary_estimated_bytes + 2 * arc_header_bytes())
                 },
             )
@@ -7843,6 +6672,9 @@ mod tests {
     fn large_same_term_republication_drains_before_starting_a_heavy_allocation() {
         let term = nine_target_terms().remove(0);
         let f = Fixture::new(std::slice::from_ref(&term), CAPACITY_NOTE_BYTES);
+        // Three compact 22 MiB catalogs exceed the remaining 50 MiB
+        // while the outgoing generation is pinned.
+        pad_resident(&f, &term, 50 << 20);
         let old = f
             .select(&term, Duration::ZERO)
             .unwrap()
@@ -10801,8 +9633,8 @@ mod tests {
         let f = Fixture::new(std::slice::from_ref(&term), 40 << 20);
         let base = f.registry.snapshot().unwrap();
         let mut inflated = base.local().unwrap().clone();
-        Arc::make_mut(&mut inflated.window).bytes += 40 << 20;
-        inflated.resident_estimated_bytes += 40 << 20;
+        Arc::make_mut(&mut inflated.window).bytes += 412 << 20;
+        inflated.resident_estimated_bytes += 412 << 20;
         let pin = f
             .registry
             .publish_if_unchanged(
@@ -10903,18 +9735,17 @@ mod tests {
         name.push_str("   Lecturer");
         catalog.sections[0].instructors =
             bcsp_contracts::CatalogFieldKnowledge::present(vec![name]);
-        let bytes = serialized_bytes(&catalog).unwrap();
+        let (catalog, bytes) = catalog_size::compact(catalog);
         let mut dir = binding.local().unwrap().without_term().unwrap();
         let room = 8u64 << 20;
-        let pad = PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET
-            - dir.resident_estimated_bytes
-            - 4 * bytes
-            - room;
+        let pad =
+            PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET - dir.resident_estimated_bytes - bytes - room;
         Arc::make_mut(&mut dir.window).bytes += pad;
         let dir = dir.without_term().unwrap();
         let budget = BuildBudget::new(&LocalAllocations::default(), &dir, None);
         dictionary::DICTIONARY_TEXT_ALLOC.set(0);
-        let result = dictionary::build(&catalog, BTreeSet::new(), None, |d| {
+        let empty_terms = CompactStrSet::default();
+        let result = dictionary::build(&catalog, &empty_terms, None, |d| {
             budget.catalog(&key, bytes, None, d, None)
         });
         assert!(matches!(
@@ -10944,19 +9775,95 @@ mod tests {
         catalog.sections[0].instructors = bcsp_contracts::CatalogFieldKnowledge::present(
             names.iter().map(|s| s.to_string()).collect(),
         );
-        let terms = ["ΓΣ", "γς", "İ"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        let expected = build_prepared_dictionary(&catalog, terms.clone(), None).unwrap();
-        let (new, bytes) = dictionary::build(&catalog, terms, None, |_| Ok(())).unwrap();
-        assert_eq!(new.options, expected.options);
-        assert_eq!(new.dynamic_values, expected.dynamic_values);
+        let terms = CompactStrSet::from_iter_str(["ΓΣ", "γς", "İ"]).unwrap();
+        let (new, bytes) = dictionary::build(&catalog, &terms, None, |_| Ok(())).unwrap();
+        let mut expected = BTreeMap::new();
+        for token in terms.iter().chain(
+            catalog
+                .course_groups
+                .iter()
+                .map(|g| g.key.course_string().as_str()),
+        ) {
+            insert_prepared_option(&mut expected, token.to_owned(), token.to_owned());
+            assert!(new.contains(FilterFieldId::CourseText, &token.to_ascii_lowercase()));
+        }
+        let mut options = BTreeMap::new();
+        new.merge_options(FilterOptionsFieldV2::Keyword, None, None, &mut options)
+            .unwrap();
+        assert_eq!(options, expected);
+        assert!(!new.contains(FilterFieldId::CourseText, "Γς"));
+        for field in [
+            FilterOptionsFieldV2::CourseNumberBand,
+            FilterOptionsFieldV2::CourseLevel,
+            FilterOptionsFieldV2::Instructor,
+            FilterOptionsFieldV2::MeetingLocation,
+            FilterOptionsFieldV2::ExamCode,
+        ] {
+            let expected = crate::query_service::collect_catalog_options(&[&catalog], field, None);
+            let mut options = BTreeMap::new();
+            new.merge_options(field, None, None, &mut options).unwrap();
+            assert_eq!(options, expected);
+            if field == FilterOptionsFieldV2::Instructor {
+                for value in expected.keys() {
+                    assert!(new.contains(FilterFieldId::SectionInstructor, value));
+                }
+            }
+        }
+        assert_eq!(bytes, dictionary::prepared_dictionary_estimated_bytes(&new));
+    }
+
+    #[test]
+    fn keyword_matching_uses_the_display_spelling_and_its_exact_sources() {
+        let term = nine_target_terms().remove(0);
+        let f = Fixture::new(std::slice::from_ref(&term), 0);
+        let target = product_target_keys(&term).remove(0);
+        let binding = f.select(&term, Duration::ZERO).unwrap();
+        let mut catalog = (*binding.entry(&target).unwrap().catalog).clone();
+        for (group, id) in catalog.course_groups.iter_mut().zip(["K-ID", "BOTH-K"]) {
+            group.key = bcsp_contracts::CourseGroupKey::try_new(
+                term.as_str(),
+                target.campus().as_str(),
+                id,
+            )
+            .unwrap();
+        }
+        let terms =
+            CompactStrSet::from_iter_str(["keep", "BOTH-K", "ΓΣ", "γς", "İ", "i\u{307}", "K", "K"])
+                .unwrap();
+        let (dict, _) = dictionary::build(&catalog, &terms, None, |_| Ok(())).unwrap();
+        let options = |q: &str| {
+            let mut merged = BTreeMap::new();
+            dict.merge_options(
+                FilterOptionsFieldV2::Keyword,
+                Some(&q.to_ascii_lowercase()),
+                Some(&q.to_lowercase()),
+                &mut merged,
+            )
+            .unwrap();
+            merged
+        };
+        // The Kelvin sign folds to k only in the identifier query. A term
+        // that also occurs as an identifier must retain both sources.
+        let hits = options("K");
         assert_eq!(
-            bytes,
-            prepared_dictionary_estimated_bytes(&new).unwrap()
-                + dictionary::field_storage_bytes() as u64
+            hits.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["both-k", "k-id"]
         );
+        assert!(options("K").contains_key("keep"));
+        assert!(options("γς").is_empty());
+        assert!(dict.contains(FilterFieldId::CourseText, "γς"));
+        assert!(dict.contains(FilterFieldId::CourseText, "ΓΣ"));
+        assert!(dict.contains(FilterFieldId::CourseText, "k-id"));
+        assert!(!dict.contains(FilterFieldId::CourseText, "K-id"));
+        let all = options("");
+        assert_eq!(
+            (all["k"].value.as_str(), all["k"].label.as_str()),
+            ("K", "K")
+        );
+        // Binary order prefers the lowercase spelling here. Both survive
+        // ASCII-only validation, even when they share a Unicode display key.
+        assert_eq!(all["i\u{307}"].value, "i\u{307}");
+        assert!(dict.contains(FilterFieldId::CourseText, "İ"));
     }
 
     #[test]
@@ -10975,8 +9882,7 @@ mod tests {
         );
         for (key, e) in &r.foundation.catalogs {
             assert_eq!(
-                prepared_dictionary_estimated_bytes(&e.dictionary).unwrap()
-                    + dictionary::field_storage_bytes() as u64,
+                dictionary::prepared_dictionary_estimated_bytes(&e.dictionary),
                 e.dictionary_estimated_bytes
             );
             assert_eq!(
@@ -11037,15 +9943,15 @@ mod tests {
         publish_catalog_body(&mut db, &key, serde_json::to_vec(&courses).unwrap());
         let raw = db.published_catalog_snapshot(&key).unwrap().unwrap();
         let original = raw.clone();
-        let expected = serialized_bytes(&to_normalized_catalog_v1(&raw).unwrap()).unwrap();
+        let expected = catalog_size::compact(to_normalized_catalog_v1(&raw).unwrap()).1;
         assert_eq!(raw.snapshot.course_groups.len(), 1);
         assert_eq!(raw.snapshot.course_variants.len(), 2);
         assert_eq!(raw.snapshot.sections.len(), 4);
         assert_eq!(raw.snapshot.occurrences.len(), 8);
-        assert!(catalog_json_upper(&raw).unwrap() >= expected);
+        assert!(catalog_size::upper(&raw).unwrap() >= expected);
         let checks = std::cell::Cell::new(0);
         assert_eq!(
-            catalog_json_exact(&raw, None, &|n| {
+            catalog_size::reserve(&raw, None, &|n| {
                 checks.set(checks.get() + 1);
                 ensure_prepared_resident_budget(
                     (PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET - expected).saturating_add(n),
@@ -11057,7 +9963,7 @@ mod tests {
         assert!(checks.get() >= 2 + 4 + 8);
         assert_eq!(original, raw);
         assert!(
-            catalog_json_exact(&raw, None, &|n| ensure_prepared_resident_budget(
+            catalog_size::reserve(&raw, None, &|n| ensure_prepared_resident_budget(
                 PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET - expected / 2 + n
             ))
             .is_err()
@@ -11066,9 +9972,15 @@ mod tests {
         let mut empty = raw;
         empty.snapshot = Default::default();
         empty.publication.counts = empty.snapshot.counts();
-        let header = serialized_bytes(&to_normalized_catalog_v1(&empty).unwrap()).unwrap();
+        let header = catalog_size::compact(to_normalized_catalog_v1(&empty).unwrap()).1;
+        assert_eq!(
+            header,
+            (size_of::<NormalizedCatalogV1>()
+                + 2 * (key.term().as_str().len() + key.campus().as_str().len())
+                + 64) as u64
+        );
         assert!(matches!(
-            catalog_json_exact(&empty, None, &|n| {
+            catalog_size::reserve(&empty, None, &|n| {
                 assert_eq!(n, header);
                 Err(PreparedServingError::LiveGenerationOverlap)
             }),
@@ -11125,9 +10037,26 @@ mod tests {
                 .published_catalog_snapshot(&key)
                 .unwrap()
                 .unwrap();
-            let actual = serialized_bytes(&to_normalized_catalog_v1(&raw).unwrap()).unwrap();
+            let projected = to_normalized_catalog_v1(&raw).unwrap();
+            let mut padded = projected.clone();
+            padded.course_groups.reserve(128);
+            padded.course_groups[0].variant_keys.reserve(128);
+            padded.course_variants[0].section_keys.reserve(128);
+            padded.sections.reserve(128);
+            padded.occurrences.reserve(128);
+            if let bcsp_contracts::CatalogFieldKnowledge::Known {
+                presence: bcsp_contracts::CatalogFieldPresence::Present { value: names },
+            } = &mut padded.sections[0].instructors
+            {
+                names.reserve(64);
+                names[0].reserve(4096);
+            }
+            let (compacted, actual) = catalog_size::compact(padded);
+            assert_eq!(compacted.sections.capacity(), compacted.sections.len());
+            assert_eq!(&*compacted, &projected);
+            assert!(catalog_size::upper(&raw).unwrap() >= actual);
             assert_eq!(
-                catalog_json_exact(&raw, None, &|n| {
+                catalog_size::reserve(&raw, None, &|n| {
                     assert!(n <= actual);
                     Ok(())
                 })
@@ -11158,8 +10087,8 @@ mod tests {
             }
             let base = f.routes.rebuild_prepared_serving_snapshot().unwrap();
             let mut old = base.local().unwrap().clone();
-            Arc::make_mut(&mut old.window).bytes += 40 << 20;
-            old.resident_estimated_bytes += 40 << 20;
+            Arc::make_mut(&mut old.window).bytes += 462 << 20;
+            old.resident_estimated_bytes += 462 << 20;
             let pin = f
                 .registry
                 .publish_if_unchanged(Some(&base), PreparedServingSnapshot::local_snapshot(old))
@@ -11564,7 +10493,7 @@ mod tests {
             .unwrap();
         drop(original);
         let (demand, _finish) = super::super::tests::controlled_publications(&f.registry);
-        for (key, len) in [(&bad, 9 << 20), (&healthy, 32)] {
+        for (key, len) in [(&bad, 36 << 20), (&healthy, 32)] {
             let receipt = demand.begin_target_publication(key.clone()).unwrap();
             publish_target_catalog(&mut storage.lock().unwrap(), key, len);
             publish_target_open_lkg(&mut storage.lock().unwrap(), key);
@@ -11702,7 +10631,7 @@ mod tests {
             let f = Fixture::new(&terms[..2], 0);
             let storage = f.routes.storage();
             let bad = product_target_keys(&terms[1]).remove(0);
-            publish_target_catalog(&mut storage.lock().unwrap(), &bad, 6 << 20);
+            publish_target_catalog(&mut storage.lock().unwrap(), &bad, 24 << 20);
             publish_target_open_lkg(&mut storage.lock().unwrap(), &bad);
             f.routes.rebuild_prepared_serving_snapshot().unwrap();
             let (sql, original) = corrupt_section(&f, &bad);
@@ -12071,12 +11000,23 @@ mod tests {
         let terms = nine_target_terms();
         let f = Fixture::new(&terms[..1], 0);
         let storage = f.routes.storage();
+        // A large discovery label remains live in the directory, so the
+        // third 48 MiB catalog exceeds the limit even after compaction.
+        {
+            let mut db = storage.lock().unwrap();
+            let key = product_target_keys(&terms[0]).remove(0);
+            let course = serde_json::json!({"campusCode":key.campus(),"courseString":"01:198:111","subject":"198",
+                "title":"Catalog","coreCodes":[{"code":"X","description":"z".repeat(50<<20)}],"sections":[]});
+            publish_catalog_body(&mut db, &key, serde_json::to_vec(&[course]).unwrap());
+            publish_target_open_lkg(&mut db, &key);
+        }
         for key in product_target_keys(&terms[1]) {
             let mut db = storage.lock().unwrap();
             publish_target_catalog(&mut db, &key, 48 << 20);
             publish_target_open_lkg(&mut db, &key);
         }
         f.routes.rebuild_prepared_serving_snapshot().unwrap();
+        NORMALIZED_TARGETS.with(|list| list.borrow_mut().clear());
         for attempt in 0..2 {
             if attempt == 1 {
                 let epoch = f
@@ -12087,9 +11027,12 @@ mod tests {
             }
             assert!(matches!(
                 f.select(&terms[1], Duration::ZERO),
-                Err(PreparedServingError::ResidentBudgetExceeded { .. })
+                Err(PreparedServingError::ResidentBudgetExceeded { estimated_bytes, budget_bytes })
+                    if estimated_bytes > budget_bytes && budget_bytes == 512 << 20
             ));
             assert_eq!(f.metrics().term_builds_started, 1);
+            NORMALIZED_TARGETS
+                .with(|list| assert_eq!(&*list.borrow(), &product_target_keys(&terms[1])[..2]));
         }
         let ok = f.select(&terms[0], Duration::ZERO).unwrap();
         assert_eq!(ok.resident_term(), Some(&terms[0]));
@@ -12133,7 +11076,7 @@ mod tests {
                 let b = f.select(term, Duration::ZERO).unwrap();
                 assert_eq!(b.resident_term(), Some(term));
                 assert!(product_target_keys(term).iter().all(|k| b.is_resident(k)));
-                assert!(f.metrics().resident_estimated_bytes >= 3 * 4 * CAPACITY_NOTE_BYTES as u64);
+                assert!(f.metrics().resident_estimated_bytes >= 3 * CAPACITY_NOTE_BYTES as u64);
             }
             let m = f.metrics();
             assert_eq!(

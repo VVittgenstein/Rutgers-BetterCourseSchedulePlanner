@@ -239,7 +239,11 @@ function localWindow(
       lastCompleteAt: usable ? observedAt : null, nextRetryAt: null, error: null,
     };
   })).sort(byTarget);
-  const automaticTermSummaries = ['92026', '02027'].map((term) => {
+  const visibleTerms = LOCAL_TERMS.map(([term, , relativeOffset]) => {
+    const autoManaged = relativeOffset >= 0;
+    return { term, relativeOffset, autoManaged, publication: 'PUBLISHED' as const, manualPullAllowed: !autoManaged, watchable: autoManaged };
+  });
+  const automaticTermSummaries = visibleTerms.filter(({ autoManaged }) => autoManaged).map(({ term }) => {
     const rows = statusTargets.filter(({ target }) => target.term === term);
     return { term, readyTargetCount: rows.filter(({ usable }) => usable).length, totalTargetCount: rows.length };
   });
@@ -249,13 +253,7 @@ function localWindow(
     contractVersion: 2, runtime: 'LOCAL', level: allReady ? 'READY' : anyReady ? 'PARTIALLY_READY' : 'INITIALIZING',
     discovery: discovery.status, targets: statusTargets, automaticTermSummaries,
     observedAt: new Date(Date.parse(observedAt) + poll * SERVICE_STATUS_POLLING.idleMilliseconds).toISOString(),
-    termWindow: {
-      currentTerm: '92026', nextTerm: '02027',
-      visibleTerms: LOCAL_TERMS.map(([term, , relativeOffset]) => {
-        const autoManaged = relativeOffset === 0 || relativeOffset === 1;
-        return { term, relativeOffset, autoManaged, publication: 'PUBLISHED', manualPullAllowed: !autoManaged, watchable: autoManaged };
-      }),
-    },
+    termWindow: { currentTerm: '92026', nextTerm: '02027', visibleTerms },
     operations: [], issues: [],
   };
   return { discovery, status };
@@ -270,7 +268,7 @@ function renderLocalShell(runtime: ProductRuntimePort) {
 }
 
 describe('Local window discovery', () => {
-  it('reuses discovery across scoped polls and refreshes once per manual Catalog publication', async () => {
+  it('reuses discovery across scoped polls and refreshes once per manual or automatic Catalog publication', async () => {
     vi.useFakeTimers();
     let poll = 0;
     let published = localWindow();
@@ -305,7 +303,7 @@ describe('Local window discovery', () => {
       expectDiscovery(1);
     }
 
-    // Both manual publications arrive while Fall stays selected.
+    // Summer is pulled manually and Spring refreshes automatically while Fall stays selected.
     const summerPulled = { ...LOCAL_VERSIONS, '72026': 1 };
     for (const [versions, calls, springCore] of [[summerPulled, 2, 'CC'], [{ ...summerPulled, '12027': 9 }, 3, 'NS']] as const) {
       const previousRevision = result.current.service.revision;
@@ -315,13 +313,13 @@ describe('Local window discovery', () => {
       expect(result.current.service.revision).not.toBe(previousRevision);
       expectDiscovery(calls);
       const { state } = result.current;
-      if (state.status !== 'READY') throw new Error('Expected a ready shell after the manual publication');
+      if (state.status !== 'READY') throw new Error('Expected a ready shell after the publication');
       const spring = state.discovery.coreCodeDictionaries.find(({ target }) => target.term === '12027' && target.campus === 'NB');
       expect(spring?.options.map(({ code }) => code)).toEqual([springCore]);
     }
   });
 
-  it('hydrates once when a ready manual term has only selector subjects', async () => {
+  it('hydrates once when the third automatic term is ready with only selector subjects', async () => {
     vi.useFakeTimers();
     const published = localWindow();
     const selectorOnlySpring = {

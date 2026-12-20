@@ -5,9 +5,9 @@ Request course data for a manual term in the local window.
 Arguments:
   TERM  The term: a term ID such as 92026, current or next as the instance's
         term window names them, or a season and year such as fall-2026. The
-        instance prepares the course data of the current and the next term by
-        itself; another term of its window can be requested with RBCSP.exe
-        terms pull <TERM> (TERM_NOT_PULLED until then).
+        instance prepares the course data of the current term and the next two
+        terms by itself; an earlier term of its window can be requested with
+        RBCSP.exe terms pull <TERM> (TERM_NOT_PULLED until then).
 
 Global options:
   --view summary|full       summary keeps the fields a caller needs, every
@@ -93,8 +93,9 @@ Error codes:
                                ask for less: a smaller --page-size or --limit,
                                or the summary view.
   TERM_OUT_OF_RANGE (local)    Exit 4. Choose a manual term in the local
-                               window. The current and next terms are managed
-                               automatically and require no manual pull.
+                               window. The current term and the next two terms
+                               are managed automatically and require no manual
+                               pull.
   TERM_NOT_PUBLISHED (local)   Exit 4. Rutgers may not have published the term,
                                or the saved discovery list may be stale. Check
                                service status and refresh discovery.

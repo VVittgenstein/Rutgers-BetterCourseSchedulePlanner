@@ -18,6 +18,8 @@ mod watch_wait;
 
 #[cfg(test)]
 mod requests;
+#[cfg(test)]
+pub(super) use query::tests::status as test_service_status;
 
 use super::Invocation;
 use super::Progress;

@@ -1,6 +1,9 @@
+mod catalog_size;
+mod dictionary;
 mod term_residency;
 mod window_summary;
 
+use dictionary::{CompactStrListBuilder, CompactStrSet, PreparedTargetDictionary};
 pub use term_residency::PreparedResidencyMetrics;
 use term_residency::*;
 use window_summary::PreparedWindowIndex;
@@ -862,7 +865,7 @@ struct PreparedCatalogFoundation {
 struct PreparedTargetCatalog {
     catalog: Arc<NormalizedCatalogV1>,
     dictionary: Arc<PreparedTargetDictionary>,
-    catalog_json_bytes: u64,
+    catalog_estimated_bytes: u64,
     dictionary_estimated_bytes: u64,
 }
 
@@ -921,7 +924,11 @@ impl PreparedTargetCatalog {
         new.observation_id = publication.observation_id;
         new.observed_at = publication.finished_at;
         new.payload_digest = digest;
-        let bytes = self.catalog_json_bytes - serialized_bytes(old)? + serialized_bytes(&new)?;
+        let bytes = self
+            .catalog_estimated_bytes
+            .checked_sub(catalog_size::provenance_bytes(old))
+            .and_then(|base| base.checked_add(catalog_size::provenance_bytes(&new)))
+            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
         Ok(Some((new, bytes)))
     }
 
@@ -929,36 +936,45 @@ impl PreparedTargetCatalog {
         &self,
         generation: &FoundationTargetGeneration,
     ) -> Result<(Arc<NormalizedCatalogV1>, u64), PreparedServingError> {
-        if let Some((provenance, bytes)) = self.publication_update(generation)? {
+        if let Some((provenance, expected_bytes)) = self.publication_update(generation)? {
             let mut catalog = self.catalog.as_ref().clone();
             catalog.provenance = provenance;
-            Ok((Arc::new(catalog), bytes))
+            let (catalog, bytes) = catalog_size::compact(catalog);
+            debug_assert_eq!(bytes, expected_bytes);
+            Ok((catalog, bytes))
         } else {
-            Ok((self.catalog.clone(), self.catalog_json_bytes))
+            Ok((self.catalog.clone(), self.catalog_estimated_bytes))
         }
     }
 
     fn build(
         catalog: Arc<NormalizedCatalogV1>,
-        catalog_json_bytes: u64,
-        terms: BTreeSet<String>,
+        catalog_estimated_bytes: u64,
+        fts: &PreparedFtsIndex,
         cancellation: Option<&PreparedRebuildCancellation>,
+        reserve: impl Fn(&Arc<NormalizedCatalogV1>, u64) -> Result<(), PreparedServingError>,
     ) -> Result<Self, PreparedServingError> {
-        let dictionary = Arc::new(build_prepared_dictionary(&catalog, terms, cancellation)?);
+        let check = |dict| reserve(&catalog, dict);
+        let base = dictionary::base_bytes() as u64;
+        check(base)?;
+        let terms = if fts.healthy() {
+            let version = catalog.content_version.get();
+            let (count, text) = fts.term_set_size(&catalog.target, version)?;
+            check(base.saturating_add(dictionary::keyword_minimum_bytes(count, text)))?;
+            fts.term_set_preallocated(&catalog.target, version, count, text)?
+        } else {
+            CompactStrSet::default()
+        };
+        let (dictionary, dictionary_estimated_bytes) =
+            dictionary::build(&catalog, &terms, cancellation, check)?;
+        drop(terms);
         Ok(Self {
             catalog,
-            catalog_json_bytes,
-            dictionary_estimated_bytes: prepared_dictionary_estimated_bytes(&dictionary)?,
-            dictionary,
+            catalog_estimated_bytes,
+            dictionary_estimated_bytes,
+            dictionary: Arc::new(dictionary),
         })
     }
-}
-
-struct PreparedTargetDictionary {
-    options: BTreeMap<FilterOptionsFieldV2, Arc<[FilterOptionV2]>>,
-    dynamic_values: BTreeMap<FilterFieldId, BTreeSet<String>>,
-    keyword_fts_values: BTreeSet<String>,
-    keyword_identifier_values: BTreeSet<String>,
 }
 
 const PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET: u64 = 512 * 1024 * 1024;
@@ -1040,8 +1056,7 @@ fn eager_resident_peak<'a>(snapshots: impl Iterator<Item = &'a PreparedEagerSnap
                 if !catalogs.insert(Arc::as_ptr(&entry.catalog)) {
                     resident = resident.saturating_sub(
                         entry
-                            .catalog_json_bytes
-                            .saturating_mul(4)
+                            .catalog_estimated_bytes
                             .saturating_add(arc_header_bytes()),
                     );
                 }
@@ -1335,31 +1350,12 @@ impl PreparedServingSnapshot {
                 .entry(target)
                 .map(|entry| entry.dictionary.as_ref())
                 .ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))?;
-            let options = dictionary
-                .options
-                .get(&field)
-                .ok_or(PreparedServingError::PreparedDictionaryUnavailable)?;
-            for option in options.iter().filter(|option| match field {
-                FilterOptionsFieldV2::Keyword => query.is_none_or(|_| {
-                    let fts_match = dictionary.keyword_fts_values.contains(&option.value)
-                        && query_ascii
-                            .as_ref()
-                            .is_some_and(|query| option.value.to_ascii_lowercase().contains(query));
-                    let identifier_match =
-                        dictionary.keyword_identifier_values.contains(&option.value)
-                            && query_unicode
-                                .as_ref()
-                                .is_some_and(|query| option.value.to_lowercase().contains(query));
-                    fts_match || identifier_match
-                }),
-                FilterOptionsFieldV2::Instructor => query_unicode.as_ref().is_none_or(|query| {
-                    option.value.to_lowercase().contains(query)
-                        || option.label.to_lowercase().contains(query)
-                }),
-                _ => true,
-            }) {
-                insert_prepared_option(&mut merged, option.value.clone(), option.label.clone());
-            }
+            dictionary.merge_options(
+                field,
+                query_ascii.as_deref(),
+                query_unicode.as_deref(),
+                &mut merged,
+            )?;
         }
         let mut options = merged.into_values().collect::<Vec<_>>();
         sort_prepared_options(field, &mut options);
@@ -1399,8 +1395,7 @@ impl PreparedServingSnapshot {
         let found = targets.iter().any(|target| {
             self.entry(target)
                 .map(|entry| entry.dictionary.as_ref())
-                .and_then(|dictionary| dictionary.dynamic_values.get(&field))
-                .is_some_and(|values| values.contains(&normalized))
+                .is_some_and(|dictionary| dictionary.contains(field, &normalized))
         });
         if !found {
             invalid.push(InvalidDynamicFilterValueV3 {
@@ -1510,111 +1505,6 @@ fn materialize_open_evidence_at(
     evidence
 }
 
-fn keyword_options(
-    terms: &BTreeSet<String>,
-    identifiers: &BTreeSet<String>,
-) -> BTreeMap<String, FilterOptionV2> {
-    let mut options = BTreeMap::new();
-    for value in terms.iter().chain(identifiers) {
-        insert_prepared_option(&mut options, value.clone(), value.clone());
-    }
-    options
-}
-
-fn build_prepared_dictionary(
-    catalog: &NormalizedCatalogV1,
-    keyword_fts_values: BTreeSet<String>,
-    cancellation: Option<&PreparedRebuildCancellation>,
-) -> Result<PreparedTargetDictionary, PreparedServingError> {
-    let keyword_identifier_values = catalog
-        .course_groups
-        .iter()
-        .map(|group| group.key.course_string().as_str().to_owned())
-        .collect::<BTreeSet<_>>();
-    let mut options = BTreeMap::new();
-    for field in [
-        FilterOptionsFieldV2::Keyword,
-        FilterOptionsFieldV2::CourseNumberBand,
-        FilterOptionsFieldV2::CourseLevel,
-        FilterOptionsFieldV2::Instructor,
-        FilterOptionsFieldV2::MeetingLocation,
-        FilterOptionsFieldV2::ExamCode,
-    ] {
-        check_prepared_rebuild_cancellation(cancellation)?;
-        let mut values = if field == FilterOptionsFieldV2::Keyword {
-            keyword_options(&keyword_fts_values, &keyword_identifier_values)
-        } else {
-            crate::query_service::collect_catalog_options(&[catalog], field, None)
-        }
-        .into_values()
-        .collect::<Vec<_>>();
-        sort_prepared_options(field, &mut values);
-        options.insert(field, Arc::<[FilterOptionV2]>::from(values));
-    }
-
-    let mut dynamic_values = BTreeMap::new();
-    dynamic_values.insert(
-        FilterFieldId::CourseText,
-        keyword_fts_values
-            .iter()
-            .chain(&keyword_identifier_values)
-            .map(|value| normalize_dynamic_value(FilterFieldId::CourseText, value))
-            .collect(),
-    );
-    for (option_field, filter_field) in [
-        (
-            FilterOptionsFieldV2::CourseNumberBand,
-            FilterFieldId::CourseNumberBand,
-        ),
-        (
-            FilterOptionsFieldV2::CourseLevel,
-            FilterFieldId::CourseLevel,
-        ),
-        (
-            FilterOptionsFieldV2::Instructor,
-            FilterFieldId::SectionInstructor,
-        ),
-        (
-            FilterOptionsFieldV2::MeetingLocation,
-            FilterFieldId::SectionMeetingLocation,
-        ),
-        (FilterOptionsFieldV2::ExamCode, FilterFieldId::SectionExam),
-    ] {
-        dynamic_values.insert(
-            filter_field,
-            options[&option_field]
-                .iter()
-                .map(|option| normalize_dynamic_value(filter_field, &option.value))
-                .collect(),
-        );
-    }
-    dynamic_values.insert(
-        FilterFieldId::CourseSubject,
-        catalog
-            .course_variants
-            .iter()
-            .filter_map(|variant| crate::query_service::known_value(&variant.subject_code))
-            .map(|value| normalize_dynamic_value(FilterFieldId::CourseSubject, value.as_str()))
-            .collect(),
-    );
-    dynamic_values.insert(
-        FilterFieldId::CourseCoreCode,
-        catalog
-            .course_variants
-            .iter()
-            .filter_map(|variant| crate::query_service::known_value(&variant.core_codes))
-            .flatten()
-            .map(|value| normalize_dynamic_value(FilterFieldId::CourseCoreCode, value.as_str()))
-            .collect(),
-    );
-    Ok(PreparedTargetDictionary {
-        options,
-        dynamic_values,
-        keyword_fts_values,
-        keyword_identifier_values,
-    })
-}
-
 fn insert_prepared_option(
     options: &mut BTreeMap<String, FilterOptionV2>,
     value: String,
@@ -1693,78 +1583,6 @@ fn sort_prepared_options(field: FilterOptionsFieldV2, options: &mut [FilterOptio
                 .then_with(|| left.value.cmp(&right.value))
         });
     }
-}
-
-fn prepared_dictionary_estimated_bytes(
-    dictionary: &PreparedTargetDictionary,
-) -> Result<u64, PreparedServingError> {
-    let mut bytes = u64::try_from(std::mem::size_of::<PreparedTargetDictionary>())
-        .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?;
-    for options in dictionary.options.values() {
-        bytes = bytes
-            .checked_add(
-                u64::try_from(options.len())
-                    .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?
-                    .saturating_mul(
-                        u64::try_from(
-                            std::mem::size_of::<FilterOptionV2>()
-                                + 3 * std::mem::size_of::<usize>(),
-                        )
-                        .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
-                    ),
-            )
-            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        for option in options.iter() {
-            bytes = bytes
-                .checked_add(u64::try_from(option.value.capacity()).unwrap_or(u64::MAX))
-                .and_then(|bytes| {
-                    bytes.checked_add(u64::try_from(option.label.capacity()).unwrap_or(u64::MAX))
-                })
-                .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        }
-    }
-    for values in dictionary.dynamic_values.values() {
-        bytes = bytes
-            .checked_add(
-                u64::try_from(values.len())
-                    .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?
-                    .saturating_mul(
-                        u64::try_from(
-                            std::mem::size_of::<String>() + 3 * std::mem::size_of::<usize>(),
-                        )
-                        .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
-                    ),
-            )
-            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        for value in values {
-            bytes = bytes
-                .checked_add(u64::try_from(value.capacity()).unwrap_or(u64::MAX))
-                .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        }
-    }
-    for values in [
-        &dictionary.keyword_fts_values,
-        &dictionary.keyword_identifier_values,
-    ] {
-        bytes = bytes
-            .checked_add(
-                u64::try_from(values.len())
-                    .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?
-                    .saturating_mul(
-                        u64::try_from(
-                            std::mem::size_of::<String>() + 3 * std::mem::size_of::<usize>(),
-                        )
-                        .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?,
-                    ),
-            )
-            .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        for value in values {
-            bytes = bytes
-                .checked_add(u64::try_from(value.capacity()).unwrap_or(u64::MAX))
-                .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
-        }
-    }
-    Ok(bytes)
 }
 
 /// Publication metadata for validating a pinned Catalog read across the term window.
@@ -3791,9 +3609,8 @@ where
     };
     tracing::debug!(target: "bcsp_performance", phase = "prepared_fts_index_ready");
     let mut catalogs = BTreeMap::new();
-    let mut discovery_catalogs = Vec::new();
     let mut reuse_discovery = BTreeSet::new();
-    let mut catalog_json_bytes = 0_u64;
+    let mut catalog_estimated_bytes = 0_u64;
     let mut dictionary_estimated_bytes = 0_u64;
     // A selector-supplied subject takes precedence over its Catalog label.
     // If the selector drops that code, recover the previously hidden Catalog label.
@@ -3811,6 +3628,13 @@ where
         })
         .map(|s| &s.target)
         .collect();
+    // Stream per-target discovery projections and immediately drop each raw
+    // JSON tree so cold-build peak memory does not scale with all targets at once.
+    let mut discovery = selector;
+    let mut discovery_subjects: BTreeMap<_, _> = std::mem::take(&mut discovery.subjects)
+        .into_iter()
+        .map(|s| ((s.target.clone(), s.code.clone()), s))
+        .collect();
     for (target, generation) in &target_generations {
         check_prepared_rebuild_cancellation(cancellation)?;
         if !generation.catalog.ready || unavailable_targets.contains(target) {
@@ -3824,106 +3648,120 @@ where
                     .is_some_and(|previous| previous.same_content(&generation.catalog))
             })
             .and_then(|old| old.catalogs.get(target).map(|entry| (old, entry)));
-        let mut build_target = || -> Result<PreparedTargetCatalog, PreparedServingError> {
+        let mut build_target = || -> Result<
+            (PreparedTargetCatalog, Option<CatalogDiscoveryResponseV1>),
+            PreparedServingError,
+        > {
             let selected = discovered_targets.contains(target);
             let same_terms = base.is_some_and(|old| {
                 old.fts.healthy() == fts.healthy()
                     && old.fts_signature.by_target.get(target)
                         == fts_signature.by_target.get(target)
             });
-            let (catalog, bytes) = if let Some((old, entry)) = previous {
-                if selected {
+            let (catalog, bytes, target_discovery) = if let Some((old, entry)) = previous {
+                let target_discovery = if selected {
                     if old.discovered_targets.contains(target) && !lost_subjects.contains(target) {
                         reuse_discovery.insert(target.clone());
+                        None
                     } else {
-                        discovery_catalogs.push(load_prepared_catalog(storage, target)?);
+                        let published = load_prepared_catalog(storage, target)?;
+                        Some(bcsp_catalog::to_catalog_discovery_from_snapshots_v1(
+                            &published_discovery,
+                            std::slice::from_ref(&published),
+                            now,
+                        )?)
                     }
-                }
+                } else {
+                    None
+                };
                 let (catalog, bytes) = entry.with_publication(generation)?;
                 if same_terms {
-                    return Ok(PreparedTargetCatalog {
-                        catalog,
-                        catalog_json_bytes: bytes,
-                        ..entry.clone()
-                    });
+                    return Ok((
+                        PreparedTargetCatalog {
+                            catalog,
+                            catalog_estimated_bytes: bytes,
+                            ..entry.clone()
+                        },
+                        target_discovery,
+                    ));
                 }
-                (catalog, bytes)
+                (catalog, bytes, target_discovery)
             } else {
                 let published = load_prepared_catalog(storage, target)?;
-                let catalog = Arc::new(to_normalized_catalog_v1(&published)?);
-                let bytes = serialized_bytes(catalog.as_ref())?;
-                if selected {
-                    discovery_catalogs.push(published);
-                }
-                (catalog, bytes)
+                let (catalog, bytes) = catalog_size::project(&published, cancellation, |bytes| {
+                    ensure_prepared_resident_budget(
+                        catalog_estimated_bytes
+                            .saturating_add(dictionary_estimated_bytes)
+                            .saturating_add(bytes),
+                    )
+                })?;
+                let target_discovery = if selected {
+                    Some(bcsp_catalog::to_catalog_discovery_from_snapshots_v1(
+                        &published_discovery,
+                        std::slice::from_ref(&published),
+                        now,
+                    )?)
+                } else {
+                    None
+                };
+                drop(published);
+                (catalog, bytes, target_discovery)
             };
-            let terms = if fts.healthy() {
-                fts.term_set(target, catalog.content_version.get())?
-            } else {
-                BTreeSet::new()
-            };
-            PreparedTargetCatalog::build(catalog, bytes, terms, cancellation)
+            let entry =
+                PreparedTargetCatalog::build(catalog, bytes, &fts, cancellation, |_, dict| {
+                    ensure_prepared_resident_budget(
+                        catalog_estimated_bytes
+                            .saturating_add(dictionary_estimated_bytes)
+                            .saturating_add(bytes)
+                            .saturating_add(dict),
+                    )
+                })?;
+            Ok((entry, target_discovery))
         };
-        let Some(entry) = target_result(build_target(), target, isolate, &mut unavailable_targets)?
+        let Some((entry, target_discovery)) =
+            target_result(build_target(), target, isolate, &mut unavailable_targets)?
         else {
             reuse_discovery.remove(target);
             continue;
         };
-        catalog_json_bytes = catalog_json_bytes
-            .checked_add(entry.catalog_json_bytes)
+        catalog_estimated_bytes = catalog_estimated_bytes
+            .checked_add(entry.catalog_estimated_bytes)
             .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
         dictionary_estimated_bytes = dictionary_estimated_bytes
             .checked_add(entry.dictionary_estimated_bytes)
             .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
         ensure_prepared_resident_budget(
-            catalog_json_bytes
-                .checked_mul(4)
-                .and_then(|bytes| bytes.checked_add(dictionary_estimated_bytes))
+            catalog_estimated_bytes
+                .checked_add(dictionary_estimated_bytes)
                 .ok_or(PreparedServingError::StoredIntegerOutOfRange)?,
         )?;
+        if let Some(projected) = target_discovery {
+            for subject in projected.subjects {
+                if &subject.target == target {
+                    discovery_subjects
+                        .entry((subject.target.clone(), subject.code.clone()))
+                        .or_insert(subject);
+                }
+            }
+            discovery.core_code_dictionaries.extend(
+                projected
+                    .core_code_dictionaries
+                    .into_iter()
+                    .filter(|dict| &dict.target == target),
+            );
+        }
         catalogs.insert(target.clone(), entry);
     }
-    discovery_catalogs.retain(|raw| catalogs.contains_key(&raw.target));
-    let mut discovery = if discovery_catalogs.is_empty() {
-        selector
-    } else {
-        match to_catalog_discovery_response_v1(&published_discovery, &discovery_catalogs, now) {
-            Ok(projection) => projection,
-            Err(_) if isolate => {
-                // Attribute a failed dictionary projection to its own published Catalog.
-                let mut valid = Vec::new();
-                for raw in std::mem::take(&mut discovery_catalogs) {
-                    let projection = to_catalog_discovery_response_v1(
-                        &published_discovery,
-                        std::slice::from_ref(&raw),
-                        now,
-                    );
-                    if target_result(
-                        projection.map_err(Into::into),
-                        &raw.target,
-                        true,
-                        &mut unavailable_targets,
-                    )?
-                    .is_some()
-                    {
-                        valid.push(raw);
-                    } else if let Some(entry) = catalogs.remove(&raw.target) {
-                        catalog_json_bytes -= entry.catalog_json_bytes;
-                        dictionary_estimated_bytes -= entry.dictionary_estimated_bytes;
-                    }
-                }
-                to_catalog_discovery_response_v1(&published_discovery, &valid, now)?
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    drop(discovery_catalogs);
-    discovery
-        .subjects
-        .retain(|subject| catalogs.contains_key(&subject.target));
+    discovery.subjects = discovery_subjects
+        .into_values()
+        .filter(|subject| catalogs.contains_key(&subject.target))
+        .collect();
     if let Some(base) = base.filter(|_| !reuse_discovery.is_empty()) {
         merge_reused_discovery(&mut discovery, &base.discovery, &reuse_discovery, &catalogs);
     }
+    discovery
+        .core_code_dictionaries
+        .sort_by(|a, b| a.target.cmp(&b.target));
 
     let mut query_corpora = match build_prepared_query_corpora(&catalogs, base, cancellation) {
         Err(error @ PreparedServingError::Corpus(_)) if isolate => {
@@ -3986,14 +3824,20 @@ where
             .core_code_dictionaries
             .retain(|dict| catalogs.contains_key(&dict.target));
         // Each subset is bounded by the checked totals accumulated above.
-        catalog_json_bytes = catalogs
+        catalog_estimated_bytes = catalogs
             .values()
-            .map(|entry| entry.catalog_json_bytes)
+            .map(|entry| entry.catalog_estimated_bytes)
             .sum();
         dictionary_estimated_bytes = catalogs
             .values()
             .map(|entry| entry.dictionary_estimated_bytes)
             .sum();
+    }
+    discovery.targets.shrink_to_fit();
+    discovery.subjects.shrink_to_fit();
+    discovery.core_code_dictionaries.shrink_to_fit();
+    for dictionary in &mut discovery.core_code_dictionaries {
+        dictionary.options.shrink_to_fit();
     }
     let source_generation = FoundationSourceGeneration {
         scope,
@@ -4003,17 +3847,13 @@ where
             .map(|(key, state)| (key.clone(), state.catalog.clone()))
             .collect(),
     };
-    let catalog_estimated_bytes = catalog_json_bytes
-        .checked_mul(4)
-        .ok_or(PreparedServingError::StoredIntegerOutOfRange)?;
     check_prepared_rebuild_cancellation(cancellation)?;
     let query_index_estimated_bytes = prepared_query_index_estimated_bytes(&query_corpora);
     let open_index_estimated_bytes = prepared_open_index_estimated_bytes(&open);
-    // Parsed Catalog structures are bounded using a deliberately conservative
-    // four-times serialized-size estimate; dictionaries count owned string
-    // capacities and container-node overhead directly. Compact query/Open
-    // indexes count their owned vectors, hash buckets and collision storage;
-    // Catalog Arcs do not double-count the already bounded Catalog objects.
+    // Compacted Catalog structures count exact structural sizes and recursively
+    // owned Vec/String capacities; arena-packed dictionaries and query/Open
+    // indexes count their packed arenas, offset tables and hash arrays directly.
+    // Shared Catalog Arcs do not double-count the already bounded Catalog objects.
     // The FTS temp database has its own explicit 16 MiB page-cache bound.
     let metadata_estimated_bytes = foundation_metadata_bytes(
         &discovery,
@@ -4080,7 +3920,7 @@ where
         elapsed_us = u64::try_from(build_elapsed.as_micros()).unwrap_or(u64::MAX),
         elapsed_ms = build_elapsed.as_secs_f64() * 1_000.0,
         ready_targets = catalogs.len(),
-        catalog_json_bytes,
+        catalog_estimated_bytes,
         dictionary_estimated_bytes,
         query_index_estimated_bytes,
         open_index_estimated_bytes,
@@ -4243,9 +4083,9 @@ fn merge_reused_discovery(
 fn load_prepared_catalog(
     storage: &mut OperationalStorage,
     target: &TermCampusKey,
-) -> Result<PublishedCatalogSnapshot, PreparedServingError> {
+) -> Result<PublishedCatalogSnapshot<String>, PreparedServingError> {
     let started = Instant::now();
-    let catalog = storage.published_catalog_snapshot(target)?;
+    let catalog = storage.published_catalog_for_projection(target)?;
     tracing::debug!(target: "bcsp_performance", phase = "sqlite_discovery_catalog_load",
         elapsed_us = elapsed_micros_u64(started), target_key = ?target);
     catalog.ok_or_else(|| PreparedServingError::TargetNotPrepared(target.clone()))
@@ -4964,16 +4804,40 @@ impl PreparedFtsIndex {
         ))
     }
 
+    #[cfg(test)]
     fn term_set(
         &self,
         target: &TermCampusKey,
         content_version: u64,
-    ) -> Result<BTreeSet<String>, PreparedServingError> {
+    ) -> Result<CompactStrSet, PreparedServingError> {
         if content_version == 0 {
             return Err(PreparedServingError::InvalidFtsInput {
                 field: "filter_options",
             });
         }
+        let (count, total_bytes) = self.term_set_size(target, content_version)?;
+        self.term_set_preallocated(target, content_version, count, total_bytes)
+    }
+
+    fn term_set_preallocated(
+        &self,
+        target: &TermCampusKey,
+        content_version: u64,
+        count: u64,
+        total_bytes: u64,
+    ) -> Result<CompactStrSet, PreparedServingError> {
+        if content_version == 0 {
+            return Err(PreparedServingError::InvalidFtsInput {
+                field: "filter_options",
+            });
+        }
+        if count == 0 {
+            return Ok(CompactStrSet::default());
+        }
+        let count =
+            usize::try_from(count).map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?;
+        let total_bytes = usize::try_from(total_bytes)
+            .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?;
         let connection = self.reader()?;
         let mut statement = connection.prepare_cached(
             "SELECT DISTINCT vocab.term
@@ -4981,21 +4845,25 @@ impl PreparedFtsIndex {
                JOIN prepared_course_fts AS f ON f.rowid = vocab.doc
               WHERE f.target_id = ?1
                 AND f.content_version = ?2
-              ORDER BY vocab.term COLLATE NOCASE, vocab.term COLLATE BINARY",
+              ORDER BY vocab.term COLLATE BINARY",
         )?;
-        let rows = statement.query_map(
-            params![
-                target_id(target),
-                i64::try_from(content_version)
-                    .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?
-            ],
-            |row| row.get::<_, String>(0),
-        )?;
-        let mut values = BTreeSet::new();
-        for row in rows {
-            values.insert(row?);
+        let mut rows = statement.query(params![
+            target_id(target),
+            i64::try_from(content_version)
+                .map_err(|_| PreparedServingError::StoredIntegerOutOfRange)?
+        ])?;
+        let mut builder = CompactStrListBuilder::with_capacity(count, total_bytes);
+        while let Some(row) = rows.next()? {
+            let term = row.get_ref(0)?.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            builder.push(term)?;
         }
-        Ok(values)
+        Ok(CompactStrSet(builder.finish()))
     }
 
     fn term_exists(
@@ -6150,7 +6018,7 @@ pub(super) mod tests {
                 "{target:?}"
             );
             if retained {
-                assert_eq!(old.catalog_json_bytes, new.catalog_json_bytes);
+                assert_eq!(old.catalog_estimated_bytes, new.catalog_estimated_bytes);
                 assert_eq!(
                     old.dictionary_estimated_bytes,
                     new.dictionary_estimated_bytes
@@ -6278,32 +6146,29 @@ pub(super) mod tests {
         );
 
         let fts = PreparedFtsIndex::build(&[]).expect("empty FTS");
-        let dictionary = build_prepared_dictionary(
-            &catalog,
-            fts.term_set(&target, catalog.content_version.get())
-                .unwrap(),
-            None,
-        )
-        .expect("dictionary");
-        let core = &dictionary.dynamic_values[&FilterFieldId::CourseCoreCode];
+        let terms = fts
+            .term_set(&target, catalog.content_version.get())
+            .unwrap();
+        let (dictionary, _) =
+            dictionary::build(&catalog, &terms, None, |_| Ok(())).expect("dictionary");
         assert_eq!(
-            core.iter().cloned().collect::<Vec<_>>(),
+            dictionary.core_codes(),
             vec!["AHO".to_owned()],
             "the dictionary holds the canonical uppercase form"
         );
         for requested in ["AHO", "AHo", "aho"] {
             assert!(
-                core.contains(&normalize_dynamic_value(
+                dictionary.contains(
                     FilterFieldId::CourseCoreCode,
-                    requested
-                )),
+                    &normalize_dynamic_value(FilterFieldId::CourseCoreCode, requested),
+                ),
                 "{requested} must validate against the AHo dictionary"
             );
         }
-        assert!(!core.contains(&normalize_dynamic_value(
+        assert!(!dictionary.contains(
             FilterFieldId::CourseCoreCode,
-            "AHP"
-        )));
+            &normalize_dynamic_value(FilterFieldId::CourseCoreCode, "AHP"),
+        ));
     }
 
     #[test]
@@ -7708,8 +7573,12 @@ pub(super) mod tests {
         assert!(
             repaired.eager().unwrap().foundation.catalogs[&nk]
                 .dictionary
-                .keyword_fts_values
-                .contains("repairedtoken")
+                .has_keyword_fts_value("repairedtoken")
+        );
+        assert!(
+            repaired.eager().unwrap().foundation.catalogs[&nk]
+                .dictionary
+                .contains(FilterFieldId::CourseText, "repairedtoken")
         );
         assert!(!Arc::ptr_eq(
             &before.eager().unwrap().foundation.fts,
@@ -7722,7 +7591,7 @@ pub(super) mod tests {
             .foundation
             .catalogs
             .values()
-            .map(|entry| 4 * entry.catalog_json_bytes + arc_header_bytes())
+            .map(|entry| entry.catalog_estimated_bytes + arc_header_bytes())
             .sum();
         let shared_dictionary = before.eager().unwrap().foundation.catalogs[&nb]
             .dictionary_estimated_bytes
@@ -7966,6 +7835,13 @@ pub(super) mod tests {
         const MIB: u64 = 1024 * 1024;
         let nb = target("NB");
         let nk = target("NK");
+        let changing = [
+            (nb.clone(), 62usize, 10u8),
+            (target("CM"), 62, 12),
+            (TermCampusKey::try_new("72026", "NB").unwrap(), 62, 14),
+            (TermCampusKey::try_new("72026", "CM").unwrap(), 62, 16),
+            (TermCampusKey::try_new("72026", "NK").unwrap(), 40, 18),
+        ];
         let storage = Arc::new(Mutex::new(OperationalStorage::open_in_memory().unwrap()));
         let command = |target: &TermCampusKey, notes_mib: usize, title: &str, id| {
             // Each campus has its own transport body. Unit notes contribute to
@@ -8001,15 +7877,19 @@ pub(super) mod tests {
                 )
                 .unwrap()
         };
-        let mut first = command(&nb, 62, "First catalog", 10);
-        assert!(matches!(
-            publish(first.clone()),
-            PublishOutcome::AppliedChanged {
-                content_version: 1,
-                ..
-            }
-        ));
-        publish_worker_open(&mut storage.lock().unwrap(), &nb, 11, true);
+        let mut initial_commands = Vec::with_capacity(changing.len());
+        for (key, notes_mib, id) in &changing {
+            let cmd = command(key, *notes_mib, "First catalog", *id);
+            assert!(matches!(
+                publish(cmd.clone()),
+                PublishOutcome::AppliedChanged {
+                    content_version: 1,
+                    ..
+                }
+            ));
+            publish_worker_open(&mut storage.lock().unwrap(), key, id + 1, true);
+            initial_commands.push(cmd);
+        }
         assert!(matches!(
             publish(command(&nk, 18, "Newark catalog", 50)),
             PublishOutcome::AppliedChanged {
@@ -8040,23 +7920,33 @@ pub(super) mod tests {
             move || now,
         );
         let demand = worker.demand();
-        let ticket = demand.begin_target_publication(nb.clone()).unwrap();
-        first.observation_id = trace(20);
-        assert!(matches!(
-            publish(first),
-            PublishOutcome::AppliedUnchanged {
-                content_version: 1,
-                ..
-            }
-        ));
-        ticket.commit();
+        let tickets = changing
+            .iter()
+            .map(|(key, _, _)| demand.begin_target_publication(key.clone()).unwrap())
+            .collect::<Vec<_>>();
+        for ((_, _, id), mut cmd) in changing.iter().zip(initial_commands) {
+            cmd.observation_id = trace(id + 10);
+            assert!(matches!(
+                publish(cmd),
+                PublishOutcome::AppliedUnchanged {
+                    content_version: 1,
+                    ..
+                }
+            ));
+        }
+        for ticket in tickets {
+            ticket.commit();
+        }
         let reissued = registry
             .snapshot_within(StdDuration::from_secs(120))
             .unwrap();
         let before = &old.eager().unwrap().foundation.catalogs[&nb];
         let after = &reissued.eager().unwrap().foundation.catalogs[&nb];
         assert_eq!(after.catalog.provenance.observation_id, trace(20));
-        assert_eq!(before.catalog_json_bytes, after.catalog_json_bytes);
+        assert_eq!(
+            before.catalog_estimated_bytes,
+            after.catalog_estimated_bytes
+        );
         assert!(Arc::ptr_eq(&before.dictionary, &after.dictionary));
         assert!(Arc::ptr_eq(
             &old.eager().unwrap().foundation.fts,
@@ -8086,17 +7976,24 @@ pub(super) mod tests {
             );
         };
         check_route();
-        let second = command(&nb, 62, "Replacement catalog", 30);
-        let ticket = demand.begin_target_publication(nb.clone()).unwrap();
-        assert!(matches!(
-            publish(second),
-            PublishOutcome::AppliedChanged {
-                content_version: 2,
-                ..
-            }
-        ));
-        publish_worker_open(&mut storage.lock().unwrap(), &nb, 31, true);
-        ticket.commit();
+        let tickets = changing
+            .iter()
+            .map(|(key, _, _)| demand.begin_target_publication(key.clone()).unwrap())
+            .collect::<Vec<_>>();
+        for (key, notes_mib, id) in &changing {
+            let second = command(key, *notes_mib, "Replacement catalog", id + 20);
+            assert!(matches!(
+                publish(second),
+                PublishOutcome::AppliedChanged {
+                    content_version: 2,
+                    ..
+                }
+            ));
+            publish_worker_open(&mut storage.lock().unwrap(), key, id + 21, true);
+        }
+        for ticket in tickets {
+            ticket.commit();
+        }
         let upgraded = registry
             .snapshot_within(StdDuration::from_secs(120))
             .unwrap();
@@ -8128,7 +8025,7 @@ pub(super) mod tests {
         let total: u64 = snapshots.iter().map(|s| s.resident_estimated_bytes()).sum();
         // NK's Catalog is shared by all three generations. The two distinct
         // FTS indexes can add one extra page cache to the live estimate.
-        let shared_catalog_bytes = 4 * shared.catalog_json_bytes;
+        let shared_catalog_bytes = shared.catalog_estimated_bytes;
         assert!(peak >= 810 * MIB);
         assert!(peak <= total - 2 * shared_catalog_bytes + PREPARED_SQLITE_CACHE_BYTE_BUDGET);
         assert!(PREPARED_RESIDENT_HIGH_WATERMARK.load(Ordering::Relaxed) >= peak);
@@ -8149,6 +8046,166 @@ pub(super) mod tests {
         worker.shutdown().await;
     }
 
+    fn isolated_public_build(
+        db: &mut OperationalStorage,
+        base: Option<&PreparedCatalogFoundation>,
+    ) -> Result<PreparedServingSnapshot, PreparedServingError> {
+        let runtime = SharedRuntimeContext::new(
+            OpenCounterAudience::Public,
+            term_residency::fixture::fixture_now,
+            crate::FixedRefreshPolicyProvider::new(
+                RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                    .unwrap(),
+            ),
+        );
+        build_prepared_serving_snapshot_inner(
+            db,
+            &runtime,
+            &OpenRuntimeSnapshotRegistry::default(),
+            ServiceRuntimeV1::Public,
+            base,
+            None,
+            true,
+        )
+    }
+
+    #[test]
+    fn corrupt_oversized_section_is_isolated_before_a_healthy_update_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        let mut db = OperationalStorage::open(&path).unwrap();
+        let (retained, healthy, corrupt) = (target("CM"), target("NB"), target("NK"));
+        for (key, id) in [(&retained, 10), (&healthy, 20)] {
+            publish_worker_catalog(&mut db, key, id, "Original");
+            publish_worker_open(&mut db, key, id + 1, true);
+        }
+        let mut first = isolated_public_build(&mut db, None).unwrap();
+        // Charge the reused CM partition without allocating 480 MiB in the test.
+        let padding = 480 << 20;
+        let eager = first.eager_mut();
+        let foundation = Arc::get_mut(&mut eager.foundation).unwrap();
+        foundation
+            .catalogs
+            .get_mut(&retained)
+            .unwrap()
+            .catalog_estimated_bytes += padding;
+        foundation.resident_estimated_bytes += padding;
+        eager.resident_estimated_bytes += padding;
+        let registry = Arc::new(PreparedServingRegistry::default());
+        let (_demand, _finish) = controlled_publications(&registry);
+        let before = registry.publish_if_unchanged(None, first).unwrap();
+
+        publish_worker_catalog(&mut db, &healthy, 30, "Updated");
+        publish_worker_open(&mut db, &healthy, 31, true);
+        publish_worker_catalog(&mut db, &corrupt, 40, "Damaged");
+        publish_worker_open(&mut db, &corrupt, 41, true);
+        let raw = Connection::open(&path).unwrap();
+        assert_eq!(
+            raw.execute(
+                "UPDATE catalog_sections
+                 SET canonical_facts_json = json_set(canonical_facts_json, '$.sectionNotes', ?1)
+                 WHERE target_id = '92026/NK' AND section_index = '10001'",
+                ["x".repeat(50 << 20)],
+            )
+            .unwrap(),
+            1
+        );
+        NORMALIZED_TARGETS.with(|list| list.borrow_mut().clear());
+        let next =
+            isolated_public_build(&mut db, Some(&before.eager().unwrap().foundation)).unwrap();
+        let after = registry.publish_if_unchanged(Some(&before), next).unwrap();
+        assert_eq!(
+            after.unavailable_targets(),
+            &BTreeSet::from([corrupt.clone()])
+        );
+        assert!(!after.is_ready(&corrupt));
+        assert!(after.is_ready(&retained));
+        let read = |key: &TermCampusKey| {
+            registry.snapshot_for(
+                Some(std::slice::from_ref(key)),
+                PreparedRead::CatalogAndOpen,
+                StdDuration::ZERO,
+            )
+        };
+        assert!(matches!(
+            read(&corrupt),
+            Err(PreparedServingError::SnapshotRebuilding)
+        ));
+        assert_eq!(
+            read(&healthy)
+                .unwrap()
+                .entry(&healthy)
+                .unwrap()
+                .catalog
+                .content_version
+                .get(),
+            2
+        );
+        NORMALIZED_TARGETS.with(|list| assert_eq!(list.borrow().as_slice(), &[healthy]));
+    }
+
+    #[test]
+    fn valid_catalog_still_exceeds_budget_without_materializing_the_projection() {
+        let mut db = OperationalStorage::open_in_memory().unwrap();
+        let key = target("NB");
+        publish_worker_catalog(&mut db, &key, 10, "Valid");
+        let raw = db.published_catalog_for_projection(&key).unwrap().unwrap();
+        NORMALIZED_TARGETS.with(|list| list.borrow_mut().clear());
+        let result = catalog_size::project(&raw, None, |bytes| {
+            ensure_prepared_resident_budget(PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET + bytes)
+        });
+        assert!(matches!(
+            result,
+            Err(PreparedServingError::ResidentBudgetExceeded { .. })
+        ));
+        NORMALIZED_TARGETS.with(|list| assert!(list.borrow().is_empty()));
+    }
+
+    #[test]
+    fn deferred_json_errors_isolate_an_unchanged_catalog_reentering_discovery() {
+        let key = target("NB");
+        let deep = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        for table in ["catalog_sections", "catalog_occurrences"] {
+            for bad in ["{", deep.as_str()] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("catalog.sqlite");
+                let mut db = OperationalStorage::open(&path).unwrap();
+                publish_worker_catalog(&mut db, &key, 10, "Unchanged");
+                publish_worker_open(&mut db, &key, 11, true);
+                let previous = isolated_public_build(&mut db, None).unwrap();
+                assert!(previous.is_ready(&key));
+                assert!(!previous.is_discovered(&key));
+                term_residency::fixture::publish_selector_discovery(
+                    &mut db,
+                    std::slice::from_ref(key.term()),
+                    std::slice::from_ref(&key),
+                );
+                let raw = Connection::open(&path).unwrap();
+                raw.execute_batch("PRAGMA ignore_check_constraints = ON")
+                    .unwrap();
+                let sql = format!(
+                    "UPDATE {table} SET canonical_facts_json = ?1 WHERE target_id = '92026/NB'"
+                );
+                assert_eq!(raw.execute(&sql, [bad]).unwrap(), 1);
+                assert!(matches!(
+                    db.published_catalog_snapshot(&key),
+                    Err(StorageError::Json(_))
+                ));
+                assert!(matches!(
+                    db.published_catalog_for_projection(&key),
+                    Err(StorageError::Json(_))
+                ));
+                let next =
+                    isolated_public_build(&mut db, Some(&previous.eager().unwrap().foundation))
+                        .unwrap();
+                assert!(next.unavailable_targets().contains(&key));
+                assert!(!next.is_ready(&key));
+                assert!(next.is_discovered(&key));
+                assert!(next.discovery().targets.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn resident_budget_rejects_an_oversized_generation() {
         assert!(ensure_prepared_resident_budget(PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET).is_ok());
@@ -8156,5 +8213,74 @@ pub(super) mod tests {
             ensure_prepared_resident_budget(PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET + 1),
             Err(PreparedServingError::ResidentBudgetExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn nine_target_eager_window_fits_within_budget_and_rejects_genuine_overflow() {
+        const MIB: u64 = 1024 * 1024;
+        let terms = term_residency::fixture::nine_target_terms();
+        let now = term_residency::fixture::fixture_now();
+        let policy = crate::FixedRefreshPolicyProvider::new(
+            RefreshPolicy::try_new(StdDuration::from_secs(600), GeneralOpenInterval::public())
+                .unwrap(),
+        );
+        let runtime = SharedRuntimeContext::new(OpenCounterAudience::Public, move || now, policy);
+        let open_runtime = OpenRuntimeSnapshotRegistry::default();
+
+        {
+            let mut db = OperationalStorage::open_in_memory().unwrap();
+            let keys = term_residency::fixture::seed_full_window(
+                &mut db,
+                &terms,
+                term_residency::fixture::CAPACITY_NOTE_BYTES,
+            );
+            assert_eq!(keys.len(), 9);
+            let snapshot = build_prepared_serving_snapshot_inner(
+                &mut db,
+                &runtime,
+                &open_runtime,
+                ServiceRuntimeV1::Local,
+                None,
+                None,
+                false,
+            )
+            .expect("9 targets x 22 MiB must fit in EagerWindow under 512 MiB");
+            let eager = snapshot.eager().expect("eager snapshot");
+            assert_eq!(eager.foundation.catalogs.len(), 9);
+            assert_eq!(eager.foundation.query_corpora.len(), 3);
+            assert!(
+                (198 * MIB..PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET)
+                    .contains(&snapshot.resident_estimated_bytes()),
+                "unexpected resident estimate: {}",
+                snapshot.resident_estimated_bytes()
+            );
+        }
+
+        {
+            let mut db = OperationalStorage::open_in_memory().unwrap();
+            term_residency::fixture::seed_full_window(&mut db, &terms, 58 << 20);
+            let err = match build_prepared_serving_snapshot_inner(
+                &mut db,
+                &runtime,
+                &open_runtime,
+                ServiceRuntimeV1::Local,
+                None,
+                None,
+                false,
+            ) {
+                Ok(snapshot) => panic!(
+                    "9 targets x 58 MiB (> 512 MiB) unexpectedly fit: {}",
+                    snapshot.resident_estimated_bytes()
+                ),
+                Err(err) => err,
+            };
+            assert!(matches!(
+                err,
+                PreparedServingError::ResidentBudgetExceeded {
+                    estimated_bytes,
+                    budget_bytes: PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET,
+                } if estimated_bytes > PREPARED_FOUNDATION_RESIDENT_BYTE_BUDGET
+            ));
+        }
     }
 }

@@ -430,8 +430,11 @@ where
         });
     }
     targets.sort_by(|left, right| left.target.cmp(&right.target));
-    let automatic_term_summaries = [window.current_term(), window.next_term()]
-        .into_iter()
+    let automatic_term_summaries = window
+        .visible_terms()
+        .iter()
+        .filter(|term| term.auto_managed())
+        .map(|term| term.term())
         .map(|term| ServiceAutomaticTermSummaryV2 {
             term: term.clone(),
             ready_target_count: targets

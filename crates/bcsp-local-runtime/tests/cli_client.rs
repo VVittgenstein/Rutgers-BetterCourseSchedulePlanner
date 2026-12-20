@@ -445,6 +445,7 @@ fn describe_lists_every_command_help_lists_and_every_error_code() {
         "TERM_NOT_OFFERED",
         "TERM_NOT_PULLED",
         "SECTIONS_NOT_FOUND",
+        "TERM_OUT_OF_RANGE",
         "NOT_WATCHABLE",
         "NOT_IN_WATCH_LIST",
         "WATCH_NOT_ACTIVE",
@@ -477,7 +478,7 @@ fn describe_lists_every_command_help_lists_and_every_error_code() {
     }
     assert_eq!(
         codes.len(),
-        ApiErrorCode::ALL.len() + LocalApiErrorCode::ALL.len() + 30
+        ApiErrorCode::ALL.len() + LocalApiErrorCode::ALL.len() + 31
     );
     for entry in &codes {
         let exit = entry["exitCode"]
@@ -1369,7 +1370,14 @@ async fn service_status_and_the_dictionaries_come_from_the_instance() {
     assert!(data["discovery"]["errorCode"].is_null(), "{data}");
     assert_eq!(data["termWindow"]["currentTerm"], current);
     assert_eq!(data["termWindow"]["nextTerm"], next);
-    for term in data["termWindow"]["visibleTerms"].as_array().unwrap() {
+    let visible = data["termWindow"]["visibleTerms"].as_array().unwrap();
+    assert_eq!(visible.len(), 5);
+    assert_eq!(data["targets"].as_array().unwrap().len(), 15);
+    for (term, offset) in visible.iter().zip(-2..=2) {
+        assert_eq!(term["relativeOffset"], offset);
+        assert_eq!(term["autoManaged"], offset >= 0);
+        assert_eq!(term["manualPullAllowed"], offset < 0);
+        assert_eq!(term["watchable"], offset >= 0);
         assert!(term["label"].is_string(), "{term}");
         assert_eq!(term["unknownFields"], json!([]), "{term}");
     }
@@ -1390,6 +1398,12 @@ async fn service_status_and_the_dictionaries_come_from_the_instance() {
     assert_eq!(full["data"]["contractVersion"], 2);
     assert_eq!(full["data"]["runtime"], "LOCAL");
     assert_eq!(full["data"]["termWindow"]["currentTerm"], current);
+    let summaries = full["data"]["automaticTermSummaries"].as_array().unwrap();
+    assert_eq!(summaries.len(), 3);
+    for (summary, term) in summaries.iter().zip(&visible[2..]) {
+        assert_eq!(summary["term"], term["term"]);
+        assert_eq!(summary["totalTargetCount"], 3);
+    }
 
     let subjects = succeeded(
         &seeded
@@ -2312,17 +2326,10 @@ async fn before_its_first_listing_an_instance_is_waited_for_and_then_reported() 
     served.shutdown().await;
 }
 
-/// The visible terms of today's window the instance does not prepare by
-/// itself: the ones before the current term and the one after the next.
-fn pulled_only_terms() -> Vec<String> {
+fn local_window_terms() -> [String; 5] {
     let window = RutgersTermWindow::at(OffsetDateTime::now_utc(), RutgersTermWindowScope::Local)
         .expect("the bundled calendar covers today");
-    window
-        .visible_terms()
-        .iter()
-        .filter(|term| !term.auto_managed())
-        .map(|term| term.term().as_str().to_owned())
-        .collect()
+    std::array::from_fn(|i| window.visible_terms()[i].term().as_str().to_owned())
 }
 
 /// A term the instance prepares only once it is pulled in the page waits
@@ -2331,20 +2338,12 @@ fn pulled_only_terms() -> Vec<String> {
 /// --wait-ready, and none is reported as an empty list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terms_no_wait_can_ready_end_the_command_at_once() {
-    let (current, next) = term_window_at(OffsetDateTime::now_utc());
-    let pulled_only = pulled_only_terms();
-    // One such term Rutgers has listed, with no course data, and one it has
-    // not listed at all, which a listing this fresh calls unpublished.
-    let manual = pulled_only.last().expect("a term after the next").clone();
-    let unlisted = pulled_only
-        .first()
-        .expect("a term before the current")
-        .clone();
-    assert_ne!(manual, unlisted);
+    // Only the more recent historical term is published.
+    let [unlisted, manual, current, next, third] = local_window_terms();
     let served = Served::seeded(
         "pulled",
         &[&current],
-        &[&next, &manual],
+        &[&next, &third, &manual],
         &[],
         OffsetDateTime::now_utc,
     )
@@ -2454,20 +2453,21 @@ async fn terms_no_wait_can_ready_end_the_command_at_once() {
         failed(&ran, 4, "INVALID_FILTER");
     }
 
-    // The term the instance prepares by itself is still waited for, and
-    // the current term is listed.
-    let (ran, _) = run(words(&[
-        "catalog",
-        "subjects",
-        "--term",
-        &next,
-        "--campus",
-        "NB",
-        "--wait-ready",
-        "0s",
-    ]))
-    .await;
-    failed(&ran, 6, "SEARCH_DATA_NOT_READY");
+    // Both later terms wait for automatic preparation.
+    for term in [&next, &third] {
+        let (ran, _) = run(words(&[
+            "catalog",
+            "subjects",
+            "--term",
+            term,
+            "--campus",
+            "NB",
+            "--wait-ready",
+            "0s",
+        ]))
+        .await;
+        failed(&ran, 6, "SEARCH_DATA_NOT_READY");
+    }
     let (ran, _) = run(words(&["catalog", "subjects", "--term", &current])).await;
     let subjects = succeeded(&ran);
     assert_eq!(subjects["data"]["campuses"], json!(["NB"]));
@@ -2895,13 +2895,16 @@ async fn diagnostics_use_the_scoped_routes_and_project_both_views() {
         4,
         "INVALID_FILTER",
     );
-    failed(
-        &seeded.run(&["terms", "pull", "current"]).await,
-        4,
-        "TERM_OUT_OF_RANGE",
-    );
+    // The fixed November clock puts Spring 2027 at offset 2.
+    for term in ["current", "next", "12027"] {
+        failed(
+            &seeded.run(&["terms", "pull", term]).await,
+            4,
+            "TERM_OUT_OF_RANGE",
+        );
+    }
     seeded.shutdown().await;
-    let manual = pulled_only_terms()[0].clone();
+    let [manual, ..] = local_window_terms();
     let served = Served::seeded(
         "pull-command",
         &[],
@@ -3038,6 +3041,43 @@ async fn a_live_open_wait_releases_its_own_addition() {
             .len(),
         1
     );
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn watch_add_checks_the_whole_window_before_saving_without_a_connection() {
+    let s = Seeded::with_clock("watch-window", &[timetabled_course()], || {
+        OffsetDateTime::from_unix_timestamp(1_795_176_000).unwrap()
+    })
+    .await;
+    let third = "12027/NB/10001";
+    for historical in ["12026/NB/10001", "72026/NB/10001"] {
+        failed(
+            &s.run(&["watch", "add", historical]).await,
+            4,
+            "TERM_OUT_OF_RANGE",
+        );
+        failed(
+            &s.run(&["watch", "add", "current/NB/10001", third, historical])
+                .await,
+            4,
+            "TERM_OUT_OF_RANGE",
+        );
+    }
+    assert!(
+        s.served
+            .running
+            .prepared()
+            .desired_watch()
+            .read()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let result = succeeded(&s.run(&["watch", "add", third]).await);
+    assert_eq!(result["data"]["items"][0]["section"], third);
+    assert_eq!(result["data"]["items"][0]["changed"], true);
+    succeeded(&s.run(&["watch", "remove", "72026/NB/10001"]).await);
     s.shutdown().await;
 }
 

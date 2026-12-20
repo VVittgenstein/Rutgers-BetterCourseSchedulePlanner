@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 
 const CURRENT: &str = "92026";
 const NEXT: &str = "02027";
-const MANUAL: &str = "12027";
-const TERMS: [&str; 5] = ["12026", "72026", CURRENT, NEXT, MANUAL];
+const THIRD: &str = "12027";
+const MANUAL: &str = "72026";
+const TERMS: [&str; 5] = ["12026", MANUAL, CURRENT, NEXT, THIRD];
 const BOOTSTRAP: &str = "/api/v1/local/bootstrap";
 const FILTERS: &str = "/api/v1/local/current-filters";
 const VIEWS: &str = "/api/v1/local/saved-views";
@@ -776,8 +777,8 @@ struct WatchStamp {
     epoch: u64,
 }
 
-fn watch_stamps(state: &Value, sections: &[SectionKey; 2]) -> [WatchStamp; 2] {
-    assert_eq!(state["entries"].as_array().unwrap().len(), 2);
+fn watch_stamps(state: &Value, sections: &[SectionKey; 3]) -> [WatchStamp; 3] {
+    assert_eq!(state["entries"].as_array().unwrap().len(), 3);
     sections.each_ref().map(|section| {
         let entry = desired_entry(state, section).unwrap();
         assert!(is_armed(state, entry), "{entry}");
@@ -795,27 +796,27 @@ fn watch_stamps(state: &Value, sections: &[SectionKey; 2]) -> [WatchStamp; 2] {
 fn assert_watches_unchanged(
     http: &LocalHttp,
     watch: &SharedWatchSocket,
-    sections: &[SectionKey; 2],
-    stamps: &[WatchStamp; 2],
+    sections: &[SectionKey; 3],
+    stamps: &[WatchStamp; 3],
 ) {
-    assert_eq!(watch.total_active_watch_count(), 2);
-    assert_eq!(http.get(BOOTSTRAP)["state"]["activeWatchCount"], 2);
+    assert_eq!(watch.total_active_watch_count(), 3);
+    assert_eq!(http.get(BOOTSTRAP)["state"]["activeWatchCount"], 3);
     assert_eq!(
         &watch_stamps(&http.get(LOCAL_DESIRED_WATCH_PATH), sections),
         stamps
     );
 }
 
-fn publish_and_read_both(
+fn publish_and_read_all(
     watch: &SharedWatchSocket,
     socket: &mut TcpStream,
-    sections: &[SectionKey; 2],
-    stamps: &[WatchStamp; 2],
+    sections: &[SectionKey; 3],
+    stamps: &[WatchStamp; 3],
     sequence: u64,
 ) {
     for (i, (section, stamp)) in sections.iter().zip(stamps).enumerate() {
         let mut observation = open_observation_for(section);
-        let ordinal = sequence * 2 + u64::try_from(i).unwrap();
+        let ordinal = sequence * u64::try_from(sections.len()).unwrap() + u64::try_from(i).unwrap();
         observation.observation_id = trace(0xb00 + ordinal);
         observation.refresh_observation_id = trace(0xc00 + ordinal);
         observation.pull_sequence = sequence.try_into().unwrap();
@@ -846,9 +847,9 @@ fn publish_and_read_both(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_term_watches_keep_their_identity_and_delivery_across_switches_with_full_wal_backfill()
-{
-    let fixture = Fixture::start("two-term-watches-wal").await;
+async fn three_term_watches_keep_their_identity_and_delivery_across_switches_with_full_wal_backfill()
+ {
+    let fixture = Fixture::start("three-term-watches-wal").await;
     let http = &fixture.http;
     let registry = fixture.running.prepared().prepared_serving_registry();
     let mut revision = 0;
@@ -874,7 +875,7 @@ async fn two_term_watches_keep_their_identity_and_delivery_across_switches_with_
 
     let watch = fixture.running.prepared().watch_socket();
     let mut socket = open_watch_socket(http.authority(), &http.origin, &http.nonce);
-    let sections = [CURRENT, NEXT].map(|term| {
+    let sections = [CURRENT, NEXT, THIRD].map(|term| {
         SectionKey::try_new(
             term,
             support::FIXTURE_CAMPUS,
@@ -906,9 +907,16 @@ async fn two_term_watches_keep_their_identity_and_delivery_across_switches_with_
     })
     .await;
     let stamps = watch_stamps(&armed, &sections);
-    assert_ne!(stamps[0].id, stamps[1].id);
+    assert_eq!(
+        stamps
+            .iter()
+            .map(|stamp| &stamp.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
     assert_watches_unchanged(http, &watch, &sections, &stamps);
-    publish_and_read_both(&watch, &mut socket, &sections, &stamps, 2);
+    publish_and_read_all(&watch, &mut socket, &sections, &stamps, 2);
     assert_unloaded(&registry);
 
     // A different real query endpoint selects each successive resident term.
@@ -917,7 +925,7 @@ async fn two_term_watches_keep_their_identity_and_delivery_across_switches_with_
         PRODUCT_SECTION_SEARCH_PATH,
         PRODUCT_FILTER_OPTIONS_PATH,
     ];
-    for (i, term) in [CURRENT, NEXT, MANUAL].into_iter().enumerate() {
+    for (i, term) in [CURRENT, NEXT, THIRD, MANUAL].into_iter().enumerate() {
         for j in 0..paths.len() {
             query_term(http, term, paths[(i + j) % paths.len()]);
             assert_eq!(
@@ -927,15 +935,16 @@ async fn two_term_watches_keep_their_identity_and_delivery_across_switches_with_
             assert_watches_unchanged(http, &watch, &sections, &stamps);
         }
     }
-    publish_and_read_both(&watch, &mut socket, &sections, &stamps, 3);
+    publish_and_read_all(&watch, &mut socket, &sections, &stamps, 3);
     assert_watches_unchanged(http, &watch, &sections, &stamps);
     {
         let snapshot = registry.snapshot().unwrap();
         assert_eq!(snapshot.resident_term(), Some(target(MANUAL).term()));
         assert!(!snapshot.is_resident(&target(CURRENT)));
         assert!(!snapshot.is_resident(&target(NEXT)));
+        assert!(!snapshot.is_resident(&target(THIRD)));
     }
-    assert_eq!(registry.residency_metrics().unwrap().term_builds_started, 3);
+    assert_eq!(registry.residency_metrics().unwrap().term_builds_started, 4);
     fixture.checkpoint_after_settings_write().await;
     drop(socket);
     drop(watch);

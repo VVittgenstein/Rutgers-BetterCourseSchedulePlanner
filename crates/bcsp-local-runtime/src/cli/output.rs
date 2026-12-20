@@ -145,6 +145,7 @@ pub(crate) enum CliErrorCode {
     TermNotOffered,
     TermNotPulled,
     SectionsNotFound,
+    TermOutOfRange,
     NotWatchable,
     NotInWatchList,
     WatchNotActive,
@@ -179,6 +180,7 @@ impl CliErrorCode {
         Self::TermNotOffered,
         Self::TermNotPulled,
         Self::SectionsNotFound,
+        Self::TermOutOfRange,
         Self::NotWatchable,
         Self::NotInWatchList,
         Self::WatchNotActive,
@@ -213,6 +215,7 @@ impl CliErrorCode {
             Self::TermNotOffered => "TERM_NOT_OFFERED",
             Self::TermNotPulled => "TERM_NOT_PULLED",
             Self::SectionsNotFound => "SECTIONS_NOT_FOUND",
+            Self::TermOutOfRange => "TERM_OUT_OF_RANGE",
             Self::NotWatchable => "NOT_WATCHABLE",
             Self::NotInWatchList => "NOT_IN_WATCH_LIST",
             Self::WatchNotActive => "WATCH_NOT_ACTIVE",
@@ -320,7 +323,7 @@ impl CliErrorCode {
                 false,
                 "Run RBCSP.exe terms pull <TERM> and repeat the query when service status reports the target usable.",
             ),
-            Self::NotWatchable => (
+            Self::TermOutOfRange | Self::NotWatchable => (
                 ExitStatus::Rejected,
                 false,
                 "Choose a watchable term from RBCSP.exe service status.",
@@ -576,7 +579,7 @@ const fn local_entry(code: LocalApiErrorCode) -> (u16, bool, &'static str) {
         LocalApiErrorCode::TermOutOfRange => (
             422,
             false,
-            "Choose a manual term in the local window. The current and next terms are managed automatically and require no manual pull.",
+            "Choose a manual term in the local window. The current term and the next two terms are managed automatically and require no manual pull.",
         ),
         LocalApiErrorCode::TermNotPublished => (
             422,

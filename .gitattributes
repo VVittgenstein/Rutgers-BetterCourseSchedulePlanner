@@ -21,6 +21,7 @@ references/items/** -text
 *.encrypted -text
 
 # The shared programs stay identical to the copies shipped with the skill.
+.kit/goal-task.py text eol=lf
 .kit/yzz-words.py text eol=lf
 .kit/encrypt.py text eol=lf
 .kit/encrypt.cmd text eol=crlf

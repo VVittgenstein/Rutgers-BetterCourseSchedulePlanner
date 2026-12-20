@@ -548,6 +548,12 @@ fn help_describe_and_version_answer_without_an_instance() {
             .starts_with("Running RBCSP.exe with no arguments")
     );
 
+    let pull = package.run(&["help", "terms", "pull"]);
+    assert_eq!(pull.code, Some(0));
+    let text = pull.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("the current term and the next two terms"));
+    assert!(text.contains("an earlier term of its window"));
+
     let describe = package.run(&["describe"]).ok(&["describe"]);
     let commands: Vec<&str> = describe["data"]["commands"]
         .as_array()
@@ -663,6 +669,32 @@ fn a_started_instance_outlives_the_command_and_stops_on_request() {
             break;
         }
         thread::sleep(Duration::from_secs(1));
+    }
+
+    let status = package
+        .run(&["service", "status", "--view", "full", "--no-start"])
+        .ok(&["service", "status"]);
+    let data = &status["data"];
+    let terms = data["termWindow"]["visibleTerms"].as_array().unwrap();
+    assert_eq!(terms.len(), 5);
+    assert_eq!(data["targets"].as_array().unwrap().len(), 15);
+    assert_eq!(data["automaticTermSummaries"].as_array().unwrap().len(), 3);
+    for (term, offset) in terms.iter().zip(-2..=2) {
+        assert_eq!(term["relativeOffset"], offset);
+        assert_eq!(term["autoManaged"], offset >= 0);
+        assert_eq!(term["manualPullAllowed"], offset < 0);
+        assert_eq!(term["watchable"], offset >= 0);
+    }
+    // Offline discovery has no publication evidence for either historical term.
+    for term in &terms[..2] {
+        let pull = package.run(&[
+            "terms",
+            "pull",
+            term["term"].as_str().unwrap(),
+            "--no-start",
+        ]);
+        assert_eq!(pull.code, Some(4), "{}", pull.stdout);
+        assert_eq!(pull.document()["error"]["code"], "TERM_NOT_PUBLISHED");
     }
 
     for (words, path) in [
